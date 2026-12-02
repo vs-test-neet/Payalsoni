@@ -691,7 +691,7 @@ function AppContent() {
   const [studentTab, setStudentTab] = useState<StudentPortalTab>('tests');
   const [showQuickMenu, setShowQuickMenu] = useState(false);
 
-  // VS App Logo Opening Animation (plays on every app open, auto-dismisses smoothly in ~1.45s or tap to skip)
+  // Direct Live Opening Animation (starts at 0ms in continuous motion with zero static logo hold, then zooms straight into the app)
   const [showOpeningSplash, setShowOpeningSplash] = useState<boolean>(true);
   const [isClosingSplash, setIsClosingSplash] = useState(false);
 
@@ -699,10 +699,10 @@ function AppContent() {
     if (!showOpeningSplash) return;
     const closeTimer = window.setTimeout(() => {
       setIsClosingSplash(true);
-    }, 1380);
+    }, 1050);
     const removeTimer = window.setTimeout(() => {
       setShowOpeningSplash(false);
-    }, 1680);
+    }, 1320);
     return () => {
       window.clearTimeout(closeTimer);
       window.clearTimeout(removeTimer);
@@ -4459,61 +4459,101 @@ function AppContent() {
         </div>
       )}
 
-      {/* VS App Logo Opening Animation (Animates the VS logo itself — V, S & rising green arrow) */}
+      {/* Direct Live Opening Animation (Zero Static Logo — Multi-Layer GPU Motion) */}
       {showOpeningSplash && !activeDomainRedirect && (
         <div
           onClick={() => {
             setIsClosingSplash(true);
-            window.setTimeout(() => setShowOpeningSplash(false), 220);
+            window.setTimeout(() => setShowOpeningSplash(false), 180);
           }}
           className={`fixed inset-0 z-[120] flex items-center justify-center p-6 select-none cursor-pointer transition-all duration-300 ${
-            isClosingSplash ? 'opacity-0 scale-110 pointer-events-none' : 'opacity-100 scale-100'
+            isClosingSplash ? 'opacity-0 scale-125 pointer-events-none' : 'opacity-100 scale-100'
           } bg-[#f0f6fc] dark:bg-[#060d1a]`}
         >
-          <div className="relative flex items-center justify-center">
-            {/* Soft breathing glow behind the VS logo */}
-            <div className="absolute w-64 h-64 sm:w-72 sm:h-72 rounded-[3.6rem] bg-gradient-to-tr from-[#181b70]/20 via-emerald-500/20 to-sky-400/20 blur-2xl vs-logo-aura-ring pointer-events-none" />
+          <div className="relative flex items-center justify-center w-72 h-72 sm:w-80 sm:h-80">
+            {/* Continuous Expanding Radar Energy Ripple */}
+            <div className="absolute w-52 h-52 sm:w-60 sm:h-60 rounded-[3.4rem] border-2 border-emerald-400/55 dark:border-emerald-400/45 vs-ripple-wave pointer-events-none" />
 
-            {/* Animated VS App Logo Squircle */}
-            <div className="relative w-56 h-56 sm:w-64 sm:h-64 rounded-[3.4rem] overflow-hidden shadow-[0_22px_55px_-12px_rgba(24,27,112,0.42)] vs-logo-squircle-anim">
+            {/* Outer Counter-Rotating 3D Energy Orbit Rings */}
+            <div className="absolute w-64 h-64 sm:w-72 sm:h-72 rounded-full border-[2.5px] border-dashed border-[#181b70]/25 dark:border-sky-400/35 vs-orbit-ring-cw pointer-events-none" />
+            <div className="absolute w-60 h-60 sm:w-68 sm:h-68 rounded-full border-[2.5px] border-transparent border-t-emerald-500 border-b-sky-500 vs-orbit-ring-ccw pointer-events-none" />
+
+            {/* 3D Animated Stage Container (Never static — continuous 3D motion) */}
+            <div className="relative w-52 h-52 sm:w-60 sm:h-60 rounded-[3.2rem] overflow-hidden shadow-[0_24px_60px_-12px_rgba(24,27,112,0.48)] vs-logo-squircle-anim">
+              {/* Layer 1: Royal Navy Base + Live Laser-Drawing Perimeter Border */}
               <svg
                 viewBox="0 0 240 240"
-                className="w-full h-full block"
+                className="absolute inset-0 w-full h-full block"
                 xmlns="http://www.w3.org/2000/svg"
-                aria-label="VS Tests Animated Logo"
               >
-                {/* Deep Navy-Indigo Rounded Squircle Background matching the official VS logo */}
-                <rect width="240" height="240" rx="56" fill="#181b70" />
+                <defs>
+                  <linearGradient id="vsBaseGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#1e228a" />
+                    <stop offset="55%" stopColor="#181b70" />
+                    <stop offset="100%" stopColor="#0f1254" />
+                  </linearGradient>
+                  <linearGradient id="vsLaserGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#38bdf8" />
+                    <stop offset="50%" stopColor="#12b855" />
+                    <stop offset="100%" stopColor="#ffffff" />
+                  </linearGradient>
+                </defs>
+                <rect width="240" height="240" rx="54" fill="url(#vsBaseGrad)" />
+                <rect
+                  x="5"
+                  y="5"
+                  width="230"
+                  height="230"
+                  rx="50"
+                  fill="none"
+                  stroke="url(#vsLaserGrad)"
+                  strokeWidth="4.5"
+                  className="vs-border-laser-anim"
+                />
+              </svg>
 
-                {/* Bold White 'V' Letter (Animated In) */}
-                <g className="vs-logo-v-anim">
+              {/* Layer 2: Standalone GPU-Animated 'V' Letter Layer */}
+              <div className="absolute inset-0 w-full h-full vs-logo-v-anim pointer-events-none">
+                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
                   <path
                     d="M 22 52 L 50 52 L 75 135 L 101 52 L 128 52 L 88 172 L 62 172 Z"
                     fill="#ffffff"
+                    stroke="#38bdf8"
+                    strokeWidth="2.5"
+                    className="vs-letter-trace-path"
                   />
-                </g>
+                </svg>
+              </div>
 
-                {/* Bold White 'S' Letter (Animated In) */}
-                <g className="vs-logo-s-anim">
+              {/* Layer 3: Standalone GPU-Animated 'S' Letter Layer */}
+              <div className="absolute inset-0 w-full h-full vs-logo-s-anim pointer-events-none">
+                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
                   <path
                     d="M 173 49 C 194 49 211 55 219 63 L 208 87 C 199 80 186 75 173 75 C 159 75 152 81 152 89 C 152 98 162 101 180 106 C 205 113 221 124 221 147 C 221 173 200 191 167 191 C 144 191 125 182 116 173 L 128 148 C 138 157 153 165 168 165 C 183 165 192 158 192 149 C 192 139 182 135 163 129 C 139 122 124 111 124 90 C 124 65 144 49 173 49 Z"
                     fill="#ffffff"
+                    stroke="#38bdf8"
+                    strokeWidth="2.5"
+                    className="vs-letter-trace-path"
                   />
-                </g>
+                </svg>
+              </div>
 
-                {/* Signature Emerald-Green Rising Swoosh Arrow (Shoots upward from bottom-left to center) */}
-                <g className="vs-logo-arrow-anim">
+              {/* Layer 4: Standalone GPU-Animated Rising Emerald-Green Swoosh Arrow */}
+              <div className="absolute inset-0 w-full h-full vs-logo-arrow-anim pointer-events-none">
+                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
                   <path
                     d="M 32 204 C 66 196 105 168 126 112 L 114 109 L 136 82 L 151 119 L 139 116 C 117 177 77 201 32 204 Z"
                     fill="#12b855"
+                    stroke="#6ee7b7"
+                    strokeWidth="2"
                   />
-                </g>
-              </svg>
+                </svg>
+              </div>
 
-              {/* Diagonal Glossy Light Sheen across the VS Logo */}
+              {/* Layer 5: Continuous Diagonal Glossy Light Sweep */}
               <div
-                className="absolute inset-0 w-1/2 h-full bg-gradient-to-r from-transparent via-white/25 to-transparent pointer-events-none vs-logo-gloss-sheen"
-                style={{ transform: 'translateX(-140%) skewX(-24deg)' }}
+                className="absolute inset-0 w-1/2 h-full bg-gradient-to-r from-transparent via-white/35 to-transparent pointer-events-none vs-logo-gloss-sheen"
+                style={{ transform: 'translateX(-150%) skewX(-24deg)' }}
               />
             </div>
           </div>

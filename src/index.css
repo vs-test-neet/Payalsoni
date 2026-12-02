@@ -395,93 +395,166 @@
 }
 
 /* =========================================================================
-   VS TESTS — ANIMATED APP LOGO OPENING SPLASH & MICRO-ANIMATIONS
+   VS TESTS — LIVE DIRECT OPENING ANIMATION (ZERO STATIC LOGO HOLD)
    ========================================================================= */
-@keyframes vsLogoSquircleSpring {
+@keyframes vsDirectStageZoom {
   0% {
     opacity: 0;
-    transform: scale(0.45) rotate(-6deg);
+    transform: perspective(900px) scale(0.15) rotateX(35deg) rotateY(-30deg) rotateZ(-15deg);
   }
-  60% {
+  40% {
     opacity: 1;
-    transform: scale(1.06) rotate(1.5deg);
+    transform: perspective(900px) scale(1.06) rotateX(-8deg) rotateY(10deg) rotateZ(3deg);
   }
-  80% {
-    transform: scale(0.97) rotate(-0.5deg);
+  70% {
+    opacity: 1;
+    transform: perspective(900px) scale(0.97) rotateX(4deg) rotateY(-5deg) rotateZ(-1deg);
   }
   100% {
     opacity: 1;
-    transform: scale(1) rotate(0deg);
+    transform: perspective(900px) scale(1.05) rotateX(-2deg) rotateY(3deg) rotateZ(0deg);
   }
 }
 
-@keyframes vsLogoLetterV {
+@keyframes vsOrbitSpinCw {
+  0% {
+    transform: rotate(0deg) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: rotate(360deg) scale(1.08);
+    opacity: 0.9;
+  }
+}
+
+@keyframes vsOrbitSpinCcw {
+  0% {
+    transform: rotate(360deg) scale(1.15);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: rotate(0deg) scale(0.92);
+    opacity: 0.8;
+  }
+}
+
+@keyframes vsBorderLaserDraw {
+  0% {
+    stroke-dashoffset: 860;
+    opacity: 0.4;
+  }
+  50% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -860;
+    opacity: 0.95;
+  }
+}
+
+@keyframes vsLetterVMotion {
   0% {
     opacity: 0;
-    transform: translate(-18px, -16px) scale(0.75);
+    transform: translate3d(-85px, -75px, 0) scale(0.2) rotate(-28deg);
   }
   65% {
     opacity: 1;
-    transform: translate(2px, 2px) scale(1.03);
+    transform: translate3d(7px, 6px, 0) scale(1.12) rotate(4deg);
+  }
+  85% {
+    opacity: 1;
+    transform: translate3d(-3px, -2px, 0) scale(0.97) rotate(-1deg);
   }
   100% {
     opacity: 1;
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(0, -3px, 0) scale(1.03) rotate(0deg);
   }
 }
 
-@keyframes vsLogoLetterS {
+@keyframes vsLetterSMotion {
   0% {
     opacity: 0;
-    transform: translate(20px, 14px) scale(0.75);
+    transform: translate3d(85px, 75px, 0) scale(0.2) rotate(28deg);
   }
   65% {
     opacity: 1;
-    transform: translate(-2px, -2px) scale(1.03);
+    transform: translate3d(-7px, -6px, 0) scale(1.12) rotate(-4deg);
+  }
+  85% {
+    opacity: 1;
+    transform: translate3d(3px, 2px, 0) scale(0.97) rotate(1deg);
   }
   100% {
     opacity: 1;
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(0, 3px, 0) scale(1.03) rotate(0deg);
   }
 }
 
-@keyframes vsLogoGreenArrowSwoosh {
+@keyframes vsLetterStrokeTrace {
+  0% {
+    stroke-dashoffset: 620;
+    fill-opacity: 0;
+  }
+  50% {
+    stroke-dashoffset: 0;
+    fill-opacity: 0.2;
+  }
+  85% {
+    stroke-dashoffset: 0;
+    fill-opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    fill-opacity: 1;
+  }
+}
+
+@keyframes vsGreenArrowLaunch {
   0% {
     opacity: 0;
-    clip-path: inset(100% 100% 0% 0%);
-    transform: translate(-14px, 18px) scale(0.88);
+    transform: translate3d(-105px, 110px, 0) scale(0.15) rotate(32deg);
   }
-  30% {
+  20% {
     opacity: 1;
   }
-  75% {
-    clip-path: inset(0% 0% 0% 0%);
-    transform: translate(2px, -3px) scale(1.04);
+  68% {
+    opacity: 1;
+    transform: translate3d(10px, -12px, 0) scale(1.18) rotate(-5deg);
+  }
+  86% {
+    opacity: 1;
+    transform: translate3d(-3px, 4px, 0) scale(0.96) rotate(1deg);
   }
   100% {
     opacity: 1;
-    clip-path: inset(0% 0% 0% 0%);
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(5px, -7px, 0) scale(1.07) rotate(-2deg);
   }
 }
 
 @keyframes vsLogoGlossSweep {
   0% {
-    transform: translateX(-140%) skewX(-24deg);
+    transform: translateX(-160%) skewX(-24deg);
   }
   100% {
-    transform: translateX(240%) skewX(-24deg);
+    transform: translateX(260%) skewX(-24deg);
   }
 }
 
-@keyframes vsLogoAuraPulse {
-  0%, 100% {
-    transform: scale(0.96);
-    opacity: 0.35;
+@keyframes vsRippleExpand {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.85;
   }
-  50% {
-    transform: scale(1.12);
-    opacity: 0.7;
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
   }
 }
 
@@ -515,37 +588,57 @@
 }
 
 .vs-logo-squircle-anim {
-  animation: vsLogoSquircleSpring 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: vsDirectStageZoom 1.25s cubic-bezier(0.16, 1, 0.3, 1) both;
   will-change: transform, opacity;
 }
 
+.vs-orbit-ring-cw {
+  animation: vsOrbitSpinCw 1.2s linear infinite;
+  will-change: transform, opacity;
+}
+
+.vs-orbit-ring-ccw {
+  animation: vsOrbitSpinCcw 1.4s linear infinite;
+  will-change: transform, opacity;
+}
+
+.vs-ripple-wave {
+  animation: vsRippleExpand 0.95s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.vs-border-laser-anim {
+  stroke-dasharray: 860;
+  stroke-dashoffset: 860;
+  animation: vsBorderLaserDraw 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
 .vs-logo-v-anim {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: vsLogoLetterV 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+  opacity: 0;
+  animation: vsLetterVMotion 0.58s cubic-bezier(0.16, 1, 0.3, 1) 0.18s forwards;
   will-change: transform, opacity;
 }
 
 .vs-logo-s-anim {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: vsLogoLetterS 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.24s both;
+  opacity: 0;
+  animation: vsLetterSMotion 0.58s cubic-bezier(0.16, 1, 0.3, 1) 0.38s forwards;
   will-change: transform, opacity;
 }
 
+.vs-letter-trace-path {
+  stroke-dasharray: 620;
+  stroke-dashoffset: 620;
+  animation: vsLetterStrokeTrace 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.18s forwards;
+}
+
 .vs-logo-arrow-anim {
-  transform-box: fill-box;
-  transform-origin: bottom left;
-  animation: vsLogoGreenArrowSwoosh 0.72s cubic-bezier(0.22, 1, 0.36, 1) 0.36s both;
-  will-change: transform, clip-path, opacity;
+  opacity: 0;
+  animation: vsGreenArrowLaunch 0.62s cubic-bezier(0.16, 1, 0.3, 1) 0.58s forwards;
+  will-change: transform, opacity;
 }
 
 .vs-logo-gloss-sheen {
-  animation: vsLogoGlossSweep 1.05s cubic-bezier(0.22, 1, 0.36, 1) 0.55s forwards;
-}
-
-.vs-logo-aura-ring {
-  animation: vsLogoAuraPulse 1.6s ease-in-out infinite;
+  animation: vsLogoGlossSweep 0.75s cubic-bezier(0.22, 1, 0.36, 1) 0.78s forwards;
 }
 
 .vs-fade-up {
@@ -590,11 +683,15 @@
 
 @media (prefers-reduced-motion: reduce) {
   .vs-logo-squircle-anim,
+  .vs-orbit-ring-cw,
+  .vs-orbit-ring-ccw,
+  .vs-ripple-wave,
+  .vs-border-laser-anim,
   .vs-logo-v-anim,
   .vs-logo-s-anim,
+  .vs-letter-trace-path,
   .vs-logo-arrow-anim,
   .vs-logo-gloss-sheen,
-  .vs-logo-aura-ring,
   .vs-fade-up,
   .vs-float-gentle {
     animation: none !important;
