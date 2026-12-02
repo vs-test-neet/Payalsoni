@@ -395,66 +395,93 @@
 }
 
 /* =========================================================================
-   VS TESTS — OPENING SPLASH SCREEN & SMOOTH PORTAL MICRO-ANIMATIONS
+   VS TESTS — ANIMATED APP LOGO OPENING SPLASH & MICRO-ANIMATIONS
    ========================================================================= */
-@keyframes vsSplashOrbSpin {
-  0% {
-    transform: rotate(0deg) scale(1);
-  }
-  50% {
-    transform: rotate(180deg) scale(1.04);
-  }
-  100% {
-    transform: rotate(360deg) scale(1);
-  }
-}
-
-@keyframes vsSplashOrbReverse {
-  0% {
-    transform: rotate(360deg);
-  }
-  100% {
-    transform: rotate(0deg);
-  }
-}
-
-@keyframes vsSplashLogoPop {
+@keyframes vsLogoSquircleSpring {
   0% {
     opacity: 0;
-    transform: scale(0.72) translateY(14px);
+    transform: scale(0.45) rotate(-6deg);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.06) rotate(1.5deg);
+  }
+  80% {
+    transform: scale(0.97) rotate(-0.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes vsLogoLetterV {
+  0% {
+    opacity: 0;
+    transform: translate(-18px, -16px) scale(0.75);
   }
   65% {
     opacity: 1;
-    transform: scale(1.04) translateY(-2px);
+    transform: translate(2px, 2px) scale(1.03);
   }
   100% {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    transform: translate(0, 0) scale(1);
   }
 }
 
-@keyframes vsSplashTitleSlide {
+@keyframes vsLogoLetterS {
   0% {
     opacity: 0;
-    transform: translateY(18px);
-    letter-spacing: 0.22em;
+    transform: translate(20px, 14px) scale(0.75);
+  }
+  65% {
+    opacity: 1;
+    transform: translate(-2px, -2px) scale(1.03);
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
-    letter-spacing: 0.06em;
+    transform: translate(0, 0) scale(1);
   }
 }
 
-@keyframes vsSplashProgressFill {
+@keyframes vsLogoGreenArrowSwoosh {
   0% {
-    transform: scaleX(0);
+    opacity: 0;
+    clip-path: inset(100% 100% 0% 0%);
+    transform: translate(-14px, 18px) scale(0.88);
   }
-  45% {
-    transform: scaleX(0.68);
+  30% {
+    opacity: 1;
+  }
+  75% {
+    clip-path: inset(0% 0% 0% 0%);
+    transform: translate(2px, -3px) scale(1.04);
   }
   100% {
-    transform: scaleX(1);
+    opacity: 1;
+    clip-path: inset(0% 0% 0% 0%);
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes vsLogoGlossSweep {
+  0% {
+    transform: translateX(-140%) skewX(-24deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-24deg);
+  }
+}
+
+@keyframes vsLogoAuraPulse {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.7;
   }
 }
 
@@ -487,27 +514,38 @@
   }
 }
 
-.vs-splash-orb-outer {
-  animation: vsSplashOrbSpin 8s linear infinite;
-  will-change: transform;
+.vs-logo-squircle-anim {
+  animation: vsLogoSquircleSpring 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
 }
 
-.vs-splash-orb-inner {
-  animation: vsSplashOrbReverse 5.5s linear infinite;
-  will-change: transform;
+.vs-logo-v-anim {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vsLogoLetterV 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+  will-change: transform, opacity;
 }
 
-.vs-splash-logo-pop {
-  animation: vsSplashLogoPop 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+.vs-logo-s-anim {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vsLogoLetterS 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.24s both;
+  will-change: transform, opacity;
 }
 
-.vs-splash-title-slide {
-  animation: vsSplashTitleSlide 0.72s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+.vs-logo-arrow-anim {
+  transform-box: fill-box;
+  transform-origin: bottom left;
+  animation: vsLogoGreenArrowSwoosh 0.72s cubic-bezier(0.22, 1, 0.36, 1) 0.36s both;
+  will-change: transform, clip-path, opacity;
 }
 
-.vs-splash-progress-bar {
-  transform-origin: left center;
-  animation: vsSplashProgressFill 1.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+.vs-logo-gloss-sheen {
+  animation: vsLogoGlossSweep 1.05s cubic-bezier(0.22, 1, 0.36, 1) 0.55s forwards;
+}
+
+.vs-logo-aura-ring {
+  animation: vsLogoAuraPulse 1.6s ease-in-out infinite;
 }
 
 .vs-fade-up {
@@ -551,10 +589,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vs-splash-orb-outer,
-  .vs-splash-orb-inner,
-  .vs-splash-logo-pop,
-  .vs-splash-title-slide,
+  .vs-logo-squircle-anim,
+  .vs-logo-v-anim,
+  .vs-logo-s-anim,
+  .vs-logo-arrow-anim,
+  .vs-logo-gloss-sheen,
+  .vs-logo-aura-ring,
   .vs-fade-up,
   .vs-float-gentle {
     animation: none !important;

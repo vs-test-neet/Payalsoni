@@ -691,29 +691,18 @@ function AppContent() {
   const [studentTab, setStudentTab] = useState<StudentPortalTab>('tests');
   const [showQuickMenu, setShowQuickMenu] = useState(false);
 
-  // VS TESTS Opening Splash Animation (shows once per browser session, auto-dismisses smoothly in 1.35s or tap to skip)
-  const [showOpeningSplash, setShowOpeningSplash] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem('vs_tests_splash_seen_v1') !== '1';
-    } catch {
-      return true;
-    }
-  });
+  // VS App Logo Opening Animation (plays on every app open, auto-dismisses smoothly in ~1.45s or tap to skip)
+  const [showOpeningSplash, setShowOpeningSplash] = useState<boolean>(true);
   const [isClosingSplash, setIsClosingSplash] = useState(false);
 
   useEffect(() => {
     if (!showOpeningSplash) return;
-    try {
-      sessionStorage.setItem('vs_tests_splash_seen_v1', '1');
-    } catch {
-      // ignore
-    }
     const closeTimer = window.setTimeout(() => {
       setIsClosingSplash(true);
-    }, 1250);
+    }, 1380);
     const removeTimer = window.setTimeout(() => {
       setShowOpeningSplash(false);
-    }, 1620);
+    }, 1680);
     return () => {
       window.clearTimeout(closeTimer);
       window.clearTimeout(removeTimer);
@@ -4470,48 +4459,63 @@ function AppContent() {
         </div>
       )}
 
-      {/* VS TESTS Opening Splash Screen Animation (Tap anywhere to enter instantly) */}
+      {/* VS App Logo Opening Animation (Animates the VS logo itself — V, S & rising green arrow) */}
       {showOpeningSplash && !activeDomainRedirect && (
         <div
           onClick={() => {
             setIsClosingSplash(true);
-            window.setTimeout(() => setShowOpeningSplash(false), 240);
+            window.setTimeout(() => setShowOpeningSplash(false), 220);
           }}
-          className={`fixed inset-0 z-[120] flex flex-col items-center justify-center p-6 select-none cursor-pointer transition-all duration-300 ${
-            isClosingSplash ? 'opacity-0 scale-105 pointer-events-none' : 'opacity-100 scale-100'
-          } bg-gradient-to-br from-[#061124] via-[#0b1f3f] to-[#082f49] text-white`}
+          className={`fixed inset-0 z-[120] flex items-center justify-center p-6 select-none cursor-pointer transition-all duration-300 ${
+            isClosingSplash ? 'opacity-0 scale-110 pointer-events-none' : 'opacity-100 scale-100'
+          } bg-[#f0f6fc] dark:bg-[#060d1a]`}
         >
-          {/* Ambient Glowing Halo */}
-          <div className="relative flex items-center justify-center mb-6">
-            <div className="w-40 h-40 sm:w-44 sm:h-44 rounded-full border-2 border-dashed border-sky-400/50 vs-splash-orb-outer absolute" />
-            <div className="w-32 h-32 sm:w-36 sm:h-36 rounded-full border border-cyan-300/60 vs-splash-orb-inner absolute shadow-[0_0_45px_rgba(56,189,248,0.45)]" />
-            <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-3xl overflow-hidden border-2 border-white/80 shadow-[0_14px_40px_rgba(14,165,233,0.55)] bg-white vs-splash-logo-pop relative z-10">
-              <img
-                src="/assets/aistudio/Screenshot_2026-11-11-14-19-47-09_40deb401b9ffe8e1df2f1cc5ba480b12_d6e28b87.jpg"
-                alt="VS TESTS Logo"
-                className="w-full h-full object-cover"
+          <div className="relative flex items-center justify-center">
+            {/* Soft breathing glow behind the VS logo */}
+            <div className="absolute w-64 h-64 sm:w-72 sm:h-72 rounded-[3.6rem] bg-gradient-to-tr from-[#181b70]/20 via-emerald-500/20 to-sky-400/20 blur-2xl vs-logo-aura-ring pointer-events-none" />
+
+            {/* Animated VS App Logo Squircle */}
+            <div className="relative w-56 h-56 sm:w-64 sm:h-64 rounded-[3.4rem] overflow-hidden shadow-[0_22px_55px_-12px_rgba(24,27,112,0.42)] vs-logo-squircle-anim">
+              <svg
+                viewBox="0 0 240 240"
+                className="w-full h-full block"
+                xmlns="http://www.w3.org/2000/svg"
+                aria-label="VS Tests Animated Logo"
+              >
+                {/* Deep Navy-Indigo Rounded Squircle Background matching the official VS logo */}
+                <rect width="240" height="240" rx="56" fill="#181b70" />
+
+                {/* Bold White 'V' Letter (Animated In) */}
+                <g className="vs-logo-v-anim">
+                  <path
+                    d="M 22 52 L 50 52 L 75 135 L 101 52 L 128 52 L 88 172 L 62 172 Z"
+                    fill="#ffffff"
+                  />
+                </g>
+
+                {/* Bold White 'S' Letter (Animated In) */}
+                <g className="vs-logo-s-anim">
+                  <path
+                    d="M 173 49 C 194 49 211 55 219 63 L 208 87 C 199 80 186 75 173 75 C 159 75 152 81 152 89 C 152 98 162 101 180 106 C 205 113 221 124 221 147 C 221 173 200 191 167 191 C 144 191 125 182 116 173 L 128 148 C 138 157 153 165 168 165 C 183 165 192 158 192 149 C 192 139 182 135 163 129 C 139 122 124 111 124 90 C 124 65 144 49 173 49 Z"
+                    fill="#ffffff"
+                  />
+                </g>
+
+                {/* Signature Emerald-Green Rising Swoosh Arrow (Shoots upward from bottom-left to center) */}
+                <g className="vs-logo-arrow-anim">
+                  <path
+                    d="M 32 204 C 66 196 105 168 126 112 L 114 109 L 136 82 L 151 119 L 139 116 C 117 177 77 201 32 204 Z"
+                    fill="#12b855"
+                  />
+                </g>
+              </svg>
+
+              {/* Diagonal Glossy Light Sheen across the VS Logo */}
+              <div
+                className="absolute inset-0 w-1/2 h-full bg-gradient-to-r from-transparent via-white/25 to-transparent pointer-events-none vs-logo-gloss-sheen"
+                style={{ transform: 'translateX(-140%) skewX(-24deg)' }}
               />
             </div>
-          </div>
-
-          {/* Animated Brand Title */}
-          <div className="text-center space-y-2 vs-splash-title-slide">
-            <h1 className="text-3xl sm:text-5xl font-black tracking-wider bg-gradient-to-r from-white via-sky-200 to-cyan-300 bg-clip-text text-transparent drop-shadow">
-              VS TESTS
-            </h1>
-            <p className="text-xs sm:text-sm font-bold text-sky-200/90 tracking-wide uppercase">
-              NEET (UG) &amp; AIIMS Paramedical • Bilingual CBT Portal
-            </p>
-          </div>
-
-          {/* Smooth Animated Loading Bar */}
-          <div className="w-56 sm:w-64 h-1.5 rounded-full bg-white/15 overflow-hidden mt-7">
-            <div className="h-full w-full rounded-full bg-gradient-to-r from-sky-400 via-cyan-300 to-emerald-400 vs-splash-progress-bar" />
-          </div>
-
-          <div className="mt-5 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/10 border border-sky-300/30 text-[11px] font-bold text-sky-100 backdrop-blur-sm">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Anti-Bot &amp; Anti-Hacker Shield Active • Tap to Skip</span>
           </div>
         </div>
       )}
