@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
+import crypto from 'crypto';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -42,11 +43,28 @@ const STORE_FILE = path.join(DATA_DIR, 'portal_store.json');
 const STORE_BACKUP_FILE = path.join(DATA_DIR, 'portal_store.backup.json');
 const DELETED_TOMBSTONES_FILE = path.join(DATA_DIR, 'deleted_ids.json');
 
+interface AdminAuthConfig {
+  username: string;
+  passwordSalt: string;
+  passwordHash: string;
+  claimedAt: number;
+}
+
+interface DomainRedirectConfig {
+  enabled: boolean;
+  targetUrl: string;
+  delaySeconds: number;
+  message?: string;
+  updatedAt: number;
+}
+
 interface StoreSchema {
   version: number;
   hardPurgeTestsBefore?: number;
   portalLogoUrl?: string;
   globalAttachmentPdf?: { id: string; name: string; updatedAt: number } | null;
+  adminAuthConfig?: AdminAuthConfig | null;
+  domainRedirect?: DomainRedirectConfig | null;
   tests: Record<string, unknown>[];
   deletedTestIds: string[];
   deletedFolderIds: string[];
@@ -761,6 +779,22 @@ function parseStoreJsonSafe(raw: string): StoreSchema | null {
               updatedAt: Number(parsed.globalAttachmentPdf.updatedAt) || Date.now(),
             }
           : null,
+      domainRedirect:
+        parsed.domainRedirect && typeof parsed.domainRedirect === 'object'
+          ? {
+              enabled: Boolean(parsed.domainRedirect.enabled),
+              targetUrl: String(parsed.domainRedirect.targetUrl || '').trim(),
+              delaySeconds: Math.max(
+                0,
+                Math.min(15, Math.round(Number(parsed.domainRedirect.delaySeconds ?? 0)))
+              ),
+              message:
+                typeof parsed.domainRedirect.message === 'string'
+                  ? parsed.domainRedirect.message.slice(0, 280)
+                  : '',
+              updatedAt: Number(parsed.domainRedirect.updatedAt) || Date.now(),
+            }
+          : null,
       tests: Array.isArray(parsed.tests)
         ? parsed.tests.filter(
             (t: Record<string, unknown>) =>
@@ -968,6 +1002,7 @@ async function flushStoreToDiskNow(): Promise<void> {
         const tmpFile = `${STORE_FILE}.tmp_${process.pid}_${Date.now()}_${++diskTmpCounter}`;
         await fs.promises.writeFile(tmpFile, serialized, 'utf-8');
         await fs.promises.rename(tmpFile, STORE_FILE);
+        await fs.promises.writeFile(STORE_BACKUP_FILE, serialized, 'utf-8').catch(() => {});
 
         const publicStaticDir = path.join(__dirname, 'public', 'static-store');
         await fs.promises.mkdir(publicStaticDir, { recursive: true });
@@ -1027,6 +1062,12 @@ function getBootstrapBuffer(): Buffer {
     ...t,
     hasPlayablePaper: hasPlayableLocalPaper(t),
   }));
+  const sanitizedPublicStudents = memoryStore.students.slice(0, 10000).map((s) => {
+    const copy = { ...s };
+    delete copy.passwordPlain;
+    delete copy.securityAnswer;
+    return copy;
+  });
   const payload = {
     version: memoryStore.version,
     hardPurgeTestsBefore: Number(memoryStore.hardPurgeTestsBefore) || 0,
@@ -1039,7 +1080,7 @@ function getBootstrapBuffer(): Buffer {
     deletedAttemptIds: memoryStore.deletedAttemptIds || [],
     tickedStudentMap: memoryStore.tickedStudentMap || {},
     folders: memoryStore.folders,
-    students: memoryStore.students.slice(0, 10000),
+    students: sanitizedPublicStudents,
     attempts: memoryStore.attempts.slice(0, 5000),
     notifications: memoryStore.notifications.slice(0, 50),
   };
@@ -1050,19 +1091,494 @@ function getBootstrapBuffer(): Buffer {
 
 initializeMemoryStore();
 
+const ADMIN_SESSION_SECRET_KEY =
+  (process.env.ADMIN_SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+function hashPasswordWithScrypt(password: string, saltHex?: string): { salt: string; hash: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyPasswordWithScrypt(password: string, salt: string, expectedHash: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expectedHash, 'hex');
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function createSignedAdminSessionToken(username: string): string {
+  const exp = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
+  const payloadStr = Buffer.from(JSON.stringify({ u: username, exp, r: 'admin' }), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET_KEY)
+    .update(payloadStr)
+    .digest('base64url');
+  return `${payloadStr}.${sig}`;
+}
+
+function verifySignedAdminSessionToken(token: string | undefined | null): { valid: boolean; username?: string } {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return { valid: false };
+  const [payloadStr, sig] = token.split('.');
+  if (!payloadStr || !sig) return { valid: false };
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', ADMIN_SESSION_SECRET_KEY)
+      .update(payloadStr)
+      .digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false };
+    }
+    const parsed = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf-8')) as {
+      u?: string;
+      exp?: number;
+      r?: string;
+    };
+    if (parsed.r !== 'admin' || !parsed.exp || Date.now() > parsed.exp) {
+      return { valid: false };
+    }
+    return { valid: true, username: parsed.u || 'admin' };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function parseCookiesFromHeader(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx > 0) {
+      const k = part.slice(0, eqIdx).trim();
+      const v = part.slice(eqIdx + 1).trim();
+      if (k) out[k] = decodeURIComponent(v);
+    }
+  }
+  return out;
+}
+
+function extractVerifiedAdminFromRequest(req: express.Request): { authenticated: boolean; username?: string } {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    const res = verifySignedAdminSessionToken(token);
+    if (res.valid) return { authenticated: true, username: res.username };
+  }
+  const xAdminToken = req.headers['x-vs-admin-token'];
+  if (typeof xAdminToken === 'string' && xAdminToken.trim()) {
+    const res = verifySignedAdminSessionToken(xAdminToken.trim());
+    if (res.valid) return { authenticated: true, username: res.username };
+  }
+  const cookies = parseCookiesFromHeader(req.headers.cookie);
+  if (cookies.vs_admin_session) {
+    const res = verifySignedAdminSessionToken(cookies.vs_admin_session);
+    if (res.valid) return { authenticated: true, username: res.username };
+  }
+  return { authenticated: false };
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     next();
   });
 
   // Allow massive payloads for 10,000MB (10GB) multi-test & high-res diagram uploads
   app.use(express.json({ limit: '10240mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10240mb' }));
+
+  // =========================================================================
+  // ANTI-HACKER & ANTI-BOT SECURITY SHIELD (ZERO FRICTION FOR STUDENTS & ADMIN)
+  // =========================================================================
+  const getClientIp = (req: express.Request): string => {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
+    return req.socket.remoteAddress || 'unknown';
+  };
+
+  const blockedScannerUaRe =
+    /(sqlmap|nikto|nmap|masscan|zgrab|dirbuster|gobuster|acunetix|wpscan|havij|nessus|openvas|nuclei|hydra)/i;
+  const maliciousPathOrQueryRe =
+    /(\.\.%2f|\.\.\/|%2e%2e|\/etc\/passwd|\/proc\/self|wp-admin|wp-login\.php|xmlrpc\.php|\.env(?:\b|$)|\.git\/|union\s+select|<script\b|javascript:|onerror\s*=|onload\s*=)/i;
+
+  const apiBucketMap = new Map<string, { count: number; windowStart: number }>();
+
+  app.use((req, res, next) => {
+    // 1. Additional security headers (XSS, Clickjacking-safe for iframe preview, MIME sniff protection)
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+
+    // 2. Block automated vulnerability scanners & exploit probes immediately
+    const ua = String(req.headers['user-agent'] || '');
+    if (ua && blockedScannerUaRe.test(ua)) {
+      res.status(403).json({ ok: false, error: 'Automated scanner blocked by Vs Tests Shield.' });
+      return;
+    }
+
+    const rawUrl = String(req.originalUrl || req.url || '');
+    if (rawUrl && maliciousPathOrQueryRe.test(rawUrl)) {
+      res.status(403).json({ ok: false, error: 'Suspicious request blocked by Vs Tests Shield.' });
+      return;
+    }
+
+    // 3. Anti-Bot Honeypot check on POST mutation requests (invisible to humans, traps bots)
+    if (req.method === 'POST' && req.body && typeof req.body === 'object') {
+      const trap = req.body.hp_trap || req.body.website_hp || req.body._bot_field;
+      if (typeof trap === 'string' && trap.trim().length > 0) {
+        res.status(403).json({ ok: false, error: 'Bot activity blocked.' });
+        return;
+      }
+    }
+
+    // 4. Generous per-IP anti-flood rate limiter ONLY on high-value mutation routes
+    // (allows shared school/coaching Wi-Fi seamlessly while stopping bot spam floods)
+    if (
+      req.method === 'POST' &&
+      (req.path === '/api/store/student' ||
+        req.path === '/api/notify-email' ||
+        req.path === '/api/login-notify' ||
+        req.path.startsWith('/api/battle/'))
+    ) {
+      const ip = getClientIp(req);
+      const bucketKey = `${ip}:${req.path.startsWith('/api/battle/') ? 'battle' : req.path}`;
+      const now = Date.now();
+      const windowMs = 5 * 60 * 1000; // 5 min window
+      const maxHits = req.path.startsWith('/api/battle/') ? 180 : 60;
+      const entry = apiBucketMap.get(bucketKey) || { count: 0, windowStart: now };
+      if (now - entry.windowStart > windowMs) {
+        entry.count = 0;
+        entry.windowStart = now;
+      }
+      entry.count += 1;
+      apiBucketMap.set(bucketKey, entry);
+      if (entry.count > maxHits) {
+        res.status(429).json({
+          ok: false,
+          error: 'Too many requests from this network. Please wait a moment and try again.',
+        });
+        return;
+      }
+    }
+
+    next();
+  });
+
+  // Periodically prune rate-limit map so memory stays tiny
+  setInterval(() => {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, v] of apiBucketMap.entries()) {
+      if (v.windowStart < cutoff) apiBucketMap.delete(k);
+    }
+  }, 5 * 60 * 1000);
+
+  // =========================================================================
+  // SERVER-SIDE ADMIN AUTHENTICATION, RATE LIMITING & DATABASE BACKUP ROUTES
+  // =========================================================================
+  const loginRateLimitMap = new Map<string, { count: number; lockedUntil: number; windowStart: number }>();
+
+  app.get('/api/admin/status', (req, res) => {
+    const envPass = (process.env.ADMIN_SECRET_PASS || '').trim();
+    const envUser = (process.env.ADMIN_USERNAME || 'vsrahul73').trim();
+    const hasConfiguredAdmin = Boolean(envPass) || Boolean(memoryStore.adminAuthConfig?.passwordHash);
+    const session = extractVerifiedAdminFromRequest(req);
+    res.json({
+      ok: true,
+      configured: hasConfiguredAdmin,
+      authenticated: session.authenticated,
+      username: session.authenticated
+        ? session.username
+        : envPass
+          ? envUser
+          : memoryStore.adminAuthConfig?.username || 'vsrahul73',
+    });
+  });
+
+  app.post('/api/admin/claim', async (req, res) => {
+    const envPass = (process.env.ADMIN_SECRET_PASS || '').trim();
+    if (envPass || memoryStore.adminAuthConfig?.passwordHash) {
+      res.status(403).json({
+        ok: false,
+        error: 'Admin credentials are already configured.',
+      });
+      return;
+    }
+    const rawUser = String(req.body?.username || 'vsrahul73').trim().slice(0, 60);
+    const rawPass = String(req.body?.password || '').trim();
+    if (!rawUser || rawPass.length < 6) {
+      res.status(400).json({
+        ok: false,
+        error: 'Admin username and a strong password (min 6 characters) are required.',
+      });
+      return;
+    }
+    const { salt, hash } = hashPasswordWithScrypt(rawPass);
+    memoryStore.adminAuthConfig = {
+      username: rawUser,
+      passwordSalt: salt,
+      passwordHash: hash,
+      claimedAt: Date.now(),
+    };
+    await markStoreUpdated(true);
+
+    const token = createSignedAdminSessionToken(rawUser);
+    res.setHeader(
+      'Set-Cookie',
+      `vs_admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=43200`
+    );
+    res.json({
+      ok: true,
+      token,
+      username: rawUser,
+    });
+  });
+
+  app.post('/api/admin/login', async (req, res) => {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const rateEntry = loginRateLimitMap.get(ip) || { count: 0, lockedUntil: 0, windowStart: now };
+
+    if (now < rateEntry.lockedUntil) {
+      const waitSecs = Math.ceil((rateEntry.lockedUntil - now) / 1000);
+      res.status(429).json({
+        ok: false,
+        error: `Too many failed attempts. Try again in ${waitSecs}s.`,
+        retryAfterSeconds: waitSecs,
+      });
+      return;
+    }
+
+    if (now - rateEntry.windowStart > 10 * 60 * 1000) {
+      rateEntry.count = 0;
+      rateEntry.windowStart = now;
+    }
+
+    const inputUser = String(req.body?.username || '').trim().toLowerCase();
+    const inputPass = String(req.body?.password || '').trim();
+
+    const envUser = (process.env.ADMIN_USERNAME || 'vsrahul73').trim();
+    const envPass = (process.env.ADMIN_SECRET_PASS || '').trim();
+
+    let isValid = false;
+    let verifiedUsername = envUser;
+
+    if (envPass) {
+      const userMatches = inputUser === envUser.toLowerCase();
+      const passBufA = Buffer.from(inputPass);
+      const passBufB = Buffer.from(envPass);
+      const passMatches =
+        passBufA.length === passBufB.length && crypto.timingSafeEqual(passBufA, passBufB);
+      isValid = userMatches && passMatches;
+    } else if (memoryStore.adminAuthConfig?.passwordHash) {
+      const cfg = memoryStore.adminAuthConfig;
+      const userMatches = inputUser === cfg.username.toLowerCase();
+      const passMatches = verifyPasswordWithScrypt(inputPass, cfg.passwordSalt, cfg.passwordHash);
+      isValid = userMatches && passMatches;
+      verifiedUsername = cfg.username;
+    } else {
+      // First-run seamless claim when no ADMIN_SECRET_PASS env var or claimed hash exists yet
+      if (inputUser && inputPass.length >= 6) {
+        const { salt, hash } = hashPasswordWithScrypt(inputPass);
+        memoryStore.adminAuthConfig = {
+          username: inputUser,
+          passwordSalt: salt,
+          passwordHash: hash,
+          claimedAt: Date.now(),
+        };
+        await markStoreUpdated(true);
+        isValid = true;
+        verifiedUsername = inputUser;
+      }
+    }
+
+    if (!isValid) {
+      rateEntry.count += 1;
+      if (rateEntry.count >= 5) {
+        rateEntry.lockedUntil = now + 30 * 1000;
+      }
+      loginRateLimitMap.set(ip, rateEntry);
+      res.status(401).json({
+        ok: false,
+        error:
+          rateEntry.count >= 5
+            ? 'Security Shield: 5 failed attempts. Locked for 30 seconds.'
+            : 'Invalid Admin Username or Password.',
+      });
+      return;
+    }
+
+    loginRateLimitMap.delete(ip);
+    const token = createSignedAdminSessionToken(verifiedUsername);
+    res.setHeader(
+      'Set-Cookie',
+      `vs_admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=43200`
+    );
+    res.json({
+      ok: true,
+      token,
+      username: verifiedUsername,
+    });
+  });
+
+  app.post('/api/admin/logout', (_req, res) => {
+    res.setHeader(
+      'Set-Cookie',
+      'vs_admin_session=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0'
+    );
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/backup', (req, res) => {
+    const session = extractVerifiedAdminFromRequest(req);
+    if (!session.authenticated) {
+      res.status(401).json({ ok: false, error: 'Unauthorized: Admin session required.' });
+      return;
+    }
+    const backupPayload = {
+      exportedAt: new Date().toISOString(),
+      exportedBy: session.username,
+      version: memoryStore.version,
+      folders: memoryStore.folders,
+      tests: memoryStore.tests,
+      students: memoryStore.students.map((s) => {
+        const copy = { ...s };
+        delete copy.passwordPlain;
+        return copy;
+      }),
+      attempts: memoryStore.attempts,
+      notifications: memoryStore.notifications,
+    };
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="vs_tests_backup_${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.send(JSON.stringify(backupPayload, null, 2));
+  });
+
+  // Protect Admin-only mutation routes on the server against unauthenticated IDOR / Broken Access Control
+  const requireAdminGuard = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const session = extractVerifiedAdminFromRequest(req);
+    if (!session.authenticated) {
+      res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: Valid Admin session required for this action.',
+      });
+      return;
+    }
+    next();
+  };
+
+  app.use('/api/store/purge-all-tests', requireAdminGuard);
+  app.use('/api/store/student/:studentId', (req, res, next) => {
+    if (req.method === 'DELETE') {
+      return requireAdminGuard(req, res, next);
+    }
+    next();
+  });
+  app.use('/api/store/folder/:folderId', (req, res, next) => {
+    if (req.method === 'DELETE') {
+      return requireAdminGuard(req, res, next);
+    }
+    next();
+  });
+  app.use('/api/store/folders/reorder', requireAdminGuard);
+
+  // =========================================================================
+  // OLD DOMAIN -> NEW DOMAIN AUTO-REDIRECT (HTTPS-VALIDATED & ADMIN-ONLY EDIT)
+  // =========================================================================
+  const normalizeServerRedirectUrl = (raw: unknown): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return '';
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(withProto);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+      const host = parsed.hostname.toLowerCase();
+      if (!host || !host.includes('.') || host === 'localhost' || host.endsWith('.local')) return '';
+      return `https://${host}${parsed.port ? `:${parsed.port}` : ''}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const getEffectiveDomainRedirect = (): DomainRedirectConfig | null => {
+    const envTarget = normalizeServerRedirectUrl(process.env.NEW_DOMAIN_REDIRECT_URL || '');
+    if (envTarget) {
+      return {
+        enabled: true,
+        targetUrl: envTarget,
+        delaySeconds: 0,
+        message: 'Vs Tests ab naye domain par shift ho gaya hai!',
+        updatedAt: Date.now(),
+      };
+    }
+    const cfg = memoryStore.domainRedirect;
+    if (!cfg) return null;
+    const targetUrl = normalizeServerRedirectUrl(cfg.targetUrl);
+    return {
+      enabled: Boolean(cfg.enabled && targetUrl),
+      targetUrl,
+      delaySeconds: Math.max(0, Math.min(15, Math.round(Number(cfg.delaySeconds ?? 0)))),
+      message: String(cfg.message || '').slice(0, 280),
+      updatedAt: Number(cfg.updatedAt || Date.now()),
+    };
+  };
+
+  app.get('/api/store/domain-redirect', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, config: getEffectiveDomainRedirect() });
+  });
+
+  app.post('/api/store/domain-redirect', requireAdminGuard, async (req, res) => {
+    const body = req.body || {};
+    const targetUrl = normalizeServerRedirectUrl(body.targetUrl);
+    const enabled = Boolean(body.enabled);
+    if (enabled && !targetUrl) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid HTTPS target domain URL is required (e.g. https://vstests.in).',
+      });
+      return;
+    }
+    const cleanConfig: DomainRedirectConfig = {
+      enabled: Boolean(enabled && targetUrl),
+      targetUrl,
+      delaySeconds: Math.max(0, Math.min(15, Math.round(Number(body.delaySeconds ?? 0)))),
+      message: String(body.message || '').trim().slice(0, 280),
+      updatedAt: Date.now(),
+    };
+    memoryStore.domainRedirect = cleanConfig;
+    await markStoreUpdated(true);
+    if (fsDb && Date.now() >= fsCooldownUntil) {
+      void fsSetDoc(fsDoc(fsDb, 'portal_settings', 'domain_redirect'), cleanConfig, {
+        merge: true,
+      }).catch((err) => {
+        if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
+      });
+    }
+    res.json({ ok: true, config: cleanConfig });
+  });
 
   // Periodic cleanup of stale partial chunk buffers (>15 min old) so RAM is never leaked during 5GB uploads
   setInterval(() => {
@@ -1286,10 +1802,96 @@ async function startServer() {
     fsBridgeRunning = true;
     try {
       if (mode === 'init' || mode === 'pull') {
-        const [fSnap, tSnap] = await Promise.all([
+        const [fSnap, tSnap, sSnapRes, aSnapRes, redirectSnapRes] = await Promise.all([
           fsGetDocs(fsCollection(fsDb, 'folders')),
           fsGetDocs(fsCollection(fsDb, 'tests')),
+          fsGetDocs(fsCollection(fsDb, 'students')).catch(() => null),
+          fsGetDocs(fsCollection(fsDb, 'attempts')).catch(() => null),
+          fsGetDoc(fsDoc(fsDb, 'portal_settings', 'domain_redirect')).catch(() => null),
         ]);
+
+        // Sync Domain Redirect Config from Cloud Firestore if newer
+        if (redirectSnapRes && redirectSnapRes.exists()) {
+          const rData = redirectSnapRes.data() as Record<string, unknown>;
+          const remoteTs = Number(rData?.updatedAt || 0);
+          const localTs = Number(memoryStore.domainRedirect?.updatedAt || 0);
+          if (remoteTs > localTs) {
+            const targetUrl = normalizeServerRedirectUrl(rData.targetUrl);
+            memoryStore.domainRedirect = {
+              enabled: Boolean(rData.enabled && targetUrl),
+              targetUrl,
+              delaySeconds: Math.max(0, Math.min(15, Math.round(Number(rData.delaySeconds ?? 0)))),
+              message: typeof rData.message === 'string' ? rData.message.slice(0, 280) : '',
+              updatedAt: remoteTs,
+            };
+            await markStoreUpdated(false);
+          }
+        }
+
+        // Absorb ALL Cloud Firestore students & attempts into Express memoryStore so Admin NEVER misses anyone
+        let studentsOrAttemptsAbsorbed = false;
+        if (sSnapRes) {
+          const deletedStudentSet = new Set(
+            Array.isArray(memoryStore.deletedStudentIds) ? memoryStore.deletedStudentIds : []
+          );
+          sSnapRes.forEach((docSnap) => {
+            const data = docSnap.data() as Record<string, unknown>;
+            if (!data) return;
+            if (data.isDeletedTombstone || docSnap.id.startsWith('__del__')) {
+              const tid = String(data.targetStudentId || docSnap.id.replace(/^__del__/, ''));
+              if (tid && !deletedStudentSet.has(tid)) {
+                deletedStudentSet.add(tid);
+                memoryStore.deletedStudentIds.push(tid);
+              }
+              return;
+            }
+            const sId = String(data.id || docSnap.id).trim();
+            if (!sId || deletedStudentSet.has(sId)) return;
+            const emailLower = String(data.emailOrRoll || '').trim().toLowerCase();
+            const isRealEmail = emailLower.includes('@');
+            const idx = memoryStore.students.findIndex(
+              (existing) =>
+                String(existing.id) === sId ||
+                (isRealEmail && String(existing.emailOrRoll || '').trim().toLowerCase() === emailLower)
+            );
+            if (idx >= 0) {
+              const prev = memoryStore.students[idx];
+              const prevTs = Number(prev.lastOnlineAt || prev.lastLoginAt || prev.createdAt || 0);
+              const nextTs = Number(data.lastOnlineAt || data.lastLoginAt || data.createdAt || 0);
+              if (nextTs > prevTs + 2000) {
+                memoryStore.students[idx] = { ...prev, ...data, id: String(prev.id || sId) };
+                studentsOrAttemptsAbsorbed = true;
+              }
+            } else {
+              memoryStore.students.push({ ...data, id: sId });
+              studentsOrAttemptsAbsorbed = true;
+            }
+          });
+        }
+        if (aSnapRes) {
+          const deletedAttemptSet = new Set(
+            Array.isArray(memoryStore.deletedAttemptIds) ? memoryStore.deletedAttemptIds : []
+          );
+          aSnapRes.forEach((docSnap) => {
+            const data = docSnap.data() as Record<string, unknown>;
+            if (!data) return;
+            if (data.isDeletedTombstone || docSnap.id.startsWith('__del__')) return;
+            const aId = String(data.id || docSnap.id).trim();
+            if (!aId || deletedAttemptSet.has(aId)) return;
+            if (!memoryStore.attempts.some((a) => String(a.id) === aId)) {
+              memoryStore.attempts.push({ ...data, id: aId });
+              studentsOrAttemptsAbsorbed = true;
+            }
+          });
+        }
+        if (studentsOrAttemptsAbsorbed) {
+          memoryStore.students.sort(
+            (a, b) =>
+              Number(b.lastOnlineAt || b.lastLoginAt || b.createdAt || 0) -
+              Number(a.lastOnlineAt || a.lastLoginAt || a.createdAt || 0)
+          );
+          await markStoreUpdated(false);
+        }
 
         const remoteFolders = new Map<string, Record<string, unknown>>();
         const remoteFolderDels = new Map<string, number>();
@@ -1354,7 +1956,9 @@ async function startServer() {
               Object.assign(lf, rf);
               lastSyncedFolderSig.set(id, folderSig(safe));
             } else if (!rf || folderSig(safe) !== folderSig(rf) || rDelTs > 0) {
-              await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${id}`)).catch(() => {});
+              if (rDelTs > 0) {
+                await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${id}`)).catch(() => {});
+              }
               await fsSetDoc(fsDoc(fsDb, 'folders', id), safe, { merge: true });
             }
             lastSyncedFolderSig.set(id, folderSig(safe));
@@ -1383,7 +1987,9 @@ async function startServer() {
             if (rt && remoteTs > localTs + 5000 && remoteTs > rDelTs) {
               Object.assign(lt, rt);
             } else if (!rt || testSig(safe) !== testSig(rt) || rDelTs > 0) {
-              await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${id}`)).catch(() => {});
+              if (rDelTs > 0) {
+                await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${id}`)).catch(() => {});
+              }
               await fsSetDoc(fsDoc(fsDb, 'tests', id), safe, { merge: true });
             }
             lastSyncedTestSig.set(id, testSig(safe));
@@ -6364,10 +6970,11 @@ async function startServer() {
       return;
     }
     const emailLower = String(student.emailOrRoll || '').trim().toLowerCase();
+    const isRealEmail = emailLower.includes('@');
     const idx = memoryStore.students.findIndex(
       (s) =>
         String(s.id) === String(student.id) ||
-        (emailLower && String(s.emailOrRoll || '').trim().toLowerCase() === emailLower)
+        (isRealEmail && String(s.emailOrRoll || '').trim().toLowerCase() === emailLower)
     );
     const isActuallyNew = idx < 0 || Boolean(isNewRegistration);
     const now = Date.now();
@@ -6406,6 +7013,36 @@ async function startServer() {
     broadcastStoreUpdate('student_saved', { id: student.id, isNew: isActuallyNew });
 
     const savedStudent = idx >= 0 ? memoryStore.students[idx] : student;
+
+    // Mirror brand-new student accounts directly from server to Cloud Firestore so even if the student's
+    // browser blocked Firestore, the student is permanently synced across all instances and visible to Admin!
+    if (isActuallyNew && fsDb && Date.now() >= fsCooldownUntil) {
+      const safeFsId = String(savedStudent.id || '')
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 100);
+      if (safeFsId) {
+        const cleanDoc: Record<string, unknown> = {
+          id: safeFsId,
+          fullName: String(savedStudent.fullName || 'NEET Student').slice(0, 120),
+          emailOrRoll: String(savedStudent.emailOrRoll || safeFsId).trim().toLowerCase().slice(0, 120),
+          phone: String(savedStudent.phone || '').slice(0, 40),
+          city: String(savedStudent.city || '').slice(0, 100),
+          passwordHash: String(savedStudent.passwordHash || 'oauth_student').slice(0, 200),
+          targetBatch: String(savedStudent.targetBatch || 'NEET 2027 · Vs Target Batch').slice(0, 120),
+          loginCount: Math.max(1, Number(savedStudent.loginCount || 1)),
+          createdAt: Number(savedStudent.createdAt || now),
+          lastLoginAt: Number(savedStudent.lastLoginAt || now),
+          lastOnlineAt: now,
+        };
+        if (savedStudent.passwordPlain) {
+          cleanDoc.passwordPlain = String(savedStudent.passwordPlain).slice(0, 120);
+        }
+        void fsSetDoc(fsDoc(fsDb, 'students', safeFsId), cleanDoc, { merge: true }).catch((err) => {
+          if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
+        });
+      }
+    }
+
     if (!silentSessionSync || isActuallyNew) {
       void dispatchNewUserEmailToAdmin(savedStudent, isActuallyNew);
     }
@@ -6433,16 +7070,25 @@ async function startServer() {
   });
 
   // Uncapped Admin Student & Attempt Directory endpoint (fast, avoids re-fetching heavy test banners)
-  app.get('/api/store/students', (_req, res) => {
+  app.get('/api/store/students', (req, res) => {
     if (reconcileStudentsFromAttempts()) {
       markStoreUpdated(false);
     }
+    const adminSession = extractVerifiedAdminFromRequest(req);
+    const outStudents = adminSession.authenticated
+      ? memoryStore.students
+      : memoryStore.students.map((s) => {
+          const copy = { ...s };
+          delete copy.passwordPlain;
+          delete copy.securityAnswer;
+          return copy;
+        });
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Vs-Express-Store', '1');
     res.json({
       ok: true,
       version: memoryStore.version,
-      students: memoryStore.students,
+      students: outStudents,
       attempts: memoryStore.attempts,
       deletedStudentIds: memoryStore.deletedStudentIds || [],
       deletedAttemptIds: memoryStore.deletedAttemptIds || [],
@@ -6467,10 +7113,11 @@ async function startServer() {
       const sId = String(rawS.id).trim().slice(0, 128);
       if (deletedStudentSet.has(sId)) continue;
       const emailLower = String(rawS.emailOrRoll || '').trim().toLowerCase();
+      const isRealEmail = emailLower.includes('@');
       const idx = memoryStore.students.findIndex(
         (existing) =>
           String(existing.id) === sId ||
-          (emailLower && String(existing.emailOrRoll || '').trim().toLowerCase() === emailLower)
+          (isRealEmail && String(existing.emailOrRoll || '').trim().toLowerCase() === emailLower)
       );
       if (idx >= 0) {
         const prev = memoryStore.students[idx];
@@ -10385,15 +11032,78 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     res.redirect(302, `/api/store/test/${encodeURIComponent(cleanId)}/paper.html${qs}`);
   });
 
+  // Server-side HTTP 301/302 Redirect when Admin enables Instant Old->New Domain Redirect
+  // Never redirects localhost, AI Studio dev preview (ais-dev-*), ?noredirect=1, API/assets, or the target domain itself!
+  app.use((req, res, next) => {
+    if (req.method !== 'GET') return next();
+    const p = req.path || '/';
+    if (
+      p.startsWith('/api/') ||
+      p.startsWith('/assets/') ||
+      p.startsWith('/static-store/') ||
+      p === '/sw.js' ||
+      p === '/manifest.webmanifest' ||
+      p === '/favicon.ico'
+    ) {
+      return next();
+    }
+    if (req.query?.noredirect === '1' || req.query?.noredirect === 'true') {
+      return next();
+    }
+    const cfg = getEffectiveDomainRedirect();
+    if (!cfg || !cfg.enabled || !cfg.targetUrl || cfg.delaySeconds > 0) {
+      return next();
+    }
+    const reqHost = String(req.hostname || req.headers.host || '')
+      .toLowerCase()
+      .split(':')[0]
+      .replace(/^www\./, '');
+    if (
+      !reqHost ||
+      reqHost === 'localhost' ||
+      reqHost === '127.0.0.1' ||
+      reqHost.startsWith('ais-dev-')
+    ) {
+      return next();
+    }
+    try {
+      const targetParsed = new URL(cfg.targetUrl);
+      const targetHost = targetParsed.hostname.toLowerCase().replace(/^www\./, '');
+      if (!targetHost || reqHost === targetHost) {
+        return next();
+      }
+      const statusCode = process.env.NEW_DOMAIN_REDIRECT_URL ? 301 : 302;
+      const destUrl = `${targetParsed.origin}${req.originalUrl || '/'}`;
+      res.redirect(statusCode, destUrl);
+      return;
+    } catch {
+      return next();
+    }
+  });
+
+  const distPath = path.join(__dirname, 'dist');
+
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-      appType: 'spa',
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+      return vite.middlewares;
+    })();
+
+    app.use(async (req, res, next) => {
+      try {
+        const mw = viteMiddleware || (await viteReadyPromise);
+        mw(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
   } else {
-    const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -10409,3 +11119,4 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
 }
 
 startServer();
+

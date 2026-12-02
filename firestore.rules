@@ -199,6 +199,28 @@ service cloud.firestore {
       allow delete: if isValidId(attemptId);
     }
 
+    function isValidDomainRedirect(data) {
+      return data.enabled is bool &&
+             data.targetUrl is string &&
+             data.targetUrl.size() <= 300 &&
+             (data.targetUrl == '' || data.targetUrl.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(:[0-9]{1,5})?$')) &&
+             data.delaySeconds is number &&
+             data.delaySeconds >= 0 &&
+             data.delaySeconds <= 15 &&
+             (!('message' in data) || (data.message is string && data.message.size() <= 300)) &&
+             data.updatedAt is number;
+    }
+
+    // ===============================================================
+    // Portal Settings Collection (Domain Change Auto-Redirect Config)
+    // ===============================================================
+    match /portal_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if false;
+      allow create, update: if settingId == 'domain_redirect' && isValidDomainRedirect(request.resource.data);
+      allow delete: if false;
+    }
+
     // ===============================================================
     // 1v1 Live NEET Quiz Battle Rooms (Cross-Instance Real-Time Sync)
     // ===============================================================

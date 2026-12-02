@@ -394,6 +394,173 @@
   background: #475569;
 }
 
+/* =========================================================================
+   VS TESTS — OPENING SPLASH SCREEN & SMOOTH PORTAL MICRO-ANIMATIONS
+   ========================================================================= */
+@keyframes vsSplashOrbSpin {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  50% {
+    transform: rotate(180deg) scale(1.04);
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+@keyframes vsSplashOrbReverse {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes vsSplashLogoPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.72) translateY(14px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.04) translateY(-2px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes vsSplashTitleSlide {
+  0% {
+    opacity: 0;
+    transform: translateY(18px);
+    letter-spacing: 0.22em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    letter-spacing: 0.06em;
+  }
+}
+
+@keyframes vsSplashProgressFill {
+  0% {
+    transform: scaleX(0);
+  }
+  45% {
+    transform: scaleX(0.68);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes vsFadeUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes vsGentleFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+@keyframes vsShimmerSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+  }
+}
+
+.vs-splash-orb-outer {
+  animation: vsSplashOrbSpin 8s linear infinite;
+  will-change: transform;
+}
+
+.vs-splash-orb-inner {
+  animation: vsSplashOrbReverse 5.5s linear infinite;
+  will-change: transform;
+}
+
+.vs-splash-logo-pop {
+  animation: vsSplashLogoPop 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vs-splash-title-slide {
+  animation: vsSplashTitleSlide 0.72s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+}
+
+.vs-splash-progress-bar {
+  transform-origin: left center;
+  animation: vsSplashProgressFill 1.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vs-fade-up {
+  animation: vsFadeUp 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.vs-float-gentle {
+  animation: vsGentleFloat 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.vs-card-lift {
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.2s ease;
+}
+
+.vs-card-lift:hover {
+  transform: translate3d(0, -3px, 0);
+}
+
+.vs-card-lift:active {
+  transform: scale(0.985);
+}
+
+.vs-shimmer-btn {
+  position: relative;
+  overflow: hidden;
+}
+
+.vs-shimmer-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  transform: translateX(-120%) skewX(-18deg);
+  pointer-events: none;
+}
+
+.vs-shimmer-btn:hover::after {
+  animation: vsShimmerSweep 0.75s ease forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vs-splash-orb-outer,
+  .vs-splash-orb-inner,
+  .vs-splash-logo-pop,
+  .vs-splash-title-slide,
+  .vs-fade-up,
+  .vs-float-gentle {
+    animation: none !important;
+  }
+}
+
 @media print {
   .no-print {
     display: none !important;
@@ -403,3 +570,4 @@
     color: #000000 !important;
   }
 }
+

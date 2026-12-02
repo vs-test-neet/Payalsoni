@@ -27,6 +27,7 @@ import firebaseConfig from '../firebase-applet-config.json';
 import {
   CbtQuestion,
   CbtTestMeta,
+  DomainRedirectConfig,
   FirestoreErrorInfo,
   GlobalAttachmentPdf,
   OperationType,
@@ -63,6 +64,8 @@ export const db = getFirestore(app, configuredFirestoreDbId);
 export const googleProvider = new GoogleAuthProvider();
 
 const FIRESTORE_QUOTA_COOLDOWN_KEY = 'vs_firestore_quota_cooldown_until_v2';
+const FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY = 'vs_firestore_write_quota_cooldown_until_v1';
+const FIRESTORE_READ_QUOTA_COOLDOWN_KEY = 'vs_firestore_read_quota_cooldown_until_v1';
 const STUDENT_FS_WRITE_THROTTLE_KEY = 'vs_firestore_student_sync_ts_v1';
 let firestoreNetworkDisabledForQuota = false;
 let loggedQuotaPauseWarningThisSession = false;
@@ -92,9 +95,9 @@ function computeNextPacificMidnightResetMs(): number {
   }
 }
 
-function readPersistedQuotaCooldown(): number {
+function readPersistedTs(key: string): number {
   try {
-    const raw = localStorage.getItem(FIRESTORE_QUOTA_COOLDOWN_KEY);
+    const raw = localStorage.getItem(key);
     const ts = Number(raw || 0);
     return Number.isFinite(ts) && ts > Date.now() ? ts : 0;
   } catch {
@@ -102,7 +105,13 @@ function readPersistedQuotaCooldown(): number {
   }
 }
 
-let firestoreQuotaCooldownUntil = readPersistedQuotaCooldown();
+let firestoreWriteQuotaCooldownUntil = readPersistedTs(FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY);
+let firestoreReadQuotaCooldownUntil = readPersistedTs(FIRESTORE_READ_QUOTA_COOLDOWN_KEY);
+// Keep legacy key synced only for write-quota awareness; never let a write-only quota block Admin reads!
+let firestoreQuotaCooldownUntil = Math.max(
+  firestoreWriteQuotaCooldownUntil,
+  readPersistedTs(FIRESTORE_QUOTA_COOLDOWN_KEY)
+);
 
 function pauseFirestoreNetworkForQuota() {
   try {
@@ -115,40 +124,62 @@ function pauseFirestoreNetworkForQuota() {
   void disableNetwork(db).catch(() => {});
 }
 
-if (firestoreQuotaCooldownUntil > Date.now()) {
+// Only disable the full Firestore network on boot if READ quota is also exhausted
+if (firestoreReadQuotaCooldownUntil > Date.now()) {
   pauseFirestoreNetworkForQuota();
 }
 
 // Intercept internal @firebase/firestore WriteStream/ListenStream `resource-exhausted` & backoff logs.
-// Firestore SDK does not reject pending setDoc/updateDoc promises on quota exhaustion — it retries forever
-// with backoff and spams console.error. Intercepting here halts the retry stream immediately on the 1st hit.
+// Separates WRITE quota vs READ quota so hitting free daily write units never blinds Admin from reading students!
 try {
   onLog((log) => {
     const combined = `${log.message || ''} ${(log.args || []).map((a) => String(a ?? '')).join(' ')}`;
     const lower = combined.toLowerCase();
-    const isQuotaOrBackoff =
+    const isWriteQuota =
+      lower.includes('free daily write units') ||
+      (lower.includes("rpc 'write'") && (lower.includes('resource-exhausted') || lower.includes('quota')));
+    const isReadQuota =
+      lower.includes('free daily read units') ||
+      (lower.includes("rpc 'listen'") && (lower.includes('resource-exhausted') || lower.includes('quota')));
+    const isGenericQuota =
       lower.includes('resource-exhausted') ||
       lower.includes('quota limit exceeded') ||
       lower.includes('quota exceeded') ||
-      lower.includes('free daily write units') ||
-      lower.includes('free daily read units') ||
       lower.includes('using maximum backoff delay');
 
-    if (isQuotaOrBackoff) {
-      firestoreQuotaCooldownUntil = Math.max(
-        firestoreQuotaCooldownUntil,
-        computeNextPacificMidnightResetMs()
-      );
-      try {
-        localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
-      } catch {
-        // ignore
+    if (isWriteQuota || isReadQuota || isGenericQuota) {
+      const nextReset = computeNextPacificMidnightResetMs();
+      if (isReadQuota) {
+        firestoreReadQuotaCooldownUntil = Math.max(firestoreReadQuotaCooldownUntil, nextReset);
+        try {
+          localStorage.setItem(FIRESTORE_READ_QUOTA_COOLDOWN_KEY, String(firestoreReadQuotaCooldownUntil));
+        } catch {
+          // ignore
+        }
+        pauseFirestoreNetworkForQuota();
       }
-      pauseFirestoreNetworkForQuota();
+      if (isWriteQuota || isGenericQuota) {
+        firestoreWriteQuotaCooldownUntil = Math.max(firestoreWriteQuotaCooldownUntil, nextReset);
+        firestoreQuotaCooldownUntil = Math.max(firestoreQuotaCooldownUntil, nextReset);
+        try {
+          localStorage.setItem(FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY, String(firestoreWriteQuotaCooldownUntil));
+          localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
+        } catch {
+          // ignore
+        }
+        // Silence noisy write-stream retries without killing read capability
+        try {
+          setLogLevel('silent');
+        } catch {
+          // ignore
+        }
+      }
       if (!loggedQuotaPauseWarningThisSession) {
         loggedQuotaPauseWarningThisSession = true;
         console.warn(
-          'Firestore free daily quota reached; pausing Firestore network sync until next Pacific midnight reset and continuing via Express/local store.'
+          isReadQuota
+            ? 'Firestore free daily read quota reached; continuing via Express/local store.'
+            : 'Firestore free daily write quota reached; pausing Firestore writes while keeping Admin reads active.'
         );
       }
       return;
@@ -207,7 +238,116 @@ void testFirestoreConnection();
 
 export const ADMIN_EMAIL = 'rahulyadav70y@gmail.com';
 export const ADMIN_USERNAME = 'vsrahul73';
-export const ADMIN_SECRET_PASS = 'Vijaylaxmi@123';
+
+// In-memory Admin session token (never stored in localStorage/sessionStorage)
+let activeAdminSessionTokenInMemory = '';
+
+export function setAdminSessionTokenInMemory(token: string): void {
+  activeAdminSessionTokenInMemory = String(token || '').trim();
+}
+
+export function getAdminSessionTokenInMemory(): string {
+  return activeAdminSessionTokenInMemory;
+}
+
+export function getAdminAuthHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extraHeaders || {}) };
+  if (activeAdminSessionTokenInMemory) {
+    headers['Authorization'] = `Bearer ${activeAdminSessionTokenInMemory}`;
+    headers['X-VS-Admin-Token'] = activeAdminSessionTokenInMemory;
+  }
+  return headers;
+}
+
+export async function verifyAdminCredentialsOnServer(
+  username: string,
+  password: string
+): Promise<{ ok: boolean; username?: string; token?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ username, password }),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('json')) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        username?: string;
+        error?: string;
+      };
+      if (res.ok && data.ok) {
+        if (data.token) {
+          setAdminSessionTokenInMemory(data.token);
+        }
+        return { ok: true, username: data.username || username, token: data.token };
+      }
+      return { ok: false, error: data.error || 'Invalid Admin Username or Password.' };
+    }
+  } catch {
+    // Fallback for static Vercel hosts where /api/admin/login is not mounted:
+    // Verify via Firebase Auth signed-in Admin Google email
+  }
+  const currentEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (
+    currentEmail === 'rahulyadav89762@gmail.com' ||
+    currentEmail === ADMIN_EMAIL.toLowerCase()
+  ) {
+    return { ok: true, username: username || ADMIN_USERNAME };
+  }
+  return {
+    ok: false,
+    error: 'Invalid Admin Username or Password. (On static hosts, sign in with Admin Google account first.)',
+  };
+}
+
+export async function checkAdminSessionStatusOnServer(): Promise<{
+  configured: boolean;
+  authenticated: boolean;
+  username: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/status', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders(),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && ct.includes('json')) {
+      const data = (await res.json()) as {
+        configured?: boolean;
+        authenticated?: boolean;
+        username?: string;
+      };
+      return {
+        configured: Boolean(data.configured),
+        authenticated: Boolean(data.authenticated),
+        username: data.username || ADMIN_USERNAME,
+      };
+    }
+  } catch {
+    // ignore on static host
+  }
+  return {
+    configured: true,
+    authenticated: false,
+    username: ADMIN_USERNAME,
+  };
+}
+
+export async function logoutAdminSessionOnServer(): Promise<void> {
+  setAdminSessionTokenInMemory('');
+  try {
+    await fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+  } catch {
+    // ignore
+  }
+}
 
 const LOCAL_TESTS_KEY = 'vs_neet_2027_tests_meta_v3';
 const LOCAL_QUESTIONS_PREFIX = 'vs_neet_2027_q_';
@@ -270,23 +410,44 @@ export function isFirestoreQuotaExceededError(err: unknown): boolean {
   );
 }
 
-export function noteFirestoreQuotaIfNeeded(err: unknown): boolean {
+export function noteFirestoreQuotaIfNeeded(err: unknown, mode: 'read' | 'write' | 'auto' = 'auto'): boolean {
   if (!isFirestoreQuotaExceededError(err)) return false;
-  firestoreQuotaCooldownUntil = Math.max(
-    firestoreQuotaCooldownUntil,
-    computeNextPacificMidnightResetMs()
-  );
-  try {
-    localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
-  } catch {
-    // ignore
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const isReadSpecific = mode === 'read' || msg.includes('free daily read units');
+  const nextReset = computeNextPacificMidnightResetMs();
+
+  if (isReadSpecific) {
+    firestoreReadQuotaCooldownUntil = Math.max(firestoreReadQuotaCooldownUntil, nextReset);
+    try {
+      localStorage.setItem(FIRESTORE_READ_QUOTA_COOLDOWN_KEY, String(firestoreReadQuotaCooldownUntil));
+    } catch {
+      // ignore
+    }
+    pauseFirestoreNetworkForQuota();
+  } else {
+    firestoreWriteQuotaCooldownUntil = Math.max(firestoreWriteQuotaCooldownUntil, nextReset);
+    firestoreQuotaCooldownUntil = Math.max(firestoreQuotaCooldownUntil, nextReset);
+    try {
+      localStorage.setItem(FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY, String(firestoreWriteQuotaCooldownUntil));
+      localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
+    } catch {
+      // ignore
+    }
   }
-  pauseFirestoreNetworkForQuota();
   return true;
 }
 
 export function isFirestoreInQuotaCooldown(): boolean {
-  if (Date.now() >= firestoreQuotaCooldownUntil && firestoreQuotaCooldownUntil > 0) {
+  const now = Date.now();
+  if (now >= firestoreWriteQuotaCooldownUntil && firestoreWriteQuotaCooldownUntil > 0) {
+    firestoreWriteQuotaCooldownUntil = 0;
+    try {
+      localStorage.removeItem(FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  if (now >= firestoreQuotaCooldownUntil && firestoreQuotaCooldownUntil > 0) {
     firestoreQuotaCooldownUntil = 0;
     try {
       localStorage.removeItem(FIRESTORE_QUOTA_COOLDOWN_KEY);
@@ -294,23 +455,40 @@ export function isFirestoreInQuotaCooldown(): boolean {
       // ignore
     }
   }
-  return firestoreNetworkDisabledForQuota || Date.now() < firestoreQuotaCooldownUntil;
+  return now < firestoreWriteQuotaCooldownUntil || now < firestoreQuotaCooldownUntil;
+}
+
+export function isFirestoreReadQuotaExhausted(): boolean {
+  const now = Date.now();
+  if (now >= firestoreReadQuotaCooldownUntil && firestoreReadQuotaCooldownUntil > 0) {
+    firestoreReadQuotaCooldownUntil = 0;
+    try {
+      localStorage.removeItem(FIRESTORE_READ_QUOTA_COOLDOWN_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  return now < firestoreReadQuotaCooldownUntil;
 }
 
 export function isFirestoreQuotaCurrentlyExhausted(): boolean {
-  return Date.now() < firestoreQuotaCooldownUntil || firestoreNetworkDisabledForQuota;
+  return isFirestoreReadQuotaExhausted();
 }
 
 async function resumeFirestoreNetworkForRetry(forceClearCooldown = false): Promise<void> {
   if (forceClearCooldown) {
     firestoreQuotaCooldownUntil = 0;
+    firestoreWriteQuotaCooldownUntil = 0;
+    firestoreReadQuotaCooldownUntil = 0;
     try {
       localStorage.removeItem(FIRESTORE_QUOTA_COOLDOWN_KEY);
+      localStorage.removeItem(FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY);
+      localStorage.removeItem(FIRESTORE_READ_QUOTA_COOLDOWN_KEY);
     } catch {
       // ignore
     }
   }
-  if (firestoreNetworkDisabledForQuota && Date.now() >= firestoreQuotaCooldownUntil) {
+  if (firestoreNetworkDisabledForQuota && Date.now() >= firestoreReadQuotaCooldownUntil) {
     firestoreNetworkDisabledForQuota = false;
     try {
       setLogLevel('error');
@@ -1290,7 +1468,8 @@ export async function reorderFoldersInStore(orderedFolderIds: string[]): Promise
     try {
       await fetch('/api/store/folders/reorder', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ orderedFolderIds }),
       });
     } catch {
@@ -1328,6 +1507,8 @@ export async function deleteFolderFromFirestore(folderId: string): Promise<void>
     try {
       const res = await fetch(`/api/store/folder/${encodeURIComponent(safeId)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
       });
       expressDeleted = res.ok;
     } catch {
@@ -1370,7 +1551,14 @@ async function fetchWithRetry(
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const res = await fetch(url, options);
+      const mergedHeaders = getAdminAuthHeaders(
+        (options.headers as Record<string, string>) || {}
+      );
+      const res = await fetch(url, {
+        ...options,
+        credentials: 'same-origin',
+        headers: mergedHeaders,
+      });
       if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
         return res;
       }
@@ -2871,6 +3059,8 @@ export async function deleteTestFromFirestore(testId: string): Promise<void> {
     try {
       const res = await fetch(`/api/store/test/${encodeURIComponent(safeId)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
       });
       expressDeleted = res.ok;
     } catch {
@@ -3453,16 +3643,18 @@ export async function saveStudentToFirestore(
     }
   }
 
-  // Only write student accounts to Cloud Firestore when Express server did not persist (e.g. static Vercel host)
-  // so the free-tier Firestore daily write quota is never exhausted or triggered on Express deployments.
-  if (!expressSaved && !isFirestoreInQuotaCooldown()) {
-    let shouldMirrorStudentToFirestore = isNewRegistration || isStaticStoreHost;
+  // Always mirror every unique student into Cloud Firestore `students` collection (throttled per student ID
+  // so repeat page refreshes don't waste daily write quota, while every student across Dev/Shared/Vercel
+  // is guaranteed to be permanently visible to the Admin!).
+  if (!isFirestoreInQuotaCooldown()) {
+    let shouldMirrorStudentToFirestore = isNewRegistration || !expressSaved;
     if (!shouldMirrorStudentToFirestore) {
       try {
         const rawMap = localStorage.getItem(STUDENT_FS_WRITE_THROTTLE_KEY);
         const tsMap: Record<string, number> = rawMap ? JSON.parse(rawMap) : {};
         const lastSyncedAt = Number(tsMap[safeId] || 0);
-        if (Date.now() - lastSyncedAt > 6 * 60 * 60 * 1000) {
+        // Mirror once per 12h per unique student ID even when Express saved, ensuring cross-instance visibility
+        if (!lastSyncedAt || Date.now() - lastSyncedAt > 12 * 60 * 60 * 1000) {
           shouldMirrorStudentToFirestore = true;
         }
       } catch {
@@ -3485,7 +3677,7 @@ export async function saveStudentToFirestore(
           }
         }
       } catch (err) {
-        noteFirestoreQuotaIfNeeded(err);
+        noteFirestoreQuotaIfNeeded(err, 'write');
       }
     }
   }
@@ -3545,6 +3737,8 @@ export async function deleteStudentFromFirestore(studentId: string): Promise<voi
     try {
       const res = await fetch(`/api/store/student/${encodeURIComponent(studentId)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
       });
       expressDeleted = res.ok;
     } catch {
@@ -3627,7 +3821,8 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
     try {
       const res = await fetch(`/api/store/students?t=${Date.now()}`, {
         cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache' },
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Cache-Control': 'no-cache' }),
       });
       if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('json')) {
         const parsed = await res.json();
@@ -3644,14 +3839,18 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
   let fsStudents: StudentAccount[] = [];
   let fsAttempts: TestAttempt[] = [];
   let firestoreSynced = false;
-  let quotaExhausted = isFirestoreQuotaCurrentlyExhausted();
+  let quotaExhausted = isFirestoreReadQuotaExhausted();
 
   if (forceRetryFirestore) {
     await resumeFirestoreNetworkForRetry(true);
     quotaExhausted = false;
+  } else if (!quotaExhausted && firestoreNetworkDisabledForQuota) {
+    await resumeFirestoreNetworkForRetry(false);
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  // Always read Cloud Firestore students & attempts unless READ quota specifically is exhausted
+  // (a write-only quota limit must NEVER block Admin from reading all logged-in students!)
+  if (!isFirestoreReadQuotaExhausted()) {
     try {
       const [studentRes, attemptRes] = await Promise.allSettled([
         getDocs(collection(db, 'students')),
@@ -3670,7 +3869,7 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
             fsStudents.push({ ...(item as StudentAccount), id: String(item.id || d.id) });
           }
         });
-      } else if (noteFirestoreQuotaIfNeeded(studentRes.reason)) {
+      } else if (noteFirestoreQuotaIfNeeded(studentRes.reason, 'read')) {
         quotaExhausted = true;
       }
 
@@ -3685,14 +3884,26 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
             fsAttempts.push({ ...(item as TestAttempt), id: String(item.id || d.id) });
           }
         });
-      } else if (noteFirestoreQuotaIfNeeded(attemptRes.reason)) {
+      } else if (noteFirestoreQuotaIfNeeded(attemptRes.reason, 'read')) {
         quotaExhausted = true;
       }
     } catch (err) {
-      if (noteFirestoreQuotaIfNeeded(err)) {
+      if (noteFirestoreQuotaIfNeeded(err, 'read')) {
         quotaExhausted = true;
       }
     }
+  }
+
+  // Also absorb any students cached in localStorage on this device so zero students are ever missed
+  let localCachedStudents: StudentAccount[] = [];
+  try {
+    const rawCache = localStorage.getItem('vs_neet_2027_students_cache_v1');
+    if (rawCache) {
+      const parsed = JSON.parse(rawCache);
+      if (Array.isArray(parsed)) localCachedStudents = parsed;
+    }
+  } catch {
+    // ignore
   }
 
   const deletedStudentSet = new Set(deletedStudentIds);
@@ -3702,7 +3913,9 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
   const addStudent = (s: StudentAccount) => {
     if (!s || !s.id || deletedStudentSet.has(s.id)) return;
     const emailKey = String(s.emailOrRoll || '').trim().toLowerCase();
-    const mapKey = emailKey ? `email:${emailKey}` : `id:${s.id}`;
+    // Only deduplicate by emailOrRoll when it is a real email (contains '@');
+    // distinct students with non-email roll numbers or blank fields keep their own unique ID key!
+    const mapKey = emailKey && emailKey.includes('@') ? `email:${emailKey}` : `id:${s.id}`;
     const prev = studentByKey.get(mapKey);
     if (!prev) {
       studentByKey.set(mapKey, s);
@@ -3718,6 +3931,7 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
 
   for (const s of expressStudents) addStudent(s);
   for (const s of fsStudents) addStudent(s);
+  for (const s of localCachedStudents) addStudent(s);
 
   const attemptById = new Map<string, TestAttempt>();
   for (const a of [...expressAttempts, ...fsAttempts]) {
@@ -3758,4 +3972,165 @@ export async function fetchAllStudentsAndAttemptsForAdmin(
     totalExpress: expressStudents.length,
     totalFirestore: fsStudents.length,
   };
+}
+
+/**
+ * Bulk-import / recover students (from Gmail notifications, CSV, or raw email list) into BOTH Express and Cloud Firestore.
+ */
+export async function bulkImportStudentsToCloudAndServer(
+  newStudents: StudentAccount[]
+): Promise<{ ok: boolean; importedCount: number }> {
+  if (!Array.isArray(newStudents) || newStudents.length === 0) {
+    return { ok: true, importedCount: 0 };
+  }
+  if (!isStaticStoreHost) {
+    try {
+      await fetch('/api/store/students/bulk-merge', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ students: newStudents, attempts: [] }),
+      });
+    } catch {
+      // ignore
+    }
+  }
+  if (!isFirestoreInQuotaCooldown()) {
+    for (const s of newStudents.slice(0, 400)) {
+      const safeId = String(s.id || `stu_${Date.now().toString(36)}`)
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 100);
+      await runFirestoreWriteGuarded(
+        () =>
+          setDoc(
+            doc(db, 'students', safeId),
+            stripUndefined({
+              ...s,
+              id: safeId,
+              emailOrRoll: String(s.emailOrRoll || '').trim().toLowerCase(),
+            }),
+            { merge: true }
+          ),
+        3500
+      ).catch(() => null);
+    }
+  }
+  return { ok: true, importedCount: newStudents.length };
+}
+
+/**
+ * Strictly normalize & validate a target redirect domain URL (HTTPS-only, origin-only, no javascript:/open-redirect).
+ */
+export function normalizeRedirectTargetUrl(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || host === 'localhost' || host.endsWith('.local')) return '';
+    return `https://${host}${parsed.port ? `:${parsed.port}` : ''}`;
+  } catch {
+    return '';
+  }
+}
+
+export async function fetchDomainRedirectConfig(): Promise<DomainRedirectConfig | null> {
+  // 1. Try Express server first (0 Firestore reads)
+  if (!isStaticStoreHost) {
+    try {
+      const res = await fetch(`/api/store/domain-redirect?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('json')) {
+        const data = (await res.json()) as { ok?: boolean; config?: DomainRedirectConfig | null };
+        if (data?.config && typeof data.config.enabled === 'boolean') {
+          return data.config;
+        }
+      }
+    } catch {
+      // fall through to Firestore
+    }
+  }
+
+  // 2. Check Cloud Firestore `portal_settings/domain_redirect` (works on static/Vercel hosts too!)
+  if (!isFirestoreReadQuotaExhausted()) {
+    try {
+      const snap = await getDoc(doc(db, 'portal_settings', 'domain_redirect'));
+      if (snap.exists()) {
+        const d = snap.data() as Record<string, unknown>;
+        const targetUrl = normalizeRedirectTargetUrl(String(d.targetUrl || ''));
+        return {
+          enabled: Boolean(d.enabled && targetUrl),
+          targetUrl,
+          delaySeconds: Math.max(0, Math.min(15, Math.round(Number(d.delaySeconds ?? 0)))),
+          message: typeof d.message === 'string' ? d.message.slice(0, 280) : '',
+          updatedAt: Number(d.updatedAt || Date.now()),
+        };
+      }
+    } catch (err) {
+      noteFirestoreQuotaIfNeeded(err, 'read');
+    }
+  }
+  return null;
+}
+
+export async function saveDomainRedirectConfig(
+  input: DomainRedirectConfig
+): Promise<{ ok: boolean; config?: DomainRedirectConfig; error?: string }> {
+  const normalizedTarget = normalizeRedirectTargetUrl(input.targetUrl);
+  if (input.enabled && !normalizedTarget) {
+    return {
+      ok: false,
+      error: 'Please enter a valid new domain URL (e.g. https://vstests.in or newdomain.com).',
+    };
+  }
+  const cleanConfig: DomainRedirectConfig = {
+    enabled: Boolean(input.enabled && normalizedTarget),
+    targetUrl: normalizedTarget,
+    delaySeconds: Math.max(0, Math.min(15, Math.round(Number(input.delaySeconds ?? 0)))),
+    message: String(input.message || '').trim().slice(0, 280),
+    updatedAt: Date.now(),
+  };
+
+  let serverOk = false;
+  if (!isStaticStoreHost) {
+    try {
+      const res = await fetch('/api/store/domain-redirect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(cleanConfig),
+      });
+      if (res.ok) {
+        serverOk = true;
+      } else if (res.status === 401) {
+        return {
+          ok: false,
+          error: 'Admin session required. Please unlock Admin Studio with your password first.',
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let fsOk = false;
+  if (!isFirestoreInQuotaCooldown()) {
+    try {
+      const res = await runFirestoreWriteGuarded(() =>
+        setDoc(doc(db, 'portal_settings', 'domain_redirect'), cleanConfig, { merge: true })
+      );
+      fsOk = res !== null;
+    } catch (err) {
+      noteFirestoreQuotaIfNeeded(err, 'write');
+    }
+  }
+
+  if (!serverOk && !fsOk) {
+    return { ok: false, error: 'Could not save domain redirect right now. Please try again.' };
+  }
+  return { ok: true, config: cleanConfig };
 }

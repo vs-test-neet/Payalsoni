@@ -46,7 +46,9 @@ import {
 import {
   auth,
   ADMIN_USERNAME,
-  ADMIN_SECRET_PASS,
+  verifyAdminCredentialsOnServer,
+  checkAdminSessionStatusOnServer,
+  logoutAdminSessionOnServer,
   signInWithGoogle,
   signOutUser,
   saveTestToFirestore,
@@ -79,10 +81,12 @@ import {
   isFirestoreQuotaCurrentlyExhausted,
   prefetchTestPaper,
   reorderFoldersInStore,
+  fetchDomainRedirectConfig,
 } from './firebase';
 import {
   CbtQuestion,
   CbtTestMeta,
+  DomainRedirectConfig,
   GlobalAttachmentPdf,
   MistakeNotebookItem,
   PortalNotification,
@@ -686,6 +690,123 @@ function AppContent() {
   const [appMode, setAppMode] = useState<'student' | 'studio'>('student');
   const [studentTab, setStudentTab] = useState<StudentPortalTab>('tests');
   const [showQuickMenu, setShowQuickMenu] = useState(false);
+
+  // VS TESTS Opening Splash Animation (shows once per browser session, auto-dismisses smoothly in 1.35s or tap to skip)
+  const [showOpeningSplash, setShowOpeningSplash] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('vs_tests_splash_seen_v1') !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const [isClosingSplash, setIsClosingSplash] = useState(false);
+
+  useEffect(() => {
+    if (!showOpeningSplash) return;
+    try {
+      sessionStorage.setItem('vs_tests_splash_seen_v1', '1');
+    } catch {
+      // ignore
+    }
+    const closeTimer = window.setTimeout(() => {
+      setIsClosingSplash(true);
+    }, 1250);
+    const removeTimer = window.setTimeout(() => {
+      setShowOpeningSplash(false);
+    }, 1620);
+    return () => {
+      window.clearTimeout(closeTimer);
+      window.clearTimeout(removeTimer);
+    };
+  }, [showOpeningSplash]);
+
+  // Automatic Old Domain -> New Domain Redirect (works on Express, Vercel, and Custom Domains with zero redirect loops)
+  const [activeDomainRedirect, setActiveDomainRedirect] = useState<{
+    destUrl: string;
+    targetOrigin: string;
+    message: string;
+    secondsLeft: number;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let countdownInterval: number | null = null;
+    let redirectTimeout: number | null = null;
+
+    const checkDomainRedirect = async () => {
+      if (typeof window === 'undefined') return;
+      const params = new URLSearchParams(window.location.search);
+      // Admin safe bypass (?noredirect=1) so Admin can always open old domain to edit/disable redirect
+      if (params.get('noredirect') === '1' || params.get('noredirect') === 'true') {
+        return;
+      }
+      const currentHost = window.location.hostname.toLowerCase().replace(/^www\./, '');
+      // Never auto-redirect localhost or AI Studio dev workspace
+      if (
+        !currentHost ||
+        currentHost === 'localhost' ||
+        currentHost === '127.0.0.1' ||
+        currentHost.startsWith('ais-dev-')
+      ) {
+        return;
+      }
+
+      const cfg: DomainRedirectConfig | null = await fetchDomainRedirectConfig().catch(() => null);
+      if (cancelled || !cfg || !cfg.enabled || !cfg.targetUrl) return;
+
+      try {
+        const parsedTarget = new URL(cfg.targetUrl);
+        if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') return;
+        const targetHost = parsedTarget.hostname.toLowerCase().replace(/^www\./, '');
+        // Anti-loop check: if student is already on the new domain, do nothing!
+        if (!targetHost || currentHost === targetHost) return;
+
+        const destUrl = `${parsedTarget.origin}${window.location.pathname}${window.location.search}${window.location.hash}`;
+        const delay = Math.max(0, Math.min(15, Math.round(Number(cfg.delaySeconds ?? 0))));
+
+        if (delay === 0) {
+          window.location.replace(destUrl);
+          return;
+        }
+
+        setShowOpeningSplash(false);
+        setActiveDomainRedirect({
+          destUrl,
+          targetOrigin: parsedTarget.origin,
+          message:
+            cfg.message ||
+            'Vs Tests ab naye domain par shift ho gaya hai! Aapko automatically nayi website par le jaaya ja raha hai.',
+          secondsLeft: delay,
+        });
+
+        let remaining = delay;
+        countdownInterval = window.setInterval(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            if (countdownInterval) window.clearInterval(countdownInterval);
+            window.location.replace(destUrl);
+          } else {
+            setActiveDomainRedirect((prev) =>
+              prev ? { ...prev, secondsLeft: remaining } : null
+            );
+          }
+        }, 1000);
+
+        redirectTimeout = window.setTimeout(() => {
+          window.location.replace(destUrl);
+        }, delay * 1000 + 250);
+      } catch {
+        // ignore invalid URL
+      }
+    };
+
+    void checkDomainRedirect();
+    return () => {
+      cancelled = true;
+      if (countdownInterval) window.clearInterval(countdownInterval);
+      if (redirectTimeout) window.clearTimeout(redirectTimeout);
+    };
+  }, []);
 
   // Student Completed Test Filter & Manual Tick (✔) State ("Students jo test de chuke h unko trick/track krne ka option")
   const [studentCompletionFilter, setStudentCompletionFilter] = useState<
@@ -2556,8 +2677,21 @@ function AppContent() {
     return () => window.clearInterval(intervalId);
   }, [isAdminUnlocked, syncAdminStudentsFromAllSources]);
 
-  // Handle Admin Credentials Verification with Anti-Brute-Force Protection
-  const handleAdminUnlockSubmit = (e: React.FormEvent) => {
+  // Check existing server-side HttpOnly Admin Session Cookie on mount
+  useEffect(() => {
+    let cancelled = false;
+    void checkAdminSessionStatusOnServer().then((status) => {
+      if (!cancelled && status.authenticated) {
+        setIsAdminUnlocked(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Handle Admin Credentials Verification with Server-Side Validation & Anti-Brute-Force Protection
+  const handleAdminUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (botHoneypot) return;
     if (Date.now() < adminLockoutUntil) {
@@ -2568,7 +2702,8 @@ function AppContent() {
 
     const cleanUser = sanitizeInput(adminUsernameInput, 60).toLowerCase();
     const cleanPass = adminPasswordInput.trim();
-    if (cleanUser === ADMIN_USERNAME.toLowerCase() && cleanPass === ADMIN_SECRET_PASS) {
+    const res = await verifyAdminCredentialsOnServer(cleanUser, cleanPass);
+    if (res.ok) {
       setIsAdminUnlocked(true);
       setAppMode('studio');
       setShowAdminPassModal(false);
@@ -2577,15 +2712,17 @@ function AppContent() {
       setAdminPassError('');
       setAdminFailedAttempts(0);
       void syncAdminStudentsFromAllSources(true);
-      showToast(`Admin Studio unlocked! Welcome ${ADMIN_USERNAME}.`, 'success');
+      showToast(`Admin Studio unlocked! Welcome ${res.username || ADMIN_USERNAME}.`, 'success');
     } else {
       const nextFails = adminFailedAttempts + 1;
       setAdminFailedAttempts(nextFails);
       if (nextFails >= 5) {
         setAdminLockoutUntil(Date.now() + 30000);
-        setAdminPassError('Security Shield: 5 failed attempts. Locked for 30 seconds.');
+        setAdminPassError(
+          res.error || 'Security Shield: 5 failed attempts. Locked for 30 seconds.'
+        );
       } else {
-        setAdminPassError('Invalid Admin Username or Password. Access denied.');
+        setAdminPassError(res.error || 'Invalid Admin Username or Password. Access denied.');
       }
     }
   };
@@ -2593,6 +2730,7 @@ function AppContent() {
   const handleLockAdminStudio = () => {
     setIsAdminUnlocked(false);
     setAppMode('student');
+    void logoutAdminSessionOnServer();
     showToast('Admin Studio locked. Returned to Student Portal.', 'info');
   };
 
@@ -4292,6 +4430,92 @@ function AppContent() {
 
   return (
     <div className="ice-ambient-bg min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#090d16] text-black dark:text-white transition-colors duration-200">
+      {/* Old Domain -> New Domain Automatic Redirect Screen */}
+      {activeDomainRedirect && !isAdminUnlocked && (
+        <div className="fixed inset-0 z-[130] flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#061124] via-[#0b1f3f] to-[#082f49] text-white">
+          <div className="max-w-md w-full rounded-3xl bg-white/10 backdrop-blur-xl border border-sky-300/35 p-6 sm:p-8 shadow-2xl space-y-5 vs-fade-up">
+            <div className="w-20 h-20 mx-auto rounded-2xl overflow-hidden border-2 border-white/80 shadow-lg bg-white">
+              <img
+                src={portalLogoUrl || DEFAULT_PORTAL_LOGO}
+                alt="VS TESTS"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <div className="space-y-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-extrabold">
+                🚀 New Official Website Active
+              </span>
+              <h2 className="text-2xl font-black tracking-tight">
+                VS TESTS Naye Domain Par Shift Ho Gaya Hai!
+              </h2>
+              <p className="text-xs sm:text-sm text-sky-100/90 leading-relaxed">
+                {activeDomainRedirect.message}
+              </p>
+            </div>
+            <div className="px-4 py-2.5 rounded-xl bg-black/30 border border-sky-400/30 font-mono-tabular text-xs sm:text-sm font-bold text-cyan-300 break-all">
+              {activeDomainRedirect.targetOrigin}
+            </div>
+            <a
+              href={activeDomainRedirect.destUrl}
+              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-gradient-to-r from-sky-500 to-emerald-500 hover:from-sky-400 hover:to-emerald-400 text-white text-sm font-black shadow-lg transition"
+            >
+              <span>
+                Redirecting in {activeDomainRedirect.secondsLeft}s — Open New Website Now →
+              </span>
+            </a>
+            <p className="text-[11px] text-sky-200/70">
+              Aapke sabhi purane tests, scores aur account naye domain par 100% safe hain.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* VS TESTS Opening Splash Screen Animation (Tap anywhere to enter instantly) */}
+      {showOpeningSplash && !activeDomainRedirect && (
+        <div
+          onClick={() => {
+            setIsClosingSplash(true);
+            window.setTimeout(() => setShowOpeningSplash(false), 240);
+          }}
+          className={`fixed inset-0 z-[120] flex flex-col items-center justify-center p-6 select-none cursor-pointer transition-all duration-300 ${
+            isClosingSplash ? 'opacity-0 scale-105 pointer-events-none' : 'opacity-100 scale-100'
+          } bg-gradient-to-br from-[#061124] via-[#0b1f3f] to-[#082f49] text-white`}
+        >
+          {/* Ambient Glowing Halo */}
+          <div className="relative flex items-center justify-center mb-6">
+            <div className="w-40 h-40 sm:w-44 sm:h-44 rounded-full border-2 border-dashed border-sky-400/50 vs-splash-orb-outer absolute" />
+            <div className="w-32 h-32 sm:w-36 sm:h-36 rounded-full border border-cyan-300/60 vs-splash-orb-inner absolute shadow-[0_0_45px_rgba(56,189,248,0.45)]" />
+            <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-3xl overflow-hidden border-2 border-white/80 shadow-[0_14px_40px_rgba(14,165,233,0.55)] bg-white vs-splash-logo-pop relative z-10">
+              <img
+                src="/assets/aistudio/Screenshot_2026-11-11-14-19-47-09_40deb401b9ffe8e1df2f1cc5ba480b12_d6e28b87.jpg"
+                alt="VS TESTS Logo"
+                className="w-full h-full object-cover"
+              />
+            </div>
+          </div>
+
+          {/* Animated Brand Title */}
+          <div className="text-center space-y-2 vs-splash-title-slide">
+            <h1 className="text-3xl sm:text-5xl font-black tracking-wider bg-gradient-to-r from-white via-sky-200 to-cyan-300 bg-clip-text text-transparent drop-shadow">
+              VS TESTS
+            </h1>
+            <p className="text-xs sm:text-sm font-bold text-sky-200/90 tracking-wide uppercase">
+              NEET (UG) &amp; AIIMS Paramedical • Bilingual CBT Portal
+            </p>
+          </div>
+
+          {/* Smooth Animated Loading Bar */}
+          <div className="w-56 sm:w-64 h-1.5 rounded-full bg-white/15 overflow-hidden mt-7">
+            <div className="h-full w-full rounded-full bg-gradient-to-r from-sky-400 via-cyan-300 to-emerald-400 vs-splash-progress-bar" />
+          </div>
+
+          <div className="mt-5 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/10 border border-sky-300/30 text-[11px] font-bold text-sky-100 backdrop-blur-sm">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Anti-Bot &amp; Anti-Hacker Shield Active • Tap to Skip</span>
+          </div>
+        </div>
+      )}
+
       {/* Live Push Notification Banner (Appears when Admin sends a notification to phones) */}
       {liveIncomingNotif && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-lg bg-white dark:bg-slate-900 border-2 border-amber-500 rounded-2xl p-4 shadow-2xl flex items-start justify-between gap-3 animate-in fade-in slide-in-from-top-4 duration-200">
@@ -5689,14 +5913,16 @@ function AppContent() {
                 - Step 'folders': Shows All Test Folders when Total Tests is opened
                 - Step 'folder_tests': Shows Tests inside the selected Folder
              ================================================================= */
-          <div className="space-y-5">
+          <div className="space-y-5 vs-fade-up">
             {homeViewStep === 'root' && (
               <>
                 {/* 1. Compact Side-Benzene NEET 2027 Countdown */}
-                <Neet2027Countdown isDarkMode={isDarkMode} />
+                <div className="vs-fade-up">
+                  <Neet2027Countdown isDarkMode={isDarkMode} />
+                </div>
 
                 {/* 2. "Me vs My Friend" — Transparent Ice-Glass 1v1 Live NEET Quiz Battle Arena (Replaces Daily Study Streak) */}
-                <div className="ice-glass-strong rounded-2xl p-4 sm:p-5 border border-white/75 dark:border-sky-400/35 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="ice-glass-strong vs-card-lift rounded-2xl p-4 sm:p-5 border border-white/75 dark:border-sky-400/35 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div
                     onClick={() => {
                       setInitialBattleRoomCode(null);
@@ -5704,7 +5930,7 @@ function AppContent() {
                     }}
                     className="flex items-start sm:items-center gap-3.5 cursor-pointer min-w-0"
                   >
-                    <div className="w-12 h-12 rounded-2xl bg-sky-500/15 dark:bg-sky-400/15 border border-sky-400/45 flex items-center justify-center shrink-0 shadow-inner">
+                    <div className="w-12 h-12 rounded-2xl bg-sky-500/15 dark:bg-sky-400/15 border border-sky-400/45 flex items-center justify-center shrink-0 shadow-inner vs-float-gentle">
                       <Swords className="w-6 h-6 text-sky-600 dark:text-sky-300" />
                     </div>
                     <div className="min-w-0">
@@ -5828,10 +6054,10 @@ function AppContent() {
             {/* 3. HIERARCHICAL HOME -> LIQUID GLASS FOLDERS -> FULL DISPLAY TESTS VIEW */}
             {homeViewStep === 'root' ? (
               /* STEP 1: COMPACT FOLDER-SIZED CARDS ON HOMEPAGE (Total Tests + Mistake Notebook) */
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 vs-fade-up">
                 <div
                   onClick={() => setHomeViewStep('folders')}
-                  className="liquid-glass-card rounded-2xl p-4 sm:p-5 cursor-pointer transition touch-manipulation flex items-center justify-between gap-3.5"
+                  className="liquid-glass-card vs-card-lift vs-shimmer-btn rounded-2xl p-4 sm:p-5 cursor-pointer transition touch-manipulation flex items-center justify-between gap-3.5"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="w-12 h-12 rounded-2xl bg-sky-500/15 dark:bg-sky-950/90 border border-sky-500/40 flex items-center justify-center shrink-0 shadow-sm">

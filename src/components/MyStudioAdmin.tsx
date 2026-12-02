@@ -71,6 +71,10 @@ import {
   saveAdminStudentTickToFirestore,
   republishSingleTestLive,
   loadTestBundleFromFirestore,
+  bulkImportStudentsToCloudAndServer,
+  fetchDomainRedirectConfig,
+  saveDomainRedirectConfig,
+  normalizeRedirectTargetUrl,
 } from '../firebase';
 import {
   parseCbtHtmlFile,
@@ -581,7 +585,10 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     for (const s of students) {
       if (!s || !s.id) continue;
       const cleanEmail = String(s.emailOrRoll || '').trim().toLowerCase();
-      const existingId = cleanEmail ? byEmailKey.get(cleanEmail) : undefined;
+      // Only merge two student records by emailOrRoll when it is a real email containing '@';
+      // distinct students with non-email roll numbers or blank fields keep separate rows!
+      const isRealEmail = cleanEmail.includes('@');
+      const existingId = isRealEmail ? byEmailKey.get(cleanEmail) : undefined;
       if (existingId && map.has(existingId)) {
         const prev = map.get(existingId)!;
         const prevTs = Number(prev.lastOnlineAt || prev.lastLoginAt || prev.createdAt || 0);
@@ -594,7 +601,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           emailOrRoll: s.emailOrRoll || s.id,
         };
         map.set(s.id, normalized);
-        if (cleanEmail) byEmailKey.set(cleanEmail, s.id);
+        if (isRealEmail) byEmailKey.set(cleanEmail, s.id);
       }
     }
     for (const att of attempts) {
@@ -620,7 +627,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           lastLoginAt: att.completedAt || Date.now(),
           lastOnlineAt: att.completedAt || Date.now(),
         });
-        if (attEmail) byEmailKey.set(attEmail, synthId);
+        if (attEmail && attEmail.includes('@')) byEmailKey.set(attEmail, synthId);
       }
     }
     return Array.from(map.values()).sort(
@@ -631,6 +638,189 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   }, [students, attempts]);
 
   const [isRepostingAllLive, setIsRepostingAllLive] = useState(false);
+  const [showImportStudentsModal, setShowImportStudentsModal] = useState(false);
+  const [importStudentsRawText, setImportStudentsRawText] = useState('');
+  const [isImportingStudents, setIsImportingStudents] = useState(false);
+
+  const handleBulkRecoverStudents = async () => {
+    const raw = importStudentsRawText.trim();
+    if (!raw) {
+      showToast('Please paste student emails, CSV lines, or Gmail login text first.', 'error');
+      return;
+    }
+    setIsImportingStudents(true);
+    try {
+      const parsedList: StudentAccount[] = [];
+      const seenEmails = new Set<string>();
+      const now = Date.now();
+
+      // 1. Try JSON array first
+      if (raw.startsWith('[') || raw.startsWith('{')) {
+        try {
+          const parsedJson = JSON.parse(raw);
+          const arr = Array.isArray(parsedJson)
+            ? parsedJson
+            : Array.isArray(parsedJson?.students)
+              ? parsedJson.students
+              : [];
+          for (const item of arr) {
+            if (!item || typeof item !== 'object') continue;
+            const email = String(item.emailOrRoll || item.email || '').trim().toLowerCase();
+            const name = String(item.fullName || item.name || email.split('@')[0] || 'NEET Student').trim();
+            if (!email && !name) continue;
+            const key = email || name.toLowerCase();
+            if (seenEmails.has(key)) continue;
+            seenEmails.add(key);
+            parsedList.push({
+              id: String(item.id || `stu_imp_${Date.now().toString(36)}_${parsedList.length}`),
+              fullName: name,
+              emailOrRoll: email || name,
+              phone: String(item.phone || ''),
+              passwordHash: String(item.passwordHash || 'recovered_student'),
+              passwordPlain: String(item.passwordPlain || 'Recovered Record'),
+              targetBatch: String(item.targetBatch || 'NEET 2027 · Vs Target Batch'),
+              loginCount: Math.max(1, Number(item.loginCount || 1)),
+              createdAt: Number(item.createdAt || now),
+              lastLoginAt: Number(item.lastLoginAt || now),
+              lastOnlineAt: Number(item.lastOnlineAt || now),
+            });
+          }
+        } catch {
+          // fallback to line/regex parsing below
+        }
+      }
+
+      // 2. Line-by-line & email regex extraction (handles CSV, Gmail alerts, WhatsApp lists, raw emails)
+      if (parsedList.length === 0) {
+        const lines = raw.split(/\r?\n/);
+        for (const line of lines) {
+          const emailMatches = line.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+          if (emailMatches && emailMatches.length > 0) {
+            for (const rawEmail of emailMatches) {
+              const email = rawEmail.trim().toLowerCase();
+              if (
+                email === 'rahulyadav70y@gmail.com' ||
+                email === 'rahulyadav89762@gmail.com' ||
+                seenEmails.has(email)
+              ) {
+                continue;
+              }
+              seenEmails.add(email);
+              const phoneMatch = line.match(/(?:\+91[\s-]?)?[6-9]\d{9}/);
+              const beforeEmail = line
+                .split(rawEmail)[0]
+                .replace(/["',;:|()<>[\]]/g, ' ')
+                .replace(/\b(full_name|full name|student|email|name|login|signup|new student|on vs tests)\b/gi, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              const guessedName =
+                beforeEmail && beforeEmail.length >= 2 && beforeEmail.length <= 50
+                  ? beforeEmail
+                  : email
+                      .split('@')[0]
+                      .replace(/[._0-9]+/g, ' ')
+                      .trim()
+                      .replace(/\b\w/g, (c) => c.toUpperCase()) || 'NEET Student';
+              parsedList.push({
+                id: `stu_imp_${email.replace(/[^a-z0-9]/g, '_').slice(0, 48)}`,
+                fullName: guessedName,
+                emailOrRoll: email,
+                phone: phoneMatch ? phoneMatch[0].replace(/\D/g, '').slice(-10) : '',
+                passwordHash: 'recovered_student',
+                passwordPlain: 'Recovered Login',
+                targetBatch: 'NEET 2027 · Vs Target Batch',
+                loginCount: 1,
+                createdAt: now,
+                lastLoginAt: now,
+                lastOnlineAt: now,
+              });
+            }
+          }
+        }
+      }
+
+      if (parsedList.length === 0) {
+        showToast('No valid student emails or JSON student records found in pasted text.', 'error');
+        return;
+      }
+
+      await bulkImportStudentsToCloudAndServer(parsedList);
+      if (onSyncAllStudents) {
+        await onSyncAllStudents();
+      }
+      setImportStudentsRawText('');
+      setShowImportStudentsModal(false);
+      showToast(
+        `✅ Successfully recovered & synced ${parsedList.length} students into Admin Directory!`,
+        'success'
+      );
+    } catch {
+      showToast('Failed to import students. Please try again.', 'error');
+    } finally {
+      setIsImportingStudents(false);
+    }
+  };
+
+  // Old Domain -> New Domain Auto-Redirect Manager State (Admin Only)
+  const [redirectEnabled, setRedirectEnabled] = useState(false);
+  const [redirectTargetUrl, setRedirectTargetUrl] = useState('');
+  const [redirectDelaySeconds, setRedirectDelaySeconds] = useState(0);
+  const [redirectMessage, setRedirectMessage] = useState(
+    'Vs Tests ab naye domain par shift ho gaya hai! Aapko automatically nayi website par le jaaya ja raha hai.'
+  );
+  const [isSavingDomainRedirect, setIsSavingDomainRedirect] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetchDomainRedirectConfig().then((cfg) => {
+      if (!active || !cfg) return;
+      setRedirectEnabled(Boolean(cfg.enabled));
+      if (cfg.targetUrl) setRedirectTargetUrl(cfg.targetUrl);
+      setRedirectDelaySeconds(Number(cfg.delaySeconds ?? 0));
+      if (cfg.message) setRedirectMessage(cfg.message);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveDomainRedirectSettings = async (overrideEnabled?: boolean) => {
+    const nextEnabled = overrideEnabled !== undefined ? overrideEnabled : redirectEnabled;
+    const normalized = normalizeRedirectTargetUrl(redirectTargetUrl);
+    if (nextEnabled && !normalized) {
+      showToast(
+        'Please enter a valid new domain URL first (e.g. https://vstests.in or mynewsite.vercel.app).',
+        'error'
+      );
+      return;
+    }
+    setIsSavingDomainRedirect(true);
+    try {
+      const result = await saveDomainRedirectConfig({
+        enabled: nextEnabled,
+        targetUrl: normalized || redirectTargetUrl.trim(),
+        delaySeconds: redirectDelaySeconds,
+        message: redirectMessage,
+        updatedAt: Date.now(),
+      });
+      if (!result.ok) {
+        showToast(result.error || 'Could not save domain redirect settings.', 'error');
+        return;
+      }
+      if (result.config) {
+        setRedirectEnabled(result.config.enabled);
+        setRedirectTargetUrl(result.config.targetUrl);
+      }
+      showToast(
+        nextEnabled
+          ? `✅ Auto-Redirect ACTIVE! Purane domain par aane wale sabhi students ab ${normalized} par redirect honge.`
+          : 'Auto-Redirect turned OFF successfully.',
+        'success'
+      );
+    } finally {
+      setIsSavingDomainRedirect(false);
+    }
+  };
 
   const handleRepostAllTestsLive = async () => {
     if (isRepostingAllLive) return;
@@ -6343,14 +6533,23 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   disabled={Boolean(studentsSyncStatus?.syncing)}
                   onClick={async () => {
                     await onSyncAllStudents();
-                    showToast('Student list synced from Server & Cloud Database!', 'info');
+                    showToast('Student list deep-synced from Server & Cloud Database!', 'info');
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${studentsSyncStatus?.syncing ? 'animate-spin' : ''}`} />
-                  {studentsSyncStatus?.syncing ? 'Syncing...' : 'Sync All Students'}
+                  {studentsSyncStatus?.syncing ? 'Syncing...' : 'Deep Sync All Students'}
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowImportStudentsModal((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold shadow-sm cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Recover / Import Students</span>
+              </button>
 
               {unifiedStudentsWithAttempts.length > 0 && (
                 <>
@@ -6460,6 +6659,57 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
               )}
             </div>
           </div>
+
+          {showImportStudentsModal && (
+            <div className="p-4 rounded-2xl bg-indigo-500/10 border border-indigo-400/40 space-y-3 vs-fade-up">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-black text-indigo-900 dark:text-indigo-200">
+                    📥 Recover / Import Missing Students (Gmail Alerts · CSV · JSON · Email List)
+                  </h4>
+                  <p className="text-xs text-slate-700 dark:text-slate-300 mt-0.5">
+                    Agar purane students ke login details aapke Gmail / CSV / backup me hain, to unhe yahan paste karein — sabhi students turant Server &amp; Cloud Directory me merge ho jayenge!
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowImportStudentsModal(false)}
+                  className="p-1.5 rounded-lg bg-white/70 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                value={importStudentsRawText}
+                onChange={(e) => setImportStudentsRawText(e.target.value)}
+                placeholder="Paste student emails, CSV rows (Name, email@gmail.com, 9876543210), Gmail notification text, or backup JSON..."
+                className="w-full p-3 rounded-xl ice-glass text-xs font-mono text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowImportStudentsModal(false)}
+                  className="px-3.5 py-2 rounded-xl ice-glass text-xs font-bold text-black dark:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isImportingStudents}
+                  onClick={() => void handleBulkRecoverStudents()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm cursor-pointer"
+                >
+                  {isImportingStudents ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isImportingStudents ? 'Importing...' : 'Extract & Merge Students'}</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {studentsSyncStatus?.quotaExhausted && (
             <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
@@ -7334,6 +7584,148 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                     Your Vs Test portal will automatically load on your custom domain with full SSL security!
                   </li>
                 </ol>
+              </div>
+            </div>
+
+            {/* 3. OLD DOMAIN -> NEW DOMAIN AUTO-REDIRECT MANAGER (Purane Students Ko Naye Domain Par Redirect Karein) */}
+            <div className="ice-glass rounded-2xl p-5 space-y-4 border-2 border-indigo-400/50 dark:border-indigo-500/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                    <ExternalLink className="w-4 h-4" />
+                    <span>3. Old Domain → New Domain Auto-Redirect (Domain Change Setup)</span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-black/80 dark:text-white/80 mt-1">
+                    Jab aap domain change karein to yahan apna <strong>New Domain URL</strong> daal kar ON kar dein. Jab bhi koi purana student is purane domain ko search ya open karega, wo automatically aapke <strong>naye domain</strong> par redirect ho jayega (bina kisi loop ke)!
+                  </p>
+                </div>
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-extrabold border ${
+                    redirectEnabled && redirectTargetUrl
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-slate-200/80 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {redirectEnabled && redirectTargetUrl ? '🟢 Redirect ACTIVE' : '⚪ Redirect OFF'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-extrabold text-black dark:text-white mb-1">
+                    New Domain URL (नया डोमेन जहाँ Students को भेजना है):
+                  </label>
+                  <input
+                    type="url"
+                    value={redirectTargetUrl}
+                    onChange={(e) => setRedirectTargetUrl(e.target.value)}
+                    placeholder="https://newdomain.in  ya  https://vstests-new.vercel.app"
+                    className="w-full px-4 py-2.5 rounded-xl bg-white/95 dark:bg-slate-800 border border-indigo-200 dark:border-slate-700 font-mono-tabular text-xs sm:text-sm font-bold text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-extrabold text-black dark:text-white mb-1">
+                    Redirect Mode:
+                  </label>
+                  <select
+                    value={redirectDelaySeconds}
+                    onChange={(e) => setRedirectDelaySeconds(Number(e.target.value) || 0)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/95 dark:bg-slate-800 border border-indigo-200 dark:border-slate-700 text-xs sm:text-sm font-bold text-black dark:text-white"
+                  >
+                    <option value={0}>⚡ Instant Redirect (0s · Direct &amp; Fast)</option>
+                    <option value={3}>📢 3s Notice Banner → Auto Redirect</option>
+                    <option value={5}>📢 5s Notice Banner → Auto Redirect</option>
+                  </select>
+                </div>
+              </div>
+
+              {redirectDelaySeconds > 0 && (
+                <div>
+                  <label className="block text-xs font-extrabold text-black dark:text-white mb-1">
+                    Student Notice Message (Redirect se pehle dikhne wala message):
+                  </label>
+                  <input
+                    type="text"
+                    value={redirectMessage}
+                    onChange={(e) => setRedirectMessage(e.target.value)}
+                    maxLength={280}
+                    className="w-full px-3.5 py-2 rounded-xl bg-white/95 dark:bg-slate-800 border border-indigo-200 dark:border-slate-700 text-xs sm:text-sm font-semibold text-black dark:text-white"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isSavingDomainRedirect}
+                  onClick={() => void handleSaveDomainRedirectSettings(true)}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold shadow-sm cursor-pointer"
+                >
+                  {isSavingDomainRedirect ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>Save &amp; Activate Redirect</span>
+                </button>
+
+                {redirectEnabled && (
+                  <button
+                    type="button"
+                    disabled={isSavingDomainRedirect}
+                    onClick={() => void handleSaveDomainRedirectSettings(false)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    Turn OFF Redirect
+                  </button>
+                )}
+
+                {normalizeRedirectTargetUrl(redirectTargetUrl) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dest = normalizeRedirectTargetUrl(redirectTargetUrl);
+                      const vercelSnippet = JSON.stringify(
+                        {
+                          redirects: [
+                            {
+                              source: '/:path*',
+                              destination: `${dest}/:path*`,
+                              permanent: true,
+                            },
+                          ],
+                        },
+                        null,
+                        2
+                      );
+                      navigator.clipboard.writeText(vercelSnippet);
+                      showToast(
+                        'Copied Vercel 301 Permanent Redirect JSON! Paste in old Vercel project vercel.json for Google Search 301 SEO redirect.',
+                        'success'
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl ice-glass hover:bg-white dark:hover:bg-slate-800 text-xs font-bold text-black dark:text-white cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Copy Vercel 301 SEO Redirect JSON</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="rounded-xl bg-indigo-500/10 border border-indigo-400/30 p-3 text-xs text-black dark:text-white space-y-1">
+                <div className="font-extrabold text-indigo-800 dark:text-indigo-300">
+                  🛡️ Admin Safe Bypass &amp; Zero-Loop Protection:
+                </div>
+                <p>
+                  • Naye domain par open karne par redirect bilkul nahi chalega (No infinite loop).
+                </p>
+                <p>
+                  • Agar aap purane domain par Admin Studio dubara kholna chahein, to URL ke aakhir me{' '}
+                  <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 font-bold">
+                    ?noredirect=1
+                  </code>{' '}
+                  laga kar open kar sakte hain.
+                </p>
               </div>
             </div>
           </div>

@@ -101,6 +101,14 @@ export interface GlobalAttachmentPdf {
   updatedAt: number;
 }
 
+export interface DomainRedirectConfig {
+  enabled: boolean;
+  targetUrl: string;
+  delaySeconds: number;
+  message?: string;
+  updatedAt: number;
+}
+
 export interface PortalNotification {
   id: string;
   title: string;
