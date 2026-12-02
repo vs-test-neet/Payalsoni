@@ -1185,15 +1185,20 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
     showToast('Disconnected Google Drive.', 'info');
   };
 
+  const executeSyncDriveFoldersRef = useRef(executeSyncDriveFolders);
+  executeSyncDriveFoldersRef.current = executeSyncDriveFolders;
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+
   // Periodic background auto-sync every 8s + instant sync when user returns to browser tab from Google Drive
   useEffect(() => {
     if (!autoSyncEnabled || needsAuth) return;
     const interval = window.setInterval(() => {
-      void executeSyncDriveFolders(folders, true, true);
+      void executeSyncDriveFoldersRef.current(foldersRef.current, true, true);
     }, 8000);
     const onTabFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
-        void executeSyncDriveFolders(folders, true, true);
+        void executeSyncDriveFoldersRef.current(foldersRef.current, true, true);
       }
     };
     window.addEventListener('focus', onTabFocusOrVisible);
@@ -1203,7 +1208,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
       window.removeEventListener('focus', onTabFocusOrVisible);
       document.removeEventListener('visibilitychange', onTabFocusOrVisible);
     };
-  }, [autoSyncEnabled, needsAuth, folders, executeSyncDriveFolders]);
+  }, [autoSyncEnabled, needsAuth]);
 
   const lastHandledSyncCounterRef = useRef<number>(0);
   useEffect(() => {
@@ -1213,12 +1218,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
     ) {
       lastHandledSyncCounterRef.current = autoRunRootSyncCounter;
       if (getDriveAccessToken()) {
-        void executeSyncDriveFolders(folders, false, true);
+        void executeSyncDriveFoldersRef.current(foldersRef.current, false, true);
       } else {
         void handleGoogleDriveSignIn(true);
       }
     }
-  }, [autoRunRootSyncCounter, executeSyncDriveFolders, folders]);
+  }, [autoRunRootSyncCounter]);
 
   const initialZeroTestSyncRef = useRef<boolean>(false);
   useEffect(() => {
@@ -1228,9 +1233,9 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
       getDriveAccessToken()
     ) {
       initialZeroTestSyncRef.current = true;
-      void executeSyncDriveFolders(folders, true, true);
+      void executeSyncDriveFoldersRef.current(foldersRef.current, true, true);
     }
-  }, [needsAuth, folders, executeSyncDriveFolders]);
+  }, [needsAuth]);
 
   const requestSyncDriveFoldersConfirmation = (targetFolders: TestFolder[], label?: string) => {
     const cleanRootId = extractDriveFolderIdFromInput(rootDriveFolderInput);

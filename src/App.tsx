@@ -77,6 +77,8 @@ import {
   fetchAllStudentsAndAttemptsForAdmin,
   findStudentByEmailInFirestore,
   isFirestoreQuotaCurrentlyExhausted,
+  prefetchTestPaper,
+  reorderFoldersInStore,
 } from './firebase';
 import {
   CbtQuestion,
@@ -877,6 +879,37 @@ function AppContent() {
     []
   );
 
+  const sortFoldersBySavedOrder = useCallback((list: TestFolder[]): TestFolder[] => {
+    if (!Array.isArray(list) || list.length <= 1) return list;
+    let savedOrderIds: string[] = [];
+    try {
+      const rawOrder = localStorage.getItem('vs_neet_folder_order_v1');
+      if (rawOrder) {
+        const parsed = JSON.parse(rawOrder);
+        if (Array.isArray(parsed)) savedOrderIds = parsed.map((id) => String(id));
+      }
+    } catch {
+      // ignore
+    }
+    const localIdxMap = new Map<string, number>();
+    savedOrderIds.forEach((id, idx) => localIdxMap.set(id, idx));
+
+    return [...list].sort((a, b) => {
+      const aLocal = localIdxMap.has(a.id) ? localIdxMap.get(a.id)! : -1;
+      const bLocal = localIdxMap.has(b.id) ? localIdxMap.get(b.id)! : -1;
+      if (aLocal !== -1 && bLocal !== -1) return aLocal - bLocal;
+      if (aLocal !== -1) return -1;
+      if (bLocal !== -1) return 1;
+      const aOrder = typeof a.order === 'number' && Number.isFinite(a.order) ? a.order : 999999;
+      const bOrder = typeof b.order === 'number' && Number.isFinite(b.order) ? b.order : 999999;
+      if (aOrder !== bOrder) return aOrder - bOrder;
+      return 0;
+    });
+  }, []);
+
+  const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null);
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+
   const [folders, setFolders] = useState<TestFolder[]>(() => {
     try {
       const delRaw = localStorage.getItem('vs_neet_deleted_folder_ids_v1');
@@ -894,7 +927,23 @@ function AppContent() {
           map.set(f.id, { ...f, description: cleanDesc });
         }
       }
-      return Array.from(map.values());
+      const initialList = Array.from(map.values());
+      const rawOrder = localStorage.getItem('vs_neet_folder_order_v1');
+      const savedOrderIds: string[] = rawOrder ? JSON.parse(rawOrder) : [];
+      const localIdxMap = new Map<string, number>();
+      if (Array.isArray(savedOrderIds)) {
+        savedOrderIds.forEach((id, idx) => localIdxMap.set(String(id), idx));
+      }
+      return initialList.sort((a, b) => {
+        const aLocal = localIdxMap.has(a.id) ? localIdxMap.get(a.id)! : -1;
+        const bLocal = localIdxMap.has(b.id) ? localIdxMap.get(b.id)! : -1;
+        if (aLocal !== -1 && bLocal !== -1) return aLocal - bLocal;
+        if (aLocal !== -1) return -1;
+        if (bLocal !== -1) return 1;
+        const aOrder = typeof a.order === 'number' && Number.isFinite(a.order) ? a.order : 999999;
+        const bOrder = typeof b.order === 'number' && Number.isFinite(b.order) ? b.order : 999999;
+        return aOrder - bOrder;
+      });
     } catch {
       return [];
     }
@@ -1466,49 +1515,114 @@ function AppContent() {
 
   // Built-in PRAYAS Minor Test-06 questions are loaded on demand when opened (prevents 6MB HTML parse on startup)
 
-  // Listen to Firebase Auth for Google Sign-In students & push login data to Admin Store
+  const currentStudentRef = useRef<StudentAccount | null>(null);
+  currentStudentRef.current = currentStudent;
+
+  const studentsRef = useRef<StudentAccount[]>(students);
+  studentsRef.current = students;
+
+  const syncedFirebaseUidRef = useRef<string>('');
+  const lastAdminStudentSseSyncRef = useRef<number>(0);
+
+  // Listen to Firebase Auth for Google Sign-In students & push login data to Admin Store (subscribes ONCE on mount)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser && !fbUser.isAnonymous && fbUser.email && !currentStudent) {
+      if (fbUser && !fbUser.isAnonymous && fbUser.email) {
         const cleanEmail = String(fbUser.email || '').trim().toLowerCase();
-        const existing = students.find(
-          (s) => String(s?.emailOrRoll || '').toLowerCase() === cleanEmail
-        );
-        const googleStudent: StudentAccount = {
-          id: existing?.id || `stu_${fbUser.uid.slice(0, 16)}`,
-          fullName:
-            existing?.fullName ||
-            fbUser.displayName ||
-            fbUser.email?.split('@')[0] ||
-            'NEET Student',
-          emailOrRoll: cleanEmail,
-          phone: existing?.phone || fbUser.phoneNumber || '',
-          photoUrl: existing?.photoUrl || fbUser.photoURL || undefined,
-          passwordHash: existing?.passwordHash || 'google_oauth',
-          passwordPlain: existing?.passwordPlain || 'Google Sign-In',
-          securityQuestion: existing?.securityQuestion,
-          securityAnswer: existing?.securityAnswer,
-          targetBatch: existing?.targetBatch || 'NEET 2027 · Vs Target Batch',
-          city: existing?.city || '',
-          loginCount: (existing?.loginCount || 0) + 1,
-          createdAt: existing?.createdAt || Date.now(),
-          lastLoginAt: Date.now(),
-        };
-        setCurrentStudent(googleStudent);
-        setStudents((prev) => [
-          googleStudent,
-          ...prev.filter(
-            (s) =>
-              s.id !== googleStudent.id &&
-              String(s.emailOrRoll || '').trim().toLowerCase() !== cleanEmail
-          ),
-        ]);
-        safeLocalStorageSet('neet_cbt_student_session', JSON.stringify(googleStudent));
-        saveStudentToFirestore(googleStudent, !existing).catch(() => {});
+        const authKey = `${fbUser.uid}::${cleanEmail}`;
+        if (syncedFirebaseUidRef.current === authKey) return;
+        syncedFirebaseUidRef.current = authKey;
+
+        const cur = currentStudentRef.current;
+        if (!cur) {
+          const existing = studentsRef.current.find(
+            (s) => String(s?.emailOrRoll || '').trim().toLowerCase() === cleanEmail
+          );
+          const googleStudent: StudentAccount = {
+            id: existing?.id || `stu_${fbUser.uid.slice(0, 16)}`,
+            fullName:
+              existing?.fullName ||
+              fbUser.displayName ||
+              fbUser.email?.split('@')[0] ||
+              'NEET Student',
+            emailOrRoll: cleanEmail,
+            phone: existing?.phone || fbUser.phoneNumber || '',
+            photoUrl: existing?.photoUrl || fbUser.photoURL || undefined,
+            passwordHash: existing?.passwordHash || 'google_oauth',
+            passwordPlain: existing?.passwordPlain || 'Google Sign-In',
+            securityQuestion: existing?.securityQuestion,
+            securityAnswer: existing?.securityAnswer,
+            targetBatch: existing?.targetBatch || 'NEET 2027 · Vs Target Batch',
+            city: existing?.city || '',
+            loginCount: (existing?.loginCount || 0) + 1,
+            createdAt: existing?.createdAt || Date.now(),
+            lastLoginAt: Date.now(),
+          };
+          setCurrentStudent(googleStudent);
+          setStudents((prev) => [
+            googleStudent,
+            ...prev.filter(
+              (s) =>
+                s.id !== googleStudent.id &&
+                String(s.emailOrRoll || '').trim().toLowerCase() !== cleanEmail
+            ),
+          ]);
+          safeLocalStorageSet('neet_cbt_student_session', JSON.stringify(googleStudent));
+          saveStudentToFirestore(googleStudent, !existing).catch(() => {});
+        } else if (String(cur.emailOrRoll || '').trim().toLowerCase() === cleanEmail) {
+          saveStudentToFirestore(cur, false, { silentSessionSync: true }).catch(() => {});
+        }
+      } else {
+        syncedFirebaseUidRef.current = '';
       }
     });
     return () => unsub();
-  }, [currentStudent, students]);
+  }, []);
+
+  // Automatically sync any active/returning logged-in student session + local student cache to Server Store on boot
+  const syncedSessionIdRef = useRef<string>('');
+  useEffect(() => {
+    const cur = currentStudentRef.current;
+    if (!cur || !cur.id) return;
+    const sessionKey = `${cur.id}::${cur.emailOrRoll || ''}`;
+    if (syncedSessionIdRef.current === sessionKey) return;
+    syncedSessionIdRef.current = sessionKey;
+
+    setStudents((prev) => {
+      const cleanEmail = String(cur.emailOrRoll || '').trim().toLowerCase();
+      const exists = prev.some(
+        (s) =>
+          s &&
+          (s.id === cur.id ||
+            (cleanEmail && String(s.emailOrRoll || '').trim().toLowerCase() === cleanEmail))
+      );
+      return exists ? prev : [cur, ...prev];
+    });
+
+    saveStudentToFirestore(cur, false, { silentSessionSync: true }).catch(() => {});
+  }, [currentStudent?.id, currentStudent?.emailOrRoll]);
+
+  useEffect(() => {
+    if (isUsingStaticStore()) return;
+    try {
+      const rawCache = localStorage.getItem('vs_neet_2027_students_cache_v1');
+      const cachedList: StudentAccount[] = rawCache ? JSON.parse(rawCache) : [];
+      const cur = currentStudentRef.current;
+      const toMerge = [
+        ...(cur ? [cur] : []),
+        ...(Array.isArray(cachedList) ? cachedList : []),
+      ].filter((s) => s && typeof s.id === 'string' && s.id.trim().length > 0);
+      if (toMerge.length > 0) {
+        void fetch('/api/store/students/bulk-merge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ students: toMerge.slice(0, 1000) }),
+        }).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const [tickedStudentMap, setTickedStudentMap] = useState<Record<string, boolean>>(() => {
     try {
@@ -1518,9 +1632,6 @@ function AppContent() {
       return {};
     }
   });
-
-  const currentStudentRef = useRef<StudentAccount | null>(null);
-  currentStudentRef.current = currentStudent;
 
   const isAdminUnlockedRef = useRef<boolean>(false);
   isAdminUnlockedRef.current = isAdminUnlocked;
@@ -1774,7 +1885,7 @@ function AppContent() {
         }
       }
 
-      const mergedFolders = Array.from(map.values());
+      const mergedFolders = sortFoldersBySavedOrder(Array.from(map.values()));
       saveFoldersToLocalStorageSafe(mergedFolders);
       return mergedFolders;
     });
@@ -1962,6 +2073,21 @@ function AppContent() {
           Number(b.lastOnlineAt || b.lastLoginAt || b.createdAt || 0) -
           Number(a.lastOnlineAt || a.lastLoginAt || a.createdAt || 0)
       );
+      if (
+        prev.length === mergedStudents.length &&
+        prev.every(
+          (p, idx) =>
+            p.id === mergedStudents[idx]?.id &&
+            p.lastOnlineAt === mergedStudents[idx]?.lastOnlineAt &&
+            p.lastLoginAt === mergedStudents[idx]?.lastLoginAt &&
+            p.activeTestId === mergedStudents[idx]?.activeTestId &&
+            p.lastScore === mergedStudents[idx]?.lastScore &&
+            p.fullName === mergedStudents[idx]?.fullName &&
+            p.photoUrl === mergedStudents[idx]?.photoUrl
+        )
+      ) {
+        return prev;
+      }
       try {
         if (isAdminUnlockedRef.current) {
           localStorage.setItem(
@@ -2119,6 +2245,19 @@ function AppContent() {
                 });
               }
               syncPortalStore('force_refresh');
+            } else if (
+              data.type === 'student_saved' ||
+              data.type === 'student_presence' ||
+              data.type === 'attempt_saved'
+            ) {
+              const now = Date.now();
+              if (data.type === 'attempt_saved' || now - lastAdminStudentSseSyncRef.current > 2500) {
+                lastAdminStudentSseSyncRef.current = now;
+                syncPortalStore('force_refresh');
+                if (isAdminUnlockedRef.current) {
+                  void syncAdminStudentsFromAllSources(false);
+                }
+              }
             } else {
               const targetId = data.meta?.id || data.testId || 'force_refresh';
               syncPortalStore(targetId);
@@ -2175,26 +2314,33 @@ function AppContent() {
     };
   }, [syncPortalStore]);
 
-  // Whenever `students` loads from store and `currentStudent` is logged in, sync any stored profile photo / details
+  // Whenever `students` loads from store and `currentStudent` is logged in, enrich any missing/updated profile photo or details without oscillating IDs
   useEffect(() => {
-    if (!currentStudent || students.length === 0) return;
-    const match = students.find(
-      (s) =>
-        s &&
-        (s.id === currentStudent.id ||
-          String(s.emailOrRoll || '').toLowerCase() ===
-            String(currentStudent.emailOrRoll || '').toLowerCase())
-    );
+    const cur = currentStudentRef.current;
+    if (!cur || students.length === 0) return;
+    const curEmail = String(cur.emailOrRoll || '').trim().toLowerCase();
+    const match =
+      students.find((s) => s && s.id === cur.id) ||
+      students.find(
+        (s) => s && curEmail && String(s.emailOrRoll || '').trim().toLowerCase() === curEmail
+      );
+    if (!match) return;
+    const nextPhoto = match.photoUrl || cur.photoUrl;
+    const nextName = match.fullName || cur.fullName;
+    const nextSecQ = match.securityQuestion || cur.securityQuestion;
+    const nextSecAns = match.securityAnswer || cur.securityAnswer;
     if (
-      match &&
-      (match.photoUrl !== currentStudent.photoUrl ||
-        match.fullName !== currentStudent.fullName ||
-        match.securityQuestion !== currentStudent.securityQuestion ||
-        match.id !== currentStudent.id)
+      nextPhoto !== cur.photoUrl ||
+      nextName !== cur.fullName ||
+      nextSecQ !== cur.securityQuestion ||
+      nextSecAns !== cur.securityAnswer
     ) {
       const merged: StudentAccount = {
-        ...currentStudent,
-        ...match,
+        ...cur,
+        photoUrl: nextPhoto,
+        fullName: nextName,
+        securityQuestion: nextSecQ,
+        securityAnswer: nextSecAns,
       };
       setCurrentStudent(merged);
       safeLocalStorageSet('neet_cbt_student_session', JSON.stringify(merged));
@@ -2399,6 +2545,16 @@ function AppContent() {
       }));
     }
   }, []);
+
+  // Auto-refresh Admin Student Directory every 15s while Admin is unlocked so every newly logged-in user appears live
+  useEffect(() => {
+    if (!isAdminUnlocked) return;
+    void syncAdminStudentsFromAllSources(false);
+    const intervalId = window.setInterval(() => {
+      void syncAdminStudentsFromAllSources(false);
+    }, 15000);
+    return () => window.clearInterval(intervalId);
+  }, [isAdminUnlocked, syncAdminStudentsFromAllSources]);
 
   // Handle Admin Credentials Verification with Anti-Brute-Force Protection
   const handleAdminUnlockSubmit = (e: React.FormEvent) => {
@@ -2939,6 +3095,8 @@ function AppContent() {
   };
 
   const handleStudentLogout = () => {
+    syncedFirebaseUidRef.current = '';
+    syncedSessionIdRef.current = '';
     setCurrentStudent(null);
     setShowProfileModal(false);
     try {
@@ -3086,6 +3244,15 @@ function AppContent() {
         studentId: currentStudent.id,
         emailOrRoll: currentStudent.emailOrRoll,
         fullName: currentStudent.fullName,
+        phone: currentStudent.phone,
+        city: currentStudent.city,
+        photoUrl: currentStudent.photoUrl,
+        targetBatch: currentStudent.targetBatch,
+        passwordHash: currentStudent.passwordHash,
+        passwordPlain: currentStudent.passwordPlain,
+        loginCount: currentStudent.loginCount,
+        createdAt: currentStudent.createdAt,
+        lastLoginAt: currentStudent.lastLoginAt,
         activeTestId: activeId,
         activeTestTitle: activeTitle,
       }).catch(() => {});
@@ -3098,6 +3265,15 @@ function AppContent() {
     currentStudent?.id,
     currentStudent?.emailOrRoll,
     currentStudent?.fullName,
+    currentStudent?.phone,
+    currentStudent?.city,
+    currentStudent?.photoUrl,
+    currentStudent?.targetBatch,
+    currentStudent?.passwordHash,
+    currentStudent?.passwordPlain,
+    currentStudent?.loginCount,
+    currentStudent?.createdAt,
+    currentStudent?.lastLoginAt,
     activeRunningTest?.meta?.id,
     activeRunningTest?.meta?.title,
     activeRunningTest?.reviewAttempt,
@@ -3240,9 +3416,14 @@ function AppContent() {
       const matchedFolder = folders.find((f) => f.id === test.folderId);
       const pdfId =
         test.attachmentPdfId || matchedFolder?.attachmentPdfId || globalAttachmentPdf?.id || '';
+      const drivePdfId =
+        test.drivePdfFileId || test.driveFileId || matchedFolder?.drivePdfFileId || '';
+      const drivePdfQuery = drivePdfId
+        ? `?drivePdfFileId=${encodeURIComponent(drivePdfId)}`
+        : '';
       const pdfUrl = pdfId
-        ? `/api/store/pdf/${encodeURIComponent(pdfId)}`
-        : `/api/store/test/${encodeURIComponent(test.id)}/syllabus.pdf`;
+        ? `/api/store/pdf/${encodeURIComponent(pdfId)}${drivePdfQuery}`
+        : `/api/store/test/${encodeURIComponent(test.id)}/syllabus.pdf${drivePdfQuery}`;
       setActiveNormalPdfModal({
         url: pdfUrl,
         title: test.title,
@@ -3484,6 +3665,39 @@ function AppContent() {
     await saveFolderToFirestore(folder);
     await syncPortalStore('folder_updated');
   };
+
+  const handleMoveFolder = useCallback(
+    (folderId: string, target: 'up' | 'down' | 'top' | 'bottom' | number) => {
+      if (!isAdminUnlocked) return;
+      setFolders((prev) => {
+        const currentIdx = prev.findIndex((f) => f.id === folderId);
+        if (currentIdx === -1) return prev;
+        let nextIdx = currentIdx;
+        if (target === 'up') nextIdx = Math.max(0, currentIdx - 1);
+        else if (target === 'down') nextIdx = Math.min(prev.length - 1, currentIdx + 1);
+        else if (target === 'top') nextIdx = 0;
+        else if (target === 'bottom') nextIdx = prev.length - 1;
+        else if (typeof target === 'number') {
+          nextIdx = Math.max(0, Math.min(prev.length - 1, target));
+        }
+        if (nextIdx === currentIdx) return prev;
+
+        const copy = [...prev];
+        const [movedItem] = copy.splice(currentIdx, 1);
+        copy.splice(nextIdx, 0, movedItem);
+        const reindexed = copy.map((f, idx) => ({ ...f, order: idx }));
+        const orderedIds = reindexed.map((f) => f.id);
+        saveFoldersToLocalStorageSafe(reindexed);
+        void reorderFoldersInStore(orderedIds);
+        showToast(
+          `📁 Moved "${movedItem.name}" to Position #${nextIdx + 1}`,
+          'success'
+        );
+        return reindexed;
+      });
+    },
+    [isAdminUnlocked, showToast]
+  );
 
   const handleAdminDeleteFolder = async (folderId: string) => {
     try {
@@ -4702,6 +4916,7 @@ function AppContent() {
             onSaveTest={handleAdminSaveTest}
             onDeleteTest={handleAdminDeleteTest}
             onSaveFolder={handleAdminSaveFolder}
+            onMoveFolder={handleMoveFolder}
             onDeleteFolder={handleAdminDeleteFolder}
             onSendNotification={handleAdminSendNotification}
             onDeleteNotification={handleAdminDeleteNotification}
@@ -5780,7 +5995,9 @@ function AppContent() {
                         Test Folders ({folders.length})
                       </h3>
                       <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Tap any folder to open in Liquid Glass view
+                        {isAdminUnlocked
+                          ? 'Tap any folder to open • Use ⬅️ ➡️ ⏫ or Drag to move folder position (Admin Only)'
+                          : 'Tap any folder to open in Liquid Glass view'}
                       </p>
                     </div>
                   </div>
@@ -5800,26 +6017,83 @@ function AppContent() {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {folders.map((folder) => {
+                  {folders.map((folder, folderIdx) => {
                     const knownIds = new Set(folders.map((f) => f.id));
                     const folderNameLower = String(folder.name || '').trim().toLowerCase();
-                    const count = tests.filter((t) => {
+                    const folderTests = tests.filter((t) => {
                       if (t.folderId && knownIds.has(t.folderId)) {
                         return t.folderId === folder.id;
                       }
                       const tFolderNameLower = String(t.folderName || '').trim().toLowerCase();
                       return Boolean(folderNameLower && tFolderNameLower === folderNameLower);
-                    }).length;
+                    });
+                    const count = folderTests.length;
+                    const isDragTarget =
+                      isAdminUnlocked &&
+                      dragOverFolderId === folder.id &&
+                      draggedFolderId !== folder.id;
 
                     return (
                       <div
                         key={folder.id}
+                        draggable={isAdminUnlocked}
+                        onDragStart={() => {
+                          if (!isAdminUnlocked) return;
+                          setDraggedFolderId(folder.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!isAdminUnlocked) return;
+                          e.preventDefault();
+                          if (draggedFolderId && draggedFolderId !== folder.id) {
+                            setDragOverFolderId(folder.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverFolderId === folder.id) setDragOverFolderId(null);
+                        }}
+                        onDrop={(e) => {
+                          if (!isAdminUnlocked) return;
+                          e.preventDefault();
+                          setDragOverFolderId(null);
+                          if (draggedFolderId && draggedFolderId !== folder.id) {
+                            handleMoveFolder(draggedFolderId, folderIdx);
+                          }
+                          setDraggedFolderId(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedFolderId(null);
+                          setDragOverFolderId(null);
+                        }}
+                        onMouseEnter={() => {
+                          if (folderTests[0]) {
+                            prefetchTestPaper(
+                              folderTests[0].id,
+                              folderTests[0].updatedAt || folderTests[0].createdAt
+                            );
+                          }
+                        }}
+                        onTouchStart={() => {
+                          if (folderTests[0]) {
+                            prefetchTestPaper(
+                              folderTests[0].id,
+                              folderTests[0].updatedAt || folderTests[0].createdAt
+                            );
+                          }
+                        }}
                         onClick={() => {
+                          if (folderTests[0]) {
+                            prefetchTestPaper(
+                              folderTests[0].id,
+                              folderTests[0].updatedAt || folderTests[0].createdAt
+                            );
+                          }
                           setSelectedFolderFilter(folder.id);
                           setSearchQuery('');
                           setHomeViewStep('folder_tests');
                         }}
-                        className="liquid-glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 cursor-pointer touch-manipulation transition overflow-hidden"
+                        className={`liquid-glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 cursor-pointer touch-manipulation transition overflow-hidden ${
+                          isDragTarget ? 'ring-2 ring-sky-500 scale-[1.01]' : ''
+                        }`}
                       >
                         <div className="space-y-2">
                           {folder.bannerUrl && (
@@ -5833,13 +6107,85 @@ function AppContent() {
                               />
                             </div>
                           )}
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="w-11 h-11 rounded-2xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 flex items-center justify-center">
-                              <FolderOpen className="w-6 h-6 text-sky-600 dark:text-sky-400" />
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2">
+                              <div className="w-11 h-11 rounded-2xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 flex items-center justify-center">
+                                <FolderOpen className="w-6 h-6 text-sky-600 dark:text-sky-400" />
+                              </div>
+                              <span className="px-2.5 py-1 rounded-xl bg-slate-900/10 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-mono-tabular text-xs font-black">
+                                #{folderIdx + 1}
+                              </span>
                             </div>
-                            <span className="px-3 py-1 rounded-xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 text-sky-700 dark:text-sky-300 font-mono-tabular text-xs sm:text-sm font-black">
-                              {count} {count === 1 ? 'Test' : 'Tests'}
-                            </span>
+
+                            <div className="flex items-center gap-1.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                              {isAdminUnlocked && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={folderIdx === 0}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleMoveFolder(folder.id, 'up');
+                                    }}
+                                    className="px-2 py-1 rounded-lg ice-glass border border-sky-300/70 dark:border-slate-700 text-black dark:text-white text-xs font-black disabled:opacity-35 hover:bg-sky-100 dark:hover:bg-slate-800 cursor-pointer transition"
+                                    title="Move Folder Up / Left (Admin Only)"
+                                  >
+                                    ⬅️
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={folderIdx === folders.length - 1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleMoveFolder(folder.id, 'down');
+                                    }}
+                                    className="px-2 py-1 rounded-lg ice-glass border border-sky-300/70 dark:border-slate-700 text-black dark:text-white text-xs font-black disabled:opacity-35 hover:bg-sky-100 dark:hover:bg-slate-800 cursor-pointer transition"
+                                    title="Move Folder Down / Right (Admin Only)"
+                                  >
+                                    ➡️
+                                  </button>
+                                  {folderIdx > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleMoveFolder(folder.id, 'top');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-900 dark:text-amber-300 text-[11px] font-extrabold hover:bg-amber-500/30 cursor-pointer transition"
+                                      title="Move Folder to #1 Top (Admin Only)"
+                                    >
+                                      ⏫ Top
+                                    </button>
+                                  )}
+                                  {folders.length > 2 && (
+                                    <select
+                                      aria-label={`Move ${folder.name} to position`}
+                                      value={folderIdx}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        e.stopPropagation();
+                                        handleMoveFolder(folder.id, Number(e.target.value));
+                                      }}
+                                      className="px-2 py-1 rounded-lg ice-glass border border-sky-300/70 dark:border-slate-700 text-black dark:text-white text-[11px] font-extrabold cursor-pointer focus:outline-none"
+                                      title="Move Folder directly to position (Admin Only)"
+                                    >
+                                      {folders.map((_, idxOption) => (
+                                        <option
+                                          key={idxOption}
+                                          value={idxOption}
+                                          className="bg-white dark:bg-slate-900 text-black dark:text-white"
+                                        >
+                                          Move #{idxOption + 1}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                </>
+                              )}
+                              <span className="px-2.5 py-1 rounded-xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 text-sky-700 dark:text-sky-300 font-mono-tabular text-xs font-black">
+                                {count} {count === 1 ? 'Test' : 'Tests'}
+                              </span>
+                            </div>
                           </div>
 
                           <h4 className="text-lg sm:text-xl font-black text-black dark:text-white leading-snug">
@@ -5854,6 +6200,12 @@ function AppContent() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (folderTests[0]) {
+                              prefetchTestPaper(
+                                folderTests[0].id,
+                                folderTests[0].updatedAt || folderTests[0].createdAt
+                              );
+                            }
                             setSelectedFolderFilter(folder.id);
                             setSearchQuery('');
                             setHomeViewStep('folder_tests');
@@ -6050,9 +6402,17 @@ function AppContent() {
                         siblingWithPdf?.attachmentPdfName ||
                         globalAttachmentPdf?.name ||
                         `${test.title} Syllabus.pdf`;
+                      const effectiveDrivePdfId =
+                        test.drivePdfFileId ||
+                        matchedFolder?.drivePdfFileId ||
+                        siblingWithPdf?.drivePdfFileId ||
+                        '';
+                      const drivePdfQuery = effectiveDrivePdfId
+                        ? `?drivePdfFileId=${encodeURIComponent(effectiveDrivePdfId)}`
+                        : '';
                       const effectivePdfUrl = effectivePdfId
-                        ? `/api/store/pdf/${encodeURIComponent(effectivePdfId)}`
-                        : `/api/store/test/${encodeURIComponent(test.id)}/syllabus.pdf`;
+                        ? `/api/store/pdf/${encodeURIComponent(effectivePdfId)}${drivePdfQuery}`
+                        : `/api/store/test/${encodeURIComponent(test.id)}/syllabus.pdf${drivePdfQuery}`;
                       const displayTotalQuestions = test.isPdfOnly
                         ? 0
                         : test.totalQuestions && test.totalQuestions > 1
@@ -6073,6 +6433,24 @@ function AppContent() {
                       return (
                         <div
                           key={test.id}
+                          onMouseEnter={() => {
+                            if (!test.isPdfOnly) {
+                              prefetchTestPaper(
+                                test.id,
+                                test.updatedAt || test.createdAt,
+                                test.driveFileId
+                              );
+                            }
+                          }}
+                          onTouchStart={() => {
+                            if (!test.isPdfOnly) {
+                              prefetchTestPaper(
+                                test.id,
+                                test.updatedAt || test.createdAt,
+                                test.driveFileId
+                              );
+                            }
+                          }}
                           onClick={() => handleStudentOpenTestCard(test)}
                           className={`liquid-glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 cursor-pointer touch-manipulation overflow-hidden ${
                             test.isPinned ? 'ring-2 ring-amber-400/90 dark:ring-amber-500/80' : ''
@@ -6217,9 +6595,46 @@ function AppContent() {
                               </div>
                             )}
 
-                            <div className="mt-2 inline-flex items-center gap-1 text-xs font-extrabold text-sky-700 dark:text-sky-400">
-                              <Folder className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                              <span>{folderLabel}</span>
+                            <div className="mt-2 flex items-center justify-between gap-2 flex-wrap">
+                              <div className="inline-flex items-center gap-1 text-xs font-extrabold text-sky-700 dark:text-sky-400">
+                                <Folder className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                                <span>{folderLabel}</span>
+                              </div>
+                              {isAdminUnlocked && folders.length > 1 && (
+                                <select
+                                  aria-label={`Move ${test.title} to another folder`}
+                                  value={test.folderId || ''}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    e.stopPropagation();
+                                    const targetFolderId = e.target.value;
+                                    const targetFolder = folders.find((f) => f.id === targetFolderId);
+                                    if (!targetFolder || targetFolder.id === test.folderId) return;
+                                    void handleAdminSaveTest({
+                                      ...test,
+                                      folderId: targetFolder.id,
+                                      folderName: targetFolder.name,
+                                      updatedAt: Date.now(),
+                                    });
+                                    showToast(
+                                      `📁 Moved "${test.title}" to folder "${targetFolder.name}"`,
+                                      'success'
+                                    );
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg ice-glass border border-sky-300/70 dark:border-slate-700 text-sky-900 dark:text-sky-300 text-[11px] font-extrabold cursor-pointer focus:outline-none"
+                                  title="Move test to another folder (Admin Only)"
+                                >
+                                  {folders.map((fOpt) => (
+                                    <option
+                                      key={fOpt.id}
+                                      value={fOpt.id}
+                                      className="bg-white dark:bg-slate-900 text-black dark:text-white"
+                                    >
+                                      📁 {fOpt.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                             </div>
 
                             <h3 className="text-lg sm:text-xl font-black text-black dark:text-white mt-1 leading-snug tracking-tight">

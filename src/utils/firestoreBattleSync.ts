@@ -9,13 +9,40 @@ import {
   where,
   type Unsubscribe,
 } from '@firebase/firestore';
-import { db, loadTestQuestionsFromFirestore } from '../firebase';
+import {
+  db,
+  isFirestoreInQuotaCooldown,
+  loadTestQuestionsFromFirestore,
+  noteFirestoreQuotaIfNeeded,
+  runFirestoreWriteGuarded,
+} from '../firebase';
 import type {
   BattlePlayerState,
   BattleRoomState,
   BattleSubject,
   CbtQuestion,
 } from '../types';
+
+const LOCAL_BATTLE_ROOM_PREFIX = 'vs_local_battle_room_v1_';
+
+function saveLocalBattleRoomFallback(room: BattleRoomState): void {
+  try {
+    localStorage.setItem(`${LOCAL_BATTLE_ROOM_PREFIX}${room.roomCode}`, JSON.stringify(room));
+  } catch {
+    // ignore localStorage quota
+  }
+}
+
+function getLocalBattleRoomFallback(roomCode: string): BattleRoomState | null {
+  try {
+    const raw = localStorage.getItem(`${LOCAL_BATTLE_ROOM_PREFIX}${roomCode}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BattleRoomState;
+    return parsed && parsed.roomCode === roomCode ? reconcileBattleRoomClient(parsed) : null;
+  } catch {
+    return null;
+  }
+}
 
 export type DetailedBattleSubject = 'Physics' | 'Chemistry' | 'Botany' | 'Zoology';
 
@@ -154,15 +181,21 @@ function compactRoomForFirestore(room: BattleRoomState): string {
 export async function saveBattleRoomToFirestore(room: BattleRoomState): Promise<boolean> {
   const code = String(room.roomCode || '').trim();
   if (!/^[0-9]{6}$/.test(code)) return false;
+  const now = Date.now();
+  const updatedAt = Math.max(now, (room.updatedAt || 0) + 1);
+  const roomToWrite: BattleRoomState = {
+    ...room,
+    updatedAt,
+  };
+  saveLocalBattleRoomFallback(roomToWrite);
+
+  if (isFirestoreInQuotaCooldown()) {
+    // Firestore daily write quota is exhausted; local fallback is saved so same-device / Express battle continues seamlessly
+    return true;
+  }
   try {
-    const now = Date.now();
-    const updatedAt = Math.max(now, (room.updatedAt || 0) + 1);
-    const roomToWrite: BattleRoomState = {
-      ...room,
-      updatedAt,
-    };
     const payloadJson = compactRoomForFirestore(roomToWrite);
-    if (payloadJson.length > 945000) return false;
+    if (payloadJson.length > 945000) return true;
 
     const docData: Record<string, unknown> = {
       roomCode: code,
@@ -176,29 +209,35 @@ export async function saveBattleRoomToFirestore(room: BattleRoomState): Promise<
       docData.testId = String(roomToWrite.testId).trim().slice(0, 128);
     }
 
-    await setDoc(doc(db, 'battle_rooms', code), docData);
+    await runFirestoreWriteGuarded(() => setDoc(doc(db, 'battle_rooms', code), docData), 3500);
     return true;
   } catch (err) {
-    console.warn('Client Firestore battle room save warning:', err);
-    return false;
+    noteFirestoreQuotaIfNeeded(err);
+    return true;
   }
 }
 
 export async function getBattleRoomFromFirestore(roomCode: string): Promise<BattleRoomState | null> {
   const clean = String(roomCode || '').trim().replace(/\D/g, '');
   if (!/^[0-9]{6}$/.test(clean)) return null;
+  const localFallback = getLocalBattleRoomFallback(clean);
+  if (isFirestoreInQuotaCooldown()) {
+    return localFallback;
+  }
   try {
     const snap = await getDoc(doc(db, 'battle_rooms', clean));
-    if (!snap.exists()) return null;
+    if (!snap.exists()) return localFallback;
     const d = snap.data() as { payloadJson?: string; updatedAt?: number };
-    if (!d?.payloadJson) return null;
+    if (!d?.payloadJson) return localFallback;
     const parsed = JSON.parse(d.payloadJson) as BattleRoomState;
-    if (!parsed || parsed.roomCode !== clean) return null;
+    if (!parsed || parsed.roomCode !== clean) return localFallback;
     parsed.updatedAt = Number(d.updatedAt || parsed.updatedAt || Date.now());
-    return reconcileBattleRoomClient(parsed);
+    const reconciled = reconcileBattleRoomClient(parsed);
+    saveLocalBattleRoomFallback(reconciled);
+    return reconciled;
   } catch (err) {
-    console.warn('Client Firestore battle room read warning:', err);
-    return null;
+    noteFirestoreQuotaIfNeeded(err);
+    return localFallback;
   }
 }
 
@@ -208,6 +247,7 @@ export function subscribeBattleRoomFirestore(
 ): Unsubscribe | null {
   const clean = String(roomCode || '').trim().replace(/\D/g, '');
   if (!/^[0-9]{6}$/.test(clean)) return null;
+  if (isFirestoreInQuotaCooldown()) return null;
   try {
     return onSnapshot(
       doc(db, 'battle_rooms', clean),
@@ -219,16 +259,19 @@ export function subscribeBattleRoomFirestore(
           const parsed = JSON.parse(d.payloadJson) as BattleRoomState;
           if (!parsed || parsed.roomCode !== clean) return;
           parsed.updatedAt = Number(d.updatedAt || parsed.updatedAt || Date.now());
-          onUpdate(reconcileBattleRoomClient(parsed));
+          const reconciled = reconcileBattleRoomClient(parsed);
+          saveLocalBattleRoomFallback(reconciled);
+          onUpdate(reconciled);
         } catch {
           // ignore malformed payload
         }
       },
-      () => {
-        // ignore transient snapshot errors; Express SSE / polling still runs
+      (err) => {
+        noteFirestoreQuotaIfNeeded(err);
       }
     );
-  } catch {
+  } catch (err) {
+    noteFirestoreQuotaIfNeeded(err);
     return null;
   }
 }
@@ -863,36 +906,38 @@ export async function quickMatchmakeClientFallback(params: {
   testSubject?: string;
   seedQuestions?: CbtQuestion[];
 }): Promise<BattleRoomState> {
-  try {
-    const snap = await getDocs(
-      query(collection(db, 'battle_rooms'), where('status', '==', 'waiting'))
-    );
-    const cutoff = Date.now() - 10 * 60 * 1000;
-    for (const docSnap of snap.docs) {
-      const d = docSnap.data() as { payloadJson?: string; createdAt?: number };
-      if (!d?.payloadJson || (d.createdAt && d.createdAt < cutoff)) continue;
-      try {
-        const candidate = JSON.parse(d.payloadJson) as BattleRoomState;
-        if (
-          candidate &&
-          candidate.status === 'waiting' &&
-          candidate.playerOrder.length === 1 &&
-          !candidate.players[params.playerId]
-        ) {
-          return await joinBattleRoomClientFallback({
-            roomCode: candidate.roomCode,
-            playerId: params.playerId,
-            playerName: params.playerName,
-            playerBatch: params.playerBatch,
-            rankTitle: params.rankTitle,
-          });
+  if (!isFirestoreInQuotaCooldown()) {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'battle_rooms'), where('status', '==', 'waiting'))
+      );
+      const cutoff = Date.now() - 10 * 60 * 1000;
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data() as { payloadJson?: string; createdAt?: number };
+        if (!d?.payloadJson || (d.createdAt && d.createdAt < cutoff)) continue;
+        try {
+          const candidate = JSON.parse(d.payloadJson) as BattleRoomState;
+          if (
+            candidate &&
+            candidate.status === 'waiting' &&
+            candidate.playerOrder.length === 1 &&
+            !candidate.players[params.playerId]
+          ) {
+            return await joinBattleRoomClientFallback({
+              roomCode: candidate.roomCode,
+              playerId: params.playerId,
+              playerName: params.playerName,
+              playerBatch: params.playerBatch,
+              rankTitle: params.rankTitle,
+            });
+          }
+        } catch {
+          // ignore malformed candidate
         }
-      } catch {
-        // ignore malformed candidate
       }
+    } catch (err) {
+      noteFirestoreQuotaIfNeeded(err);
     }
-  } catch {
-    // fall through to creating a new room
   }
   return createBattleRoomClientFallback(params);
 }

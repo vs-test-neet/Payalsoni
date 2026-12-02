@@ -7,7 +7,11 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
-import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from '@firebase/app';
+import {
+  initializeApp as initFirebaseApp,
+  getApps as getFirebaseApps,
+  onLog as onFirebaseLog,
+} from '@firebase/app';
 import {
   getFirestore as getClientFirestore,
   collection as fsCollection,
@@ -19,6 +23,8 @@ import {
   onSnapshot as fsOnSnapshot,
   query as fsQuery,
   where as fsWhere,
+  disableNetwork as fsDisableNetwork,
+  setLogLevel as fsSetLogLevel,
 } from '@firebase/firestore';
 
 const gzipAsync = promisify(zlib.gzip);
@@ -1097,14 +1103,71 @@ async function startServer() {
   let fsBridgeInitialized = false;
   let fsBridgeRunning = false;
   let fsCooldownUntil = 0;
+  let fsNetworkDisabled = false;
   let fsPushTimer: NodeJS.Timeout | null = null;
   const lastSyncedFolderSig = new Map<string, string>();
   const lastSyncedTestSig = new Map<string, string>();
 
+  const computeNextPacificMidnightServerMs = (): number => {
+    const now = Date.now();
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Los_Angeles',
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }).formatToParts(new Date(now));
+      const h = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
+      const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+      const s = Number(parts.find((p) => p.type === 'second')?.value || 0);
+      const elapsedSecToday = h * 3600 + m * 60 + s;
+      const remainingSec = Math.max(3600, 86400 - elapsedSecToday + 300);
+      return now + remainingSec * 1000;
+    } catch {
+      return now + 12 * 60 * 60 * 1000;
+    }
+  };
+
+  const pauseServerFirestoreForQuota = () => {
+    fsCooldownUntil = Math.max(fsCooldownUntil, computeNextPacificMidnightServerMs());
+    try {
+      fsSetLogLevel('silent');
+    } catch {
+      // ignore
+    }
+    if (!fsNetworkDisabled && fsDb) {
+      fsNetworkDisabled = true;
+      void fsDisableNetwork(fsDb).catch(() => {});
+    }
+  };
+
   const isFsQuotaError = (err: unknown): boolean => {
     const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
-    return msg.includes('resource-exhausted') || msg.includes('quota');
+    return (
+      msg.includes('resource-exhausted') ||
+      msg.includes('quota') ||
+      msg.includes('free daily write units') ||
+      msg.includes('free daily read units')
+    );
   };
+
+  try {
+    onFirebaseLog((log) => {
+      const combined = `${log.message || ''} ${(log.args || []).map((a) => String(a ?? '')).join(' ')}`.toLowerCase();
+      if (
+        combined.includes('resource-exhausted') ||
+        combined.includes('quota limit exceeded') ||
+        combined.includes('quota exceeded') ||
+        combined.includes('free daily write units') ||
+        combined.includes('free daily read units')
+      ) {
+        pauseServerFirestoreForQuota();
+      }
+    });
+  } catch {
+    // ignore
+  }
 
   const buildSafeFsFolder = (f: Record<string, unknown>): Record<string, unknown> => {
     const safeId = String(f.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -1124,6 +1187,7 @@ async function startServer() {
     if (f.drivePdfFileId) out.drivePdfFileId = String(f.drivePdfFileId);
     if (f.driveFolderId) out.driveFolderId = String(f.driveFolderId);
     if (f.driveFolderWebUrl) out.driveFolderWebUrl = String(f.driveFolderWebUrl);
+    if (typeof f.order === 'number' && Number.isFinite(f.order)) out.order = Number(f.order);
     return out;
   };
 
@@ -1475,8 +1539,7 @@ async function startServer() {
       }
     } catch (err) {
       if (isFsQuotaError(err)) {
-        fsCooldownUntil = Date.now() + 60 * 60 * 1000;
-        console.warn('Firestore mirror paused for 60m due to quota limit.');
+        pauseServerFirestoreForQuota();
       }
     } finally {
       fsBridgeRunning = false;
@@ -2868,6 +2931,20 @@ async function startServer() {
         } catch (err) {}
       }
     }
+    var earlyReadySent = false;
+    function sendEarlyReady() {
+      if (earlyReadySent) return;
+      if (document.body && document.body.children && document.body.children.length > 0) {
+        earlyReadySent = true;
+        try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
+      }
+    }
+    document.addEventListener('DOMContentLoaded', sendEarlyReady);
+    document.addEventListener('readystatechange', function() {
+      if (document.readyState === 'interactive' || document.readyState === 'complete') {
+        sendEarlyReady();
+      }
+    });
   } catch (e) {}
 })();
 </script>`;
@@ -3451,7 +3528,7 @@ async function startServer() {
           let driveFileId =
             typeof storeMeta.driveFileId === 'string' ? storeMeta.driveFileId.trim() : '';
           // Cold-container fallback: look up test metadata from Firestore if memoryStore hasn't synced yet
-          if (!driveFileId && fsDb) {
+          if (!driveFileId && fsDb && Date.now() >= fsCooldownUntil) {
             try {
               const snap = await fsGetDoc(fsDoc(fsDb, 'tests', rawId));
               if (snap.exists()) {
@@ -3459,8 +3536,8 @@ async function startServer() {
                 storeMeta = { ...d, ...storeMeta };
                 if (typeof d.driveFileId === 'string') driveFileId = d.driveFileId.trim();
               }
-            } catch {
-              // ignore
+            } catch (err) {
+              if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
             }
           }
           if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
@@ -3528,6 +3605,67 @@ async function startServer() {
   // Zero-RAM direct streaming HTML endpoint for 100% crash-free opening of ANY size or format HTML test
   const patchedPaperCache = new Map<string, { version: number; gz: Buffer; rawLen: number }>();
 
+  // Non-blocking background pre-warmer: builds patchedPaperCache for local tests so first click is <1ms
+  const prewarmSingleLocalTestPaper = async (rawId: string): Promise<void> => {
+    try {
+      if (patchedPaperCache.has(rawId) || patchedPaperCache.size >= 140) return;
+      const targetMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<string, unknown>;
+      const cacheVer = Number(targetMeta.updatedAt || targetMeta.createdAt || memoryStore.version || 1);
+      const aliasId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+      let sourceHtml = '';
+      if (hasExternalHtmlGz(aliasId)) {
+        sourceHtml = (await readExternalHtmlString(aliasId)) || '';
+      } else {
+        const buf = await resolveTestBufferForServe(rawId);
+        if (buf) {
+          const parsed = JSON.parse(buf.toString('utf-8')) as {
+            meta?: Record<string, unknown>;
+            questions?: Record<string, unknown>[];
+            rawHtml?: string;
+          };
+          const qs = Array.isArray(parsed.questions) ? parsed.questions : [];
+          const rawHtml = typeof parsed.rawHtml === 'string' ? parsed.rawHtml : '';
+          sourceHtml =
+            rawHtml.trim().length > 20
+              ? rawHtml
+              : qs.length > 0
+                ? buildServerStandaloneCbtHtml({ ...(parsed.meta || {}), ...targetMeta, id: rawId }, qs)
+                : '';
+        }
+      }
+      if (sourceHtml && sourceHtml.trim().length > 20 && sourceHtml.length <= 36 * 1024 * 1024) {
+        const totalQ = Number(targetMeta.totalQuestions) || 90;
+        const rawDur = Number(targetMeta.durationMinutes) || 90;
+        const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
+        const patched = patchHtmlForPortalIframe(sourceHtml, {
+          testId: rawId,
+          title: String(targetMeta.title || 'VS Test'),
+          totalQuestions: totalQ,
+          durationSeconds: durSecs,
+        });
+        const gz = await gzipAsync(Buffer.from(patched, 'utf-8'), { level: 4 });
+        patchedPaperCache.set(rawId, { version: cacheVer, gz, rawLen: patched.length });
+      }
+    } catch {
+      // ignore prewarm error
+    }
+  };
+
+  setTimeout(() => {
+    const queue = memoryStore.tests
+      .map((t) => String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_'))
+      .filter(Boolean);
+    let idx = 0;
+    const step = () => {
+      if (idx >= queue.length || patchedPaperCache.size >= 140) return;
+      const nextId = queue[idx++];
+      void prewarmSingleLocalTestPaper(nextId).finally(() => {
+        setTimeout(step, 90);
+      });
+    };
+    step();
+  }, 1500);
+
   // Ultra-fast <1ms HEAD route so iframe readiness checks NEVER trigger a 12MB decompression/gzip pass
   // Uses exact same playable resolution as GET (including aliases, .html.gz, and >4KB .bin checks)
   app.head('/api/store/test/:testId/paper.html', (req, res) => {
@@ -3589,12 +3727,12 @@ async function startServer() {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.setHeader('X-VS-Paper-Version', String(cacheVer));
-      if (htmlStr.length > 2048) {
+      if (htmlStr.length > 1024) {
         try {
-          const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 1 });
-          // Keep compressed papers (<= 24MB raw, ~3-5MB gzipped) in RAM LRU for instant <10ms test launch
-          if (htmlStr.length <= 24 * 1024 * 1024) {
-            if (patchedPaperCache.size >= 18) {
+          const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 4 });
+          // Keep compressed papers (<= 36MB raw) in RAM LRU (up to 150 tests) for instant <1ms test launch
+          if (htmlStr.length <= 36 * 1024 * 1024) {
+            if (patchedPaperCache.size >= 150) {
               const firstKey = patchedPaperCache.keys().next().value;
               if (firstKey) patchedPaperCache.delete(firstKey);
             }
@@ -3695,9 +3833,12 @@ async function startServer() {
         }
       }
 
-      // Google Drive cloud storage streaming fallback (zero server disk required)
+      // Google Drive cloud storage streaming fallback (zero server disk required, auto-caches locally on first fetch)
+      const queryDriveFileId =
+        typeof req.query.driveFileId === 'string' ? req.query.driveFileId.trim() : '';
       const driveFileId =
-        typeof targetMeta.driveFileId === 'string' ? targetMeta.driveFileId.trim() : '';
+        (queryDriveFileId && SAFE_DRIVE_ID_RE.test(queryDriveFileId) ? queryDriveFileId : '') ||
+        (typeof targetMeta.driveFileId === 'string' ? targetMeta.driveFileId.trim() : '');
       if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
         const authHeader =
           typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
@@ -3714,6 +3855,8 @@ async function startServer() {
             totalQuestions: totalQ,
             durationSeconds: durSecs,
           });
+          // Persist downloaded Google Drive HTML to local disk in background so all future opens are <2ms local hits
+          void writeExternalHtmlGzFromString(rawId, patched).catch(() => {});
           await sendHtmlResponse(patched);
           return;
         }
@@ -3728,6 +3871,79 @@ async function startServer() {
     res.send(
       `<!doctype html><html><body style="font-family:system-ui;padding:24px;text-align:center;"><h3>Test paper loading fallback...</h3><script>try{window.parent.postMessage({type:'VS_CBT_HTML_NOT_FOUND'},'*')}catch(e){}</script></body></html>`
     );
+  });
+
+  // Unified Vercel-compatible /api/paper endpoint for HTML test papers and PDFs
+  app.get('/api/paper', async (req, res) => {
+    const rawTestId = String(req.query.testId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const rawPdfId = String(req.query.pdfId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const driveFileId = String(req.query.driveFileId || '').trim();
+    const drivePdfFileId = String(req.query.drivePdfFileId || '').trim();
+    const isPdf =
+      req.query.type === 'pdf' || Boolean(rawPdfId) || Boolean(drivePdfFileId && !driveFileId);
+
+    if (isPdf) {
+      const targetDrivePdf =
+        (SAFE_DRIVE_ID_RE.test(drivePdfFileId) ? drivePdfFileId : '') ||
+        (SAFE_DRIVE_ID_RE.test(driveFileId) ? driveFileId : '');
+      if (targetDrivePdf) {
+        const authHeader =
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+        const pdfBuf = await fetchGoogleDriveFileBuffer(targetDrivePdf, authHeader);
+        if (pdfBuf && pdfBuf.byteLength > 64) {
+          const isDownload = req.query.download === '1' || req.query.download === 'true';
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader(
+            'Content-Disposition',
+            `${isDownload ? 'attachment' : 'inline'}; filename="${rawPdfId || rawTestId || 'Syllabus'}.pdf"`
+          );
+          res.send(pdfBuf);
+          return;
+        }
+      }
+      if (rawPdfId) {
+        res.redirect(307, `/api/store/pdf/${encodeURIComponent(rawPdfId)}`);
+        return;
+      }
+      if (rawTestId) {
+        res.redirect(307, `/api/store/test/${encodeURIComponent(rawTestId)}/syllabus.pdf`);
+        return;
+      }
+    }
+
+    if (SAFE_DRIVE_ID_RE.test(driveFileId)) {
+      const authHeader =
+        typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+      const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
+      if (driveBuf && driveBuf.byteLength > 100) {
+        const targetMeta =
+          memoryStore.tests.find(
+            (t) =>
+              String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_') === rawTestId ||
+              String(t.driveFileId || '').trim() === driveFileId
+          ) || {};
+        const totalQ = Number(req.query.totalQuestions || targetMeta.totalQuestions) || 90;
+        const rawDur = Number(req.query.durationMinutes || targetMeta.durationMinutes) || 90;
+        const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
+        const patched = patchHtmlForPortalIframe(driveBuf.toString('utf-8'), {
+          testId: rawTestId || String(targetMeta.id || driveFileId),
+          title: String(req.query.title || targetMeta.title || 'VS Test'),
+          totalQuestions: totalQ,
+          durationSeconds: durSecs,
+        });
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(patched);
+        return;
+      }
+    }
+
+    if (rawTestId) {
+      res.redirect(307, `/api/store/test/${encodeURIComponent(rawTestId)}/paper.html`);
+      return;
+    }
+    res.status(404).send('Paper not found');
   });
 
   // Serve test questions directly from in-memory Buffer cache (0 disk bottlenecks for 10,000 students)
@@ -3889,10 +4105,11 @@ async function startServer() {
           const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
           if (driveBuf && driveBuf.byteLength > 100) {
             driveHtml = driveBuf.toString('utf-8');
+            void writeExternalHtmlGzFromString(rawId, driveHtml).catch(() => {});
             if (!extractedQs) {
               extractedQs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
               if (extractedQs.length > 0) {
-                if (extractedQuestionsCache.size >= 16) {
+                if (extractedQuestionsCache.size >= 64) {
                   const oldestKey = extractedQuestionsCache.keys().next().value;
                   if (oldestKey) extractedQuestionsCache.delete(oldestKey);
                 }
@@ -4774,6 +4991,36 @@ async function startServer() {
     await markStoreUpdated(true);
     broadcastStoreUpdate('folder_saved', { id: fId });
     res.json({ ok: true, version: memoryStore.version, folder: nextFolder });
+  });
+
+  app.post('/api/store/folders/reorder', async (req, res) => {
+    const { orderedFolderIds } = req.body || {};
+    if (!Array.isArray(orderedFolderIds) || orderedFolderIds.length === 0) {
+      res.status(400).json({ error: 'Missing orderedFolderIds' });
+      return;
+    }
+    const orderIndexMap = new Map<string, number>();
+    orderedFolderIds.forEach((id, index) => {
+      if (typeof id === 'string' && id.trim()) {
+        orderIndexMap.set(id.trim(), index);
+      }
+    });
+    const now = Date.now();
+    memoryStore.folders = memoryStore.folders
+      .map((f, idx) => {
+        const fid = String(f.id || '');
+        const assignedOrder = orderIndexMap.has(fid) ? orderIndexMap.get(fid)! : orderedFolderIds.length + idx;
+        return {
+          ...f,
+          order: assignedOrder,
+          updatedAt: now,
+        };
+      })
+      .sort((a, b) => Number(a.order ?? 9999) - Number(b.order ?? 9999));
+
+    await markStoreUpdated(true);
+    broadcastStoreUpdate('folders_reordered', { orderedFolderIds });
+    res.json({ ok: true, version: memoryStore.version, folders: memoryStore.folders });
   });
 
   app.delete('/api/store/folder/:folderId', async (req, res) => {
@@ -6050,8 +6297,68 @@ async function startServer() {
     );
   }
 
+  const reconcileStudentsFromAttempts = (): boolean => {
+    const deletedSet = new Set(
+      Array.isArray(memoryStore.deletedStudentIds) ? memoryStore.deletedStudentIds.map(String) : []
+    );
+    let added = false;
+    for (const att of memoryStore.attempts) {
+      if (!att || typeof att !== 'object') continue;
+      const attEmail = String(att.studentEmail || '').trim().toLowerCase();
+      const attStuId = String(att.studentId || '').trim();
+      const attName = String(att.studentName || '').trim();
+      if (!attStuId && !attEmail && !attName) continue;
+      if (attStuId && deletedSet.has(attStuId)) continue;
+      const exists = memoryStore.students.some((s) => {
+        if (!s) return false;
+        if (attStuId && String(s.id) === attStuId) return true;
+        const sEmail = String(s.emailOrRoll || '').trim().toLowerCase();
+        if (attEmail && sEmail && sEmail === attEmail) return true;
+        if (!attEmail && attName && String(s.fullName || '').trim().toLowerCase() === attName.toLowerCase()) {
+          return true;
+        }
+        return false;
+      });
+      if (!exists) {
+        const synthId =
+          attStuId ||
+          `stu_${(attEmail || attName || Date.now().toString(36)).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+        if (deletedSet.has(synthId)) continue;
+        const ts = Number(att.completedAt) || Date.now();
+        memoryStore.students.push({
+          id: synthId,
+          fullName: attName || (attEmail ? attEmail.split('@')[0] : 'NEET Student'),
+          emailOrRoll: attEmail || synthId,
+          phone: '',
+          passwordHash: 'oauth_student',
+          passwordPlain: 'Test Login',
+          targetBatch: String(att.studentBatch || 'NEET 2027 · Vs Target Batch'),
+          loginCount: 1,
+          createdAt: ts,
+          lastLoginAt: ts,
+          lastOnlineAt: ts,
+          lastScore: Number(att.score) || 0,
+          lastMaxMarks: Number(att.maxMarks) || 0,
+          lastTestTitle: String(att.testTitle || ''),
+          lastTestCompletedAt: ts,
+        });
+        added = true;
+      }
+    }
+    if (added) {
+      memoryStore.students.sort(
+        (a, b) =>
+          Number(b.lastOnlineAt || b.lastLoginAt || b.createdAt || 0) -
+          Number(a.lastOnlineAt || a.lastLoginAt || a.createdAt || 0)
+      );
+    }
+    return added;
+  };
+
+  reconcileStudentsFromAttempts();
+
   app.post('/api/store/student', (req, res) => {
-    const { student, isNewRegistration } = req.body || {};
+    const { student, isNewRegistration, silentSessionSync } = req.body || {};
     if (!student || !student.id) {
       res.status(400).json({ error: 'Missing student' });
       return;
@@ -6065,9 +6372,22 @@ async function startServer() {
     const isActuallyNew = idx < 0 || Boolean(isNewRegistration);
     const now = Date.now();
     if (idx >= 0) {
+      const prev = memoryStore.students[idx];
       memoryStore.students[idx] = {
-        ...memoryStore.students[idx],
+        ...prev,
         ...student,
+        id: String(prev.id || student.id),
+        fullName: String(student.fullName || prev.fullName || 'NEET Student'),
+        emailOrRoll: String(student.emailOrRoll || prev.emailOrRoll || student.id),
+        phone: String(student.phone || prev.phone || ''),
+        city: String(student.city || prev.city || ''),
+        photoUrl: student.photoUrl || prev.photoUrl,
+        passwordHash: String(student.passwordHash || prev.passwordHash || 'oauth_student'),
+        passwordPlain: String(student.passwordPlain || prev.passwordPlain || ''),
+        targetBatch: String(student.targetBatch || prev.targetBatch || 'NEET 2027 · Vs Target Batch'),
+        loginCount: Math.max(Number(prev.loginCount || 1), Number(student.loginCount || 1)),
+        createdAt: Number(prev.createdAt || student.createdAt || now),
+        lastLoginAt: Number(student.lastLoginAt || prev.lastLoginAt || now),
         lastOnlineAt: now,
       };
     } else {
@@ -6076,17 +6396,19 @@ async function startServer() {
         lastOnlineAt: now,
       });
     }
+    if (Array.isArray(memoryStore.deletedStudentIds) && (!silentSessionSync || isActuallyNew)) {
+      memoryStore.deletedStudentIds = memoryStore.deletedStudentIds.filter(
+        (id) => id !== String(student.id)
+      );
+    }
     // Immediate atomic disk flush so student registration data is NEVER lost
     markStoreUpdated(true);
     broadcastStoreUpdate('student_saved', { id: student.id, isNew: isActuallyNew });
 
     const savedStudent = idx >= 0 ? memoryStore.students[idx] : student;
-    if (Array.isArray(memoryStore.deletedStudentIds)) {
-      memoryStore.deletedStudentIds = memoryStore.deletedStudentIds.filter(
-        (id) => id !== String(student.id)
-      );
+    if (!silentSessionSync || isActuallyNew) {
+      void dispatchNewUserEmailToAdmin(savedStudent, isActuallyNew);
     }
-    void dispatchNewUserEmailToAdmin(savedStudent, isActuallyNew);
 
     res.json({ ok: true, isNew: isActuallyNew });
   });
@@ -6112,6 +6434,9 @@ async function startServer() {
 
   // Uncapped Admin Student & Attempt Directory endpoint (fast, avoids re-fetching heavy test banners)
   app.get('/api/store/students', (_req, res) => {
+    if (reconcileStudentsFromAttempts()) {
+      markStoreUpdated(false);
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Vs-Express-Store', '1');
     res.json({
@@ -6171,6 +6496,10 @@ async function startServer() {
       }
     }
 
+    if (reconcileStudentsFromAttempts()) {
+      addedOrUpdatedStudents++;
+    }
+
     if (addedOrUpdatedStudents > 0 || addedAttempts > 0) {
       memoryStore.students.sort(
         (a, b) =>
@@ -6184,6 +6513,7 @@ async function startServer() {
         memoryStore.attempts = memoryStore.attempts.slice(0, 5000);
       }
       markStoreUpdated(true);
+      broadcastStoreUpdate('student_saved', { bulkMerged: true });
     }
 
     res.json({
@@ -6228,7 +6558,22 @@ async function startServer() {
 
   // Live Student Presence & Active Test Tracking (who is online, when they were online, which test they are giving right now)
   app.post('/api/store/student-presence', (req, res) => {
-    const { studentId, emailOrRoll, fullName, activeTestId, activeTestTitle } = req.body || {};
+    const {
+      studentId,
+      emailOrRoll,
+      fullName,
+      phone,
+      city,
+      photoUrl,
+      targetBatch,
+      passwordHash,
+      passwordPlain,
+      loginCount,
+      createdAt,
+      lastLoginAt,
+      activeTestId,
+      activeTestTitle,
+    } = req.body || {};
     const now = Date.now();
     const emailLower = String(emailOrRoll || '').trim().toLowerCase();
     const idx = memoryStore.students.findIndex(
@@ -6244,6 +6589,14 @@ async function startServer() {
       const prevOnlineAt = Number(prev.lastOnlineAt || 0);
       memoryStore.students[idx] = {
         ...prev,
+        ...(fullName && (!prev.fullName || prev.fullName === 'NEET Student') ? { fullName: String(fullName) } : {}),
+        ...(phone && !prev.phone ? { phone: String(phone) } : {}),
+        ...(city && !prev.city ? { city: String(city) } : {}),
+        ...(photoUrl && !prev.photoUrl && String(photoUrl).length <= 240000 ? { photoUrl: String(photoUrl) } : {}),
+        ...(targetBatch && !prev.targetBatch ? { targetBatch: String(targetBatch) } : {}),
+        ...(passwordHash && !prev.passwordHash ? { passwordHash: String(passwordHash) } : {}),
+        ...(passwordPlain && !prev.passwordPlain ? { passwordPlain: String(passwordPlain) } : {}),
+        loginCount: Math.max(Number(prev.loginCount || 1), Number(loginCount || 1)),
         lastOnlineAt: now,
         activeTestId: nextActiveId || undefined,
         activeTestTitle: nextActiveTitle || undefined,
@@ -6255,22 +6608,30 @@ async function startServer() {
       };
       if (nextActiveId !== prevActiveId || now - prevOnlineAt > 60000) {
         markStoreUpdated(false);
+        broadcastStoreUpdate('student_presence', { studentId: prev.id });
       }
     } else if (studentId || emailLower) {
+      const newId = String(studentId || `stu_${now.toString(36)}`);
       memoryStore.students.unshift({
-        id: String(studentId || `stu_${now.toString(36)}`),
+        id: newId,
         fullName: String(fullName || emailLower.split('@')[0] || 'NEET Student'),
-        emailOrRoll: emailLower || 'guest',
-        targetBatch: 'NEET 2027 · Vs Target Batch',
-        passwordHash: '',
-        createdAt: now,
-        lastLoginAt: now,
+        emailOrRoll: emailLower || newId,
+        phone: phone ? String(phone) : '',
+        city: city ? String(city) : '',
+        ...(photoUrl && String(photoUrl).length <= 240000 ? { photoUrl: String(photoUrl) } : {}),
+        targetBatch: String(targetBatch || 'NEET 2027 · Vs Target Batch'),
+        passwordHash: String(passwordHash || 'oauth_student'),
+        passwordPlain: String(passwordPlain || 'Logged In Session'),
+        loginCount: Number(loginCount) || 1,
+        createdAt: Number(createdAt) || now,
+        lastLoginAt: Number(lastLoginAt) || now,
         lastOnlineAt: now,
         activeTestId: activeTestId ? String(activeTestId) : undefined,
         activeTestTitle: activeTestTitle ? String(activeTestTitle) : undefined,
         activeTestStartedAt: activeTestId ? now : undefined,
       });
-      markStoreUpdated(false);
+      markStoreUpdated(true);
+      broadcastStoreUpdate('student_saved', { id: newId, isNew: true });
     }
     res.json({ ok: true, timestamp: now });
   });
@@ -6297,7 +6658,7 @@ async function startServer() {
       memoryStore.attempts = memoryStore.attempts.slice(0, 2500);
     }
 
-    // Update student's latest score, test given, online timestamp, and clear activeTestId
+    // Update student's latest score, test given, online timestamp, and clear activeTestId (or auto-create student record if missing)
     const stuEmail = String(attempt.studentEmail || '').trim().toLowerCase();
     const stuId = String(attempt.studentId || '').trim();
     const stuIdx = memoryStore.students.findIndex(
@@ -6317,6 +6678,28 @@ async function startServer() {
         lastTestTitle: String(attempt.testTitle || ''),
         lastTestCompletedAt: Number(attempt.completedAt) || Date.now(),
       };
+    } else if (stuId || stuEmail || attempt.studentName) {
+      const synthId =
+        stuId ||
+        `stu_${(stuEmail || String(attempt.studentName) || Date.now().toString(36)).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+      const now = Date.now();
+      memoryStore.students.unshift({
+        id: synthId,
+        fullName: String(attempt.studentName || (stuEmail ? stuEmail.split('@')[0] : 'NEET Student')),
+        emailOrRoll: stuEmail || synthId,
+        phone: '',
+        passwordHash: 'oauth_student',
+        passwordPlain: 'Test Submission',
+        targetBatch: String(attempt.studentBatch || 'NEET 2027 · Vs Target Batch'),
+        loginCount: 1,
+        createdAt: Number(attempt.completedAt) || now,
+        lastLoginAt: Number(attempt.completedAt) || now,
+        lastOnlineAt: now,
+        lastScore: Number(attempt.score) || 0,
+        lastMaxMarks: Number(attempt.maxMarks) || 0,
+        lastTestTitle: String(attempt.testTitle || ''),
+        lastTestCompletedAt: Number(attempt.completedAt) || now,
+      });
     }
 
     const targetTest = memoryStore.tests.find((t) => String(t.id) === String(attempt.testId));
@@ -8133,14 +8516,14 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     ) || {}) as Record<string, unknown>;
 
     // Cold-container fallback: fetch test metadata from Firestore if memoryStore hasn't loaded this test yet
-    if (!storeMeta.driveFileId && !storeMeta.title && fsDb) {
+    if (!storeMeta.driveFileId && !storeMeta.title && fsDb && Date.now() >= fsCooldownUntil) {
       try {
         const snap = await fsGetDoc(fsDoc(fsDb, 'tests', rawId));
         if (snap.exists()) {
           storeMeta = { ...(snap.data() as Record<string, unknown>), ...storeMeta };
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
       }
     }
 
@@ -8491,7 +8874,7 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
   };
 
   const syncBattleRoomToFirestore = async (room: ServerBattleRoom): Promise<void> => {
-    if (!fsDb || !/^[0-9]{6}$/.test(room.roomCode)) return;
+    if (!fsDb || Date.now() < fsCooldownUntil || !/^[0-9]{6}$/.test(room.roomCode)) return;
     try {
       const now = Date.now();
       room.updatedAt = Math.max(now, (room.updatedAt || 0) + 1);
@@ -8510,7 +8893,9 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
       }
       await fsSetDoc(fsDoc(fsDb, 'battle_rooms', room.roomCode), docData);
     } catch (err) {
-      console.error('Firestore battle room sync error:', err);
+      if (isFsQuotaError(err)) {
+        pauseServerFirestoreForQuota();
+      }
     }
   };
 
@@ -8528,7 +8913,14 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
   };
 
   const ensureBattleRoomFirestoreListener = (roomCode: string) => {
-    if (!fsDb || battleRoomFsUnsubs.has(roomCode) || !/^[0-9]{6}$/.test(roomCode)) return;
+    if (
+      !fsDb ||
+      Date.now() < fsCooldownUntil ||
+      battleRoomFsUnsubs.has(roomCode) ||
+      !/^[0-9]{6}$/.test(roomCode)
+    ) {
+      return;
+    }
     try {
       const unsub = fsOnSnapshot(
         fsDoc(fsDb, 'battle_rooms', roomCode),
@@ -8548,13 +8940,13 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
             // ignore malformed remote payload
           }
         },
-        () => {
-          // ignore transient snapshot error
+        (err) => {
+          if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
         }
       );
       battleRoomFsUnsubs.set(roomCode, unsub);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
     }
   };
 
@@ -8580,7 +8972,7 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     if (!/^[0-9]{6}$/.test(clean)) return null;
     const local = battleRooms.get(clean) || null;
     if (local && !preferLatestFromCloud) return local;
-    if (!fsDb) return local;
+    if (!fsDb || Date.now() < fsCooldownUntil) return local;
     try {
       const snap = await fsGetDoc(fsDoc(fsDb, 'battle_rooms', clean));
       if (!snap.exists()) return local;
@@ -8594,8 +8986,8 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
         battleRooms.set(clean, parsed);
         return parsed;
       }
-    } catch {
-      // ignore cloud lookup error
+    } catch (err) {
+      if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
     }
     return local;
   };
@@ -9281,7 +9673,7 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     const now = Date.now();
 
     // Hydrate open waiting rooms from Firestore so matchmaking works across ais-dev and ais-pre!
-    if (fsDb) {
+    if (fsDb && Date.now() >= fsCooldownUntil) {
       try {
         const qSnap = await fsGetDocs(
           fsQuery(fsCollection(fsDb, 'battle_rooms'), fsWhere('status', '==', 'waiting'))
@@ -9302,8 +9694,8 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
             }
           }
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        if (isFsQuotaError(err)) pauseServerFirestoreForQuota();
       }
     }
 

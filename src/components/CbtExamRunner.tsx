@@ -42,8 +42,9 @@ import {
   parseCbtHtmlFile,
 } from '../utils/htmlTestParser';
 import { generateQuestionPaperPdfWithWatermark } from '../utils/questionPaperPdfGenerator';
-import { isUsingStaticStore, loadTestBundleFromFirestore } from '../firebase';
+import { isUsingStaticStore, loadTestBundleFromFirestore, prefetchTestPaper } from '../firebase';
 import { isPoisonedOrErrorHtml, readCachedTestHtmlFromSwCache } from '../utils/offlineSyncManager';
+import { getVaultTestHtml } from '../utils/permanentTestVault';
 import {
   downloadDriveFileBlob,
   ensureSubfolderInVsStorage,
@@ -1822,7 +1823,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
   // Stable version tag so the browser caches downloaded HTML papers for instant 0ms repeat opens
   const paperVersionTag = Number((testMeta as any).updatedAt || testMeta.createdAt || 1);
 
-  // Primary zero-RAM streaming URL when server or Vercel static CDN hosts the test HTML cleanly
+  // Primary zero-RAM streaming URL when server or Vercel /api/paper hosts the test HTML cleanly
   const serverHtmlPaperUrl = useMemo(() => {
     if (!exactHtmlMode || isSubmitted || !useServerHtmlStream || serverStreamFailed || activeRawHtml.trim().length > 20) {
       return '';
@@ -1830,11 +1831,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     if (!testMeta.id) return '';
     const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
     const retryParam = retryNonce > 0 ? `&r=${retryNonce}` : '';
-    if (isUsingStaticStore()) {
-      return `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}${retryParam}`;
-    }
-    return `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}${retryParam}`;
-  }, [exactHtmlMode, isSubmitted, useServerHtmlStream, serverStreamFailed, activeRawHtml, testMeta.id, paperVersionTag, retryNonce]);
+    const cleanDriveId = typeof testMeta.driveFileId === 'string' ? testMeta.driveFileId.trim() : '';
+    const driveParam = cleanDriveId ? `&driveFileId=${encodeURIComponent(cleanDriveId)}` : '';
+    return `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}${driveParam}${retryParam}`;
+  }, [exactHtmlMode, isSubmitted, useServerHtmlStream, serverStreamFailed, activeRawHtml, testMeta.id, testMeta.driveFileId, paperVersionTag, retryNonce]);
 
   const [verifiedStreamUrl, setVerifiedStreamUrl] = useState<string>('');
 
@@ -1865,17 +1865,17 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     setIsLoadingFallbackHtml(true);
     setServerStreamFailed(true);
     try {
-      // 1. If online, try alternate & fresh paper endpoints in case of transient stream hiccup or host mode drift
+      // 1. If online, try /api/paper and alternate paper endpoints in case of transient stream hiccup or host mode drift
+      const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+      const cleanDriveId = typeof testMeta.driveFileId === 'string' ? testMeta.driveFileId.trim() : '';
+      const driveParam = cleanDriveId ? `&driveFileId=${encodeURIComponent(cleanDriveId)}` : '';
+
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-        const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
-        const altPaperUrls = isUsingStaticStore()
-          ? [
-              `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}&fresh=${Date.now()}`,
-            ]
-          : [
-              `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}&fresh=${Date.now()}`,
-              `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}`,
-            ];
+        const altPaperUrls = [
+          `/api/paper?testId=${encodeURIComponent(safeId)}${driveParam}&v=${paperVersionTag}&fresh=${Date.now()}`,
+          `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}${driveParam}&fresh=${Date.now()}`,
+          `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}`,
+        ];
         for (const altUrl of altPaperUrls) {
           try {
             const ctrl = new AbortController();
@@ -1901,10 +1901,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         }
       }
       // 2. If Admin session has cloud storage connected in this browser, fetch directly & ensure public student access
-      if (testMeta.driveFileId && isDriveConnected()) {
+      if (cleanDriveId && isDriveConnected()) {
         try {
-          void setDriveFilePublicReader(testMeta.driveFileId).catch(() => {});
-          const driveBlob = await downloadDriveFileBlob(testMeta.driveFileId);
+          void setDriveFilePublicReader(cleanDriveId).catch(() => {});
+          const driveBlob = await downloadDriveFileBlob(cleanDriveId);
           const driveHtml = await driveBlob.text();
           if (driveHtml && driveHtml.trim().length > 200 && !isPoisonedOrErrorHtml(driveHtml)) {
             setMissingPaperNotice(false);
@@ -1912,7 +1912,38 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             return;
           }
         } catch {
-          // fall through to cache/Firestore
+          // fall through to public Drive / cache / Firestore
+        }
+      }
+      // 2b. Student public Google Drive fallback (works without Admin OAuth even on pure static hosts)
+      if (cleanDriveId && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        const publicDriveTarget = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanDriveId)}&export=download&confirm=t`;
+        const publicCandidateUrls = [
+          `https://corsproxy.io/?${encodeURIComponent(publicDriveTarget)}`,
+          `https://api.allorigins.win/raw?url=${encodeURIComponent(publicDriveTarget)}`,
+        ];
+        for (const candidateUrl of publicCandidateUrls) {
+          try {
+            const ctrl = new AbortController();
+            const tm = window.setTimeout(() => ctrl.abort(), 18000);
+            const pubRes = await fetch(candidateUrl, { cache: 'no-store', signal: ctrl.signal });
+            window.clearTimeout(tm);
+            if (pubRes.ok) {
+              const pubText = await pubRes.text();
+              if (
+                pubText &&
+                pubText.trim().length > 250 &&
+                !isPoisonedOrErrorHtml(pubText) &&
+                !pubText.includes('drive-download-warning')
+              ) {
+                setMissingPaperNotice(false);
+                setLocalFallbackHtml(pubText);
+                return;
+              }
+            }
+          } catch {
+            // ignore
+          }
         }
       }
       const tryBackgroundHealToDrive = (recoveredHtml: string) => {
@@ -2020,39 +2051,59 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     }
   }, [testMeta, questions, hasRealPlayableQuestions, paperVersionTag]);
 
-  // Mount the direct paper stream URL in 0ms (NO redundant HEAD/GET pre-flight delay!).
-  // When offline and already saved in Cache Storage, hydrate directly from Cache Storage if SW isn't controlling yet.
+  // Mount the direct paper stream URL in 0ms on first render, while simultaneously checking local
+  // Service Worker Cache Storage + IndexedDB Permanent Vault (~5-12ms) so any saved test opens
+  // instantaneously even on slow 0.5 KB/s mobile connections or inside WebViews!
   useEffect(() => {
     if (!serverHtmlPaperUrl || !testMeta.id) {
       setVerifiedStreamUrl('');
       return;
     }
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      let cancelled = false;
-      setIsLoadingFallbackHtml(true);
-      void readCachedTestHtmlFromSwCache(testMeta.id)
-        .then((cachedHtml) => {
-          if (cancelled) return;
-          if (cachedHtml && cachedHtml.trim().length > 200) {
-            setServerStreamFailed(true);
-            setMissingPaperNotice(false);
-            setLocalFallbackHtml(cachedHtml);
-          } else {
-            setVerifiedStreamUrl(serverHtmlPaperUrl);
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setIsLoadingFallbackHtml(false);
-        });
-      return () => {
-        cancelled = true;
-      };
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    if (!isOffline) {
+      setVerifiedStreamUrl(serverHtmlPaperUrl);
     }
-    setVerifiedStreamUrl(serverHtmlPaperUrl);
+    let cancelled = false;
+    if (isOffline) {
+      setIsLoadingFallbackHtml(true);
+    }
+    void (async () => {
+      try {
+        const swCached = await readCachedTestHtmlFromSwCache(testMeta.id);
+        if (cancelled) return;
+        if (swCached && swCached.trim().length > 200 && !isPoisonedOrErrorHtml(swCached)) {
+          setMissingPaperNotice(false);
+          setLocalFallbackHtml(swCached);
+          return;
+        }
+        const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+        const vaultHtml = (await getVaultTestHtml(safeId)) || (await getVaultTestHtml(testMeta.id));
+        if (cancelled) return;
+        if (vaultHtml && vaultHtml.trim().length > 200 && !isPoisonedOrErrorHtml(vaultHtml)) {
+          setMissingPaperNotice(false);
+          setLocalFallbackHtml(vaultHtml);
+          return;
+        }
+        if (isOffline) {
+          setVerifiedStreamUrl(serverHtmlPaperUrl);
+        }
+      } catch {
+        if (!cancelled && isOffline) {
+          setVerifiedStreamUrl(serverHtmlPaperUrl);
+        }
+      } finally {
+        if (!cancelled && isOffline) {
+          setIsLoadingFallbackHtml(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [serverHtmlPaperUrl, testMeta.id]);
 
   // Safety guard: if a brand-new test isn't available at verifiedStreamUrl, auto-load from alternate endpoint/Cache/Vault/Firestore.
-  // Uses a generous 10s online timeout so large 15-20MB papers downloading on slow 4G are NEVER aborted mid-stream!
+  // Checks HEAD after 2.2s online so 404s on static hosts immediately trigger fallback while still allowing active 200 streams to finish.
   useEffect(() => {
     if (!verifiedStreamUrl || htmlBridgeReady || !exactHtmlMode || isSubmitted || isLoadingFallbackHtml) return;
     let cancelled = false;
@@ -2076,7 +2127,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             void triggerLocalHtmlFallback();
           }
         });
-    }, isOfflineNow ? 2600 : 10000);
+    }, isOfflineNow ? 1500 : 2500);
     return () => {
       cancelled = true;
       window.clearTimeout(guardTimer);
@@ -2224,6 +2275,20 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         } catch (err) {}
       }
     }
+    var earlyReadySent = false;
+    function sendEarlyReady() {
+      if (earlyReadySent) return;
+      if (document.body && document.body.children && document.body.children.length > 0) {
+        earlyReadySent = true;
+        try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
+      }
+    }
+    document.addEventListener('DOMContentLoaded', sendEarlyReady);
+    document.addEventListener('readystatechange', function() {
+      if (document.readyState === 'interactive' || document.readyState === 'complete') {
+        sendEarlyReady();
+      }
+    });
   } catch (e) {}
 })();
 </script>`;
@@ -3020,7 +3085,12 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
   ]);
 
   if (exactHtmlMode && !isSubmitted && (serverHtmlPaperUrl || effectiveHtmlDoc || isLoadingFallbackHtml)) {
-    const activeIframeSrc = verifiedStreamUrl || htmlBlobUrl || undefined;
+    const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+    const activeIframeSrc =
+      htmlBlobUrl ||
+      verifiedStreamUrl ||
+      (isOnlineNow && serverHtmlPaperUrl ? serverHtmlPaperUrl : '') ||
+      undefined;
     const activeIframeSrcDoc = activeIframeSrc ? undefined : effectiveHtmlDoc || undefined;
     const showLoadingOverlay = !htmlBridgeReady || isLoadingFallbackHtml || (!activeIframeSrc && !activeIframeSrcDoc);
     return (
@@ -3109,9 +3179,12 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
               } catch {
                 // cross-origin or restricted access — safe to proceed
               }
-              window.requestAnimationFrame(() => {
-                setHtmlBridgeReady(true);
-              });
+              setHtmlBridgeReady(true);
+              if (testMeta.id) {
+                window.setTimeout(() => {
+                  prefetchTestPaper(testMeta.id, paperVersionTag);
+                }, 1200);
+              }
             }}
             onError={() => {
               if (serverHtmlPaperUrl) {

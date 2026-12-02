@@ -8,7 +8,11 @@
     },
     {
       "source": "/api/store/test/:testId/paper.html",
-      "destination": "/static-store/paper/:testId.html"
+      "destination": "/api/paper?testId=:testId"
+    },
+    {
+      "source": "/api/store/test/:testId/syllabus.pdf",
+      "destination": "/api/paper?testId=:testId&type=pdf"
     },
     {
       "source": "/api/store/test/:testId/qimg/:qIdx/:lang",
@@ -20,7 +24,11 @@
     },
     {
       "source": "/api/store/pdf/:pdfId",
-      "destination": "/static-store/pdfs/:pdfId.pdf"
+      "destination": "/api/paper?pdfId=:pdfId&type=pdf"
+    },
+    {
+      "source": "/api/paper",
+      "destination": "/api/paper"
     },
     {
       "source": "/((?!api/|static-store/|assets/).*)",

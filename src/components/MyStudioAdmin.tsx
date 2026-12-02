@@ -418,6 +418,7 @@ interface MyStudioAdminProps {
   ) => Promise<void>;
   onDeleteTest: (testId: string) => Promise<void>;
   onSaveFolder: (folder: TestFolder) => Promise<void>;
+  onMoveFolder?: (folderId: string, target: 'up' | 'down' | 'top' | 'bottom' | number) => void;
   onDeleteFolder: (folderId: string) => Promise<void>;
   onSendNotification: (
     notif: Omit<PortalNotification, 'id' | 'createdAt'>
@@ -472,6 +473,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   onSaveTest,
   onDeleteTest,
   onSaveFolder,
+  onMoveFolder,
   onDeleteFolder,
   onSendNotification,
   onDeleteNotification,
@@ -498,7 +500,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   // Student Test Completion Tracker & Tick (✔) State ("Students jo test de chuke h unko trick/track krne ka option")
   const [studentTrackTestFilter, setStudentTrackTestFilter] = useState<string>('ALL');
   const [studentTrackStatusFilter, setStudentTrackStatusFilter] = useState<
-    'all' | 'completed' | 'pending' | 'ticked'
+    'all' | 'online' | 'completed' | 'pending' | 'ticked'
   >('all');
   const [studentSearchQuery, setStudentSearchQuery] = useState<string>('');
   const [tickedStudentMap, setTickedStudentMap] = useState<Record<string, boolean>>(() => {
@@ -515,7 +517,18 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
   useEffect(() => {
     if (externalTickedStudentMap) {
-      setTickedStudentMap(externalTickedStudentMap);
+      setTickedStudentMap((prev) => {
+        if (prev === externalTickedStudentMap) return prev;
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(externalTickedStudentMap);
+        if (
+          prevKeys.length === nextKeys.length &&
+          prevKeys.every((k) => Boolean(prev[k]) === Boolean(externalTickedStudentMap[k]))
+        ) {
+          return prev;
+        }
+        return externalTickedStudentMap;
+      });
     }
   }, [externalTickedStudentMap]);
 
@@ -3131,8 +3144,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   : 'text-black dark:text-white hover:bg-white/75 dark:hover:bg-slate-800'
               }`}
             >
-              <GraduationCap className="w-4 h-4" />
-              Students ({unifiedStudentsWithAttempts.length})
+              <Users className="w-4 h-4 text-emerald-500" />
+              <span>Logged-In Users ({unifiedStudentsWithAttempts.length})</span>
             </button>
 
             <button
@@ -3336,18 +3349,119 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
               </p>
             </div>
 
-            <div className="ice-glass rounded-2xl p-5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSubTab('students');
+                setStudentTrackTestFilter('ALL');
+                setStudentTrackStatusFilter('all');
+                if (onSyncAllStudents) void onSyncAllStudents();
+              }}
+              className="ice-glass rounded-2xl p-5 text-left hover:ring-2 hover:ring-indigo-400 transition cursor-pointer"
+              title="Click to view all logged-in users & students"
+            >
               <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-indigo-800">
-                <span>Registered Students</span>
+                <span>All Logged-In Users</span>
                 <Users className="w-4 h-4 text-indigo-600" />
               </div>
-              <div className="text-3xl font-extrabold text-slate-900 font-mono-tabular mt-2">
-                {unifiedStudentsWithAttempts.length}
+              <div className="text-3xl font-extrabold text-slate-900 font-mono-tabular mt-2 flex items-center gap-2">
+                <span>{unifiedStudentsWithAttempts.length}</span>
+                <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 border border-emerald-500/40">
+                  🟢{' '}
+                  {
+                    unifiedStudentsWithAttempts.filter(
+                      (s) =>
+                        Date.now() -
+                          Number(s.lastOnlineAt || s.lastLoginAt || s.createdAt || 0) <
+                        120000
+                    ).length
+                  }{' '}
+                  Online
+                </span>
               </div>
-              <p className="text-xs text-slate-600 mt-1">
-                Across {tests.length} published NEET CBT tests
+              <p className="text-xs text-indigo-700 font-bold mt-1">
+                Tap to view full login list &amp; details →
               </p>
+            </button>
+          </div>
+
+          {/* Quick Preview of All Logged-In Users right on the Admin Dashboard */}
+          <div className="ice-glass-strong rounded-3xl p-5 sm:p-6 border border-indigo-200/80 dark:border-slate-700 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Users className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                  <span>
+                    👥 Logged-In Users &amp; Students ({unifiedStudentsWithAttempts.length})
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                  जितने भी लोगों ने पोर्टल पर Login किया है (Google / Email / Roll No), वे सभी यहाँ लाइव दिख रहे हैं।
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {onSyncAllStudents && (
+                  <button
+                    type="button"
+                    disabled={Boolean(studentsSyncStatus?.syncing)}
+                    onClick={() => void onSyncAllStudents()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${studentsSyncStatus?.syncing ? 'animate-spin' : ''}`}
+                    />
+                    <span>{studentsSyncStatus?.syncing ? 'Syncing...' : 'Refresh Logins'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSubTab('students');
+                    setStudentTrackTestFilter('ALL');
+                    setStudentTrackStatusFilter('all');
+                    if (onSyncAllStudents) void onSyncAllStudents();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold shadow-sm cursor-pointer"
+                >
+                  <span>Open Full Logged-In Directory ({unifiedStudentsWithAttempts.length}) →</span>
+                </button>
+              </div>
             </div>
+
+            {unifiedStudentsWithAttempts.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1 max-h-40 overflow-y-auto">
+                {unifiedStudentsWithAttempts.slice(0, 24).map((st) => {
+                  const lastTs = Number(
+                    st.lastOnlineAt || st.lastLoginAt || st.createdAt || Date.now()
+                  );
+                  const online = Date.now() - lastTs < 120000;
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveSubTab('students');
+                        setStudentTrackTestFilter('ALL');
+                        setStudentTrackStatusFilter('all');
+                      }}
+                      className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-800/90 border border-sky-200/80 dark:border-slate-700 text-left text-xs hover:border-indigo-400 transition cursor-pointer"
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          online ? 'bg-emerald-500 animate-ping' : 'bg-slate-400'
+                        }`}
+                      />
+                      <span className="font-extrabold text-black dark:text-white truncate max-w-[140px]">
+                        {st.fullName || 'Student'}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-sky-700 dark:text-sky-300 truncate max-w-[160px]">
+                        ({st.emailOrRoll})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Interactive Simple Bar Chart: Test Opens & Plays by Students */}
@@ -4929,7 +5043,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 <span>All Folders ({tests.length})</span>
               </button>
 
-              {folders.map((folder) => {
+              {folders.map((folder, folderIdx) => {
                 const countInFolder = tests.filter((t) => t.folderId === folder.id).length;
                 const isSelected = selectedAdminFolderId === folder.id;
                 const isRenaming = renamingFolderId === folder.id;
@@ -5079,6 +5193,50 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                               <X className="w-3 h-3" />
                             </button>
                           </>
+                        )}
+                        {onMoveFolder && (
+                          <div className="inline-flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={folderIdx === 0}
+                              onClick={() => onMoveFolder(folder.id, 'up')}
+                              className={`px-1.5 py-0.5 rounded-md text-[10px] font-black disabled:opacity-35 transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-white/20 text-white hover:bg-white/30'
+                                  : 'bg-sky-100 text-sky-900 hover:bg-sky-200 dark:bg-slate-800 dark:text-slate-200'
+                              }`}
+                              title="Move Folder Left / Up"
+                            >
+                              ⬅️
+                            </button>
+                            <button
+                              type="button"
+                              disabled={folderIdx === folders.length - 1}
+                              onClick={() => onMoveFolder(folder.id, 'down')}
+                              className={`px-1.5 py-0.5 rounded-md text-[10px] font-black disabled:opacity-35 transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-white/20 text-white hover:bg-white/30'
+                                  : 'bg-sky-100 text-sky-900 hover:bg-sky-200 dark:bg-slate-800 dark:text-slate-200'
+                              }`}
+                              title="Move Folder Right / Down"
+                            >
+                              ➡️
+                            </button>
+                            {folderIdx > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => onMoveFolder(folder.id, 'top')}
+                                className={`px-1.5 py-0.5 rounded-md text-[10px] font-black transition cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-amber-500/20 text-amber-900 dark:text-amber-300'
+                                }`}
+                                title="Move Folder to #1 Top"
+                              >
+                                ⏫
+                              </button>
+                            )}
+                          </div>
                         )}
                         <button
                           type="button"
@@ -6167,14 +6325,14 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-300 text-[11px] font-extrabold mb-1">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                <span>Completed Test Tracker &amp; Student Verification (✔ Tick Option)</span>
+                <Users className="w-3.5 h-3.5 text-emerald-500" />
+                <span>All Logged-In Users Directory • Live Online Tracker &amp; Test Verification (✔)</span>
               </div>
               <h3 className="text-lg sm:text-xl font-extrabold text-black dark:text-white flex items-center gap-2">
-                <GraduationCap className="w-5 h-5 text-sky-600 dark:text-sky-400" /> Student Test Tracker, Tick (✔) &amp; Score Record ({unifiedStudentsWithAttempts.length})
+                <GraduationCap className="w-5 h-5 text-sky-600 dark:text-sky-400" /> All Logged-In Users &amp; Student Score Record ({unifiedStudentsWithAttempts.length})
               </h3>
               <p className="text-xs text-black/75 dark:text-white/80 mt-0.5">
-                जो स्टूडेंट्स टेस्ट दे चुके हैं उन्हें ट्रैक करें, टेस्ट-वाइज फ़िल्टर करें और ✔ Tick (Verified) मार्क करें।
+                जितने भी लोगों ने पोर्टल पर Login किया है (चाहे उन्होंने टेस्ट दिया हो या नहीं), वे सभी यहाँ दिखेंगे।
               </p>
             </div>
 
@@ -6330,7 +6488,30 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           )}
 
           {/* Live Status Summary Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <div className="p-4 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-extrabold uppercase text-indigo-700 dark:text-indigo-300">
+                  👥 Total Logged-In
+                </div>
+                <div className="text-2xl font-black font-mono-tabular text-black dark:text-white mt-1">
+                  {unifiedStudentsWithAttempts.length}
+                </div>
+              </div>
+              <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                🟢{' '}
+                {
+                  unifiedStudentsWithAttempts.filter(
+                    (s) =>
+                      Date.now() -
+                        Number(s.lastOnlineAt || s.lastLoginAt || s.createdAt || 0) <
+                      120000
+                  ).length
+                }{' '}
+                Online
+              </span>
+            </div>
+
             <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between">
               <div>
                 <div className="text-xs font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
@@ -6351,6 +6532,31 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
               </div>
               <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
                 Completed
+              </span>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-extrabold uppercase text-purple-700 dark:text-purple-300">
+                  🔑 Only Logged In
+                </div>
+                <div className="text-2xl font-black font-mono-tabular text-black dark:text-white mt-1">
+                  {
+                    unifiedStudentsWithAttempts.filter(
+                      (st) =>
+                        !attempts.some(
+                          (a) =>
+                            a &&
+                            (studentTrackTestFilter === 'ALL' ||
+                              a.testId === studentTrackTestFilter) &&
+                            doesAttemptMatchStudent(a, st)
+                        )
+                    ).length
+                  }
+                </div>
+              </div>
+              <span className="text-[11px] font-bold text-purple-700 dark:text-purple-300">
+                No Test Yet
               </span>
             </div>
 
@@ -6386,23 +6592,9 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 </div>
               </div>
               <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
-                Live Now
-              </span>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-between">
-              <div>
-                <div className="text-xs font-extrabold uppercase text-indigo-700 dark:text-indigo-300">
-                  📊 Total Submissions
-                </div>
-                <div className="text-2xl font-black font-mono-tabular text-black dark:text-white mt-1">
-                  {studentTrackTestFilter === 'ALL'
-                    ? attempts.length
-                    : attempts.filter((a) => a && a.testId === studentTrackTestFilter).length}
-                </div>
-              </div>
-              <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
-                Saved Scores
+                {studentTrackTestFilter === 'ALL'
+                  ? `${attempts.length} Submissions`
+                  : 'Live Now'}
               </span>
             </div>
           </div>
@@ -6503,13 +6695,65 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
               </div>
             </div>
 
-            {/* Filter Pills: All | Completed (Test De Chuke Hain) | Pending | Ticked */}
+            {/* Filter Pills: All Logged-In | Online Now | Completed | Only Logged In (Pending) | Ticked */}
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {[
-                { id: 'all', label: '👥 All Students' },
-                { id: 'completed', label: '✅ Test De Chuke Hain (Completed)' },
-                { id: 'pending', label: '⏳ Test Nahi Diye (Pending)' },
-                { id: 'ticked', label: '☑️ Ticked / Verified (✔)' },
+                {
+                  id: 'all',
+                  label: `👥 All Logged-In Users (${unifiedStudentsWithAttempts.length})`,
+                },
+                {
+                  id: 'online',
+                  label: `🟢 Online Now (${
+                    unifiedStudentsWithAttempts.filter(
+                      (s) =>
+                        Date.now() -
+                          Number(s.lastOnlineAt || s.lastLoginAt || s.createdAt || 0) <
+                        120000
+                    ).length
+                  })`,
+                },
+                {
+                  id: 'completed',
+                  label: `✅ Test De Chuke Hain (${
+                    unifiedStudentsWithAttempts.filter((st) =>
+                      attempts.some(
+                        (a) =>
+                          a &&
+                          (studentTrackTestFilter === 'ALL' ||
+                            a.testId === studentTrackTestFilter) &&
+                          doesAttemptMatchStudent(a, st)
+                      )
+                    ).length
+                  })`,
+                },
+                {
+                  id: 'pending',
+                  label: `🔑 Logged In · Test Pending (${
+                    unifiedStudentsWithAttempts.filter(
+                      (st) =>
+                        !attempts.some(
+                          (a) =>
+                            a &&
+                            (studentTrackTestFilter === 'ALL' ||
+                              a.testId === studentTrackTestFilter) &&
+                            doesAttemptMatchStudent(a, st)
+                        )
+                    ).length
+                  })`,
+                },
+                {
+                  id: 'ticked',
+                  label: `☑️ Ticked / Verified (${
+                    unifiedStudentsWithAttempts.filter((st) => {
+                      const key =
+                        studentTrackTestFilter === 'ALL'
+                          ? st.id
+                          : `${st.id}__${studentTrackTestFilter}`;
+                      return Boolean(tickedStudentMap[key] || tickedStudentMap[st.id]);
+                    }).length
+                  })`,
+                },
               ].map((pill) => {
                 const active = studentTrackStatusFilter === pill.id;
                 return (
@@ -6518,7 +6762,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                     type="button"
                     onClick={() =>
                       setStudentTrackStatusFilter(
-                        pill.id as 'all' | 'completed' | 'pending' | 'ticked'
+                        pill.id as 'all' | 'online' | 'completed' | 'pending' | 'ticked'
                       )
                     }
                     className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
@@ -6593,6 +6837,11 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                         tickedStudentMap[tickKey] || tickedStudentMap[st.id]
                       );
 
+                      const isOnlineRow =
+                        Date.now() -
+                          Number(st.lastOnlineAt || st.lastLoginAt || st.createdAt || 0) <
+                        120000;
+                      if (studentTrackStatusFilter === 'online') return isOnlineRow;
                       if (studentTrackStatusFilter === 'completed') return hasCompleted;
                       if (studentTrackStatusFilter === 'pending') return !hasCompleted;
                       if (studentTrackStatusFilter === 'ticked') return isTicked;
@@ -6671,8 +6920,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                                   ✅ Test Given ({stAttempts.length})
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
-                                  ⏳ Pending
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-500/15 text-purple-800 dark:text-purple-300 text-[11px] font-bold">
+                                  🔑 Logged In · Test Pending
                                 </span>
                               )}
                             </div>
@@ -6702,6 +6951,11 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                                 <div className="font-mono-tabular text-xs text-sky-800 dark:text-sky-300 font-semibold">
                                   {st.emailOrRoll}
                                 </div>
+                                {st.targetBatch && (
+                                  <div className="text-[11px] text-indigo-700 dark:text-indigo-300 font-bold">
+                                    🎓 {st.targetBatch}
+                                  </div>
+                                )}
                                 {st.phone && (
                                   <div className="font-mono-tabular text-[11px] text-black/75 dark:text-white/75">
                                     📞 {st.phone} {st.city ? `· 📍 ${st.city}` : ''}

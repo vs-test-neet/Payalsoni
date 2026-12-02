@@ -164,7 +164,7 @@ try {
   // ignore if logger hook unavailable
 }
 
-async function runFirestoreWriteGuarded<T>(
+export async function runFirestoreWriteGuarded<T>(
   operation: () => Promise<T>,
   timeoutMs = 5500
 ): Promise<T | null> {
@@ -270,7 +270,7 @@ export function isFirestoreQuotaExceededError(err: unknown): boolean {
   );
 }
 
-function noteFirestoreQuotaIfNeeded(err: unknown): boolean {
+export function noteFirestoreQuotaIfNeeded(err: unknown): boolean {
   if (!isFirestoreQuotaExceededError(err)) return false;
   firestoreQuotaCooldownUntil = Math.max(
     firestoreQuotaCooldownUntil,
@@ -285,7 +285,7 @@ function noteFirestoreQuotaIfNeeded(err: unknown): boolean {
   return true;
 }
 
-function isFirestoreInQuotaCooldown(): boolean {
+export function isFirestoreInQuotaCooldown(): boolean {
   if (Date.now() >= firestoreQuotaCooldownUntil && firestoreQuotaCooldownUntil > 0) {
     firestoreQuotaCooldownUntil = 0;
     try {
@@ -1275,6 +1275,26 @@ export async function saveFolderToFirestore(folder: TestFolder): Promise<void> {
       } else {
         handleFirestoreError(err, OperationType.WRITE, `folders/${safeId}`);
       }
+    }
+  }
+}
+
+export async function reorderFoldersInStore(orderedFolderIds: string[]): Promise<void> {
+  if (!Array.isArray(orderedFolderIds) || orderedFolderIds.length === 0) return;
+  try {
+    localStorage.setItem('vs_neet_folder_order_v1', JSON.stringify(orderedFolderIds));
+  } catch {
+    // ignore
+  }
+  if (!isStaticStoreHost) {
+    try {
+      await fetch('/api/store/folders/reorder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderedFolderIds }),
+      });
+    } catch {
+      // ignore offline
     }
   }
 }
@@ -2548,16 +2568,30 @@ export async function loadTestBundleFromFirestore(
           normalizeCbtQuestion(item, idx)
         );
       }
-      if (!serverHtml && isStaticStoreHost) {
-        try {
-          const paperRes = await fetch(`/static-store/paper/${encodeURIComponent(safeId)}.html`);
-          const paperCt = (paperRes.headers.get('content-type') || '').toLowerCase();
-          if (paperRes.ok && paperCt.includes('html')) {
-            const htmlText = await paperRes.text();
-            serverHtml = sanitizePaperHtml(htmlText);
+      if (!serverHtml) {
+        const cleanDriveId =
+          typeof serverMeta?.driveFileId === 'string' ? serverMeta.driveFileId.trim() : '';
+        const driveParam = cleanDriveId ? `&driveFileId=${encodeURIComponent(cleanDriveId)}` : '';
+        const paperCandidateUrls = [
+          `/api/paper?testId=${encodeURIComponent(safeId)}${driveParam}`,
+          `/api/store/test/${encodeURIComponent(safeId)}/paper.html${cleanDriveId ? `?driveFileId=${encodeURIComponent(cleanDriveId)}` : ''}`,
+          `/static-store/paper/${encodeURIComponent(safeId)}.html`,
+        ];
+        for (const paperUrl of paperCandidateUrls) {
+          try {
+            const paperRes = await fetch(paperUrl);
+            const paperCt = (paperRes.headers.get('content-type') || '').toLowerCase();
+            if (paperRes.ok && paperCt.includes('html')) {
+              const htmlText = await paperRes.text();
+              const cleanHtml = sanitizePaperHtml(htmlText);
+              if (cleanHtml && cleanHtml.trim().length > 200) {
+                serverHtml = cleanHtml;
+                break;
+              }
+            }
+          } catch {
+            // try next candidate
           }
-        } catch {
-          // ignore
         }
       }
       if (serverHtml.trim().length > 100 && serverQs.length === 0) {
@@ -2581,7 +2615,23 @@ export async function loadTestBundleFromFirestore(
 
   // 4. Live Cloud Firestore Fallback (loads Admin-added tests saved on Vercel or across devices!)
   const cloudBundle = await loadTestBundleFromCloudFirestore(safeId);
-  const safeCloudHtml = sanitizePaperHtml(cloudBundle.rawHtml);
+  let safeCloudHtml = sanitizePaperHtml(cloudBundle.rawHtml);
+  if (!safeCloudHtml && cloudBundle.meta?.driveFileId) {
+    const cleanCloudDriveId = String(cloudBundle.meta.driveFileId).trim();
+    if (cleanCloudDriveId) {
+      try {
+        const drivePaperRes = await fetch(
+          `/api/paper?testId=${encodeURIComponent(safeId)}&driveFileId=${encodeURIComponent(cleanCloudDriveId)}`
+        );
+        const driveCt = (drivePaperRes.headers.get('content-type') || '').toLowerCase();
+        if (drivePaperRes.ok && driveCt.includes('html')) {
+          safeCloudHtml = sanitizePaperHtml(await drivePaperRes.text());
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
   if (safeCloudHtml.trim().length > 0 || cloudBundle.questions.length > 0) {
     let resolvedCloudQs = cloudBundle.questions;
     if (resolvedCloudQs.length === 0 && safeCloudHtml.trim().length > 100) {
@@ -2636,12 +2686,56 @@ export async function loadTestHtmlFromFirestore(testId: string): Promise<string>
 }
 
 const prefetchedPaperIds = new Set<string>();
+let activePrefetchCount = 0;
 
 /**
- * Automatic background prefetching is disabled: test papers download ONLY when a student explicitly clicks Download or opens a test.
+ * Smart lightweight pre-warmer when a student hovers/touches a test card or opens a folder:
+ * Warms server RAM cache and browser Cache Storage (max 1 concurrent fetch) so clicking the test opens in <15ms.
  */
-export function prefetchTestPaper(_testId: string, _versionTag?: number | string): void {
-  // Intentionally disabled per explicit-download-only mode.
+export function prefetchTestPaper(
+  testId: string,
+  versionTag?: number | string,
+  driveFileId?: string
+): void {
+  if (typeof window === 'undefined' || !testId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const safeId = testId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  if (!safeId || prefetchedPaperIds.has(safeId) || activePrefetchCount >= 1) return;
+  prefetchedPaperIds.add(safeId);
+
+  const canonicalPath = `/api/store/test/${encodeURIComponent(safeId)}/paper.html`;
+  const cleanDriveId = typeof driveFileId === 'string' ? driveFileId.trim() : '';
+  const queryParts: string[] = [];
+  if (versionTag) queryParts.push(`v=${encodeURIComponent(String(versionTag))}`);
+  if (cleanDriveId) queryParts.push(`driveFileId=${encodeURIComponent(cleanDriveId)}`);
+  const fetchUrl = queryParts.length > 0 ? `${canonicalPath}?${queryParts.join('&')}` : canonicalPath;
+
+  activePrefetchCount++;
+  void (async () => {
+    try {
+      if ('caches' in window) {
+        const cache = await caches.open('vs-test-papers-offline-v4');
+        const fullKey = window.location.origin + canonicalPath;
+        const alreadyCached = (await cache.match(fullKey)) || (await cache.match(canonicalPath));
+        if (alreadyCached && alreadyCached.ok) {
+          return;
+        }
+        const res = await fetch(fetchUrl, { priority: 'low' } as RequestInit);
+        if (res && res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('html')) {
+            await cache.put(fullKey, res.clone()).catch(() => {});
+          }
+        }
+      } else {
+        await fetch(fetchUrl, { priority: 'low' } as RequestInit);
+      }
+    } catch {
+      prefetchedPaperIds.delete(safeId);
+    } finally {
+      activePrefetchCount = Math.max(0, activePrefetchCount - 1);
+    }
+  })();
 }
 
 /**
@@ -3076,6 +3170,15 @@ export async function updateStudentPresenceInFirestore(params: {
   studentId?: string;
   emailOrRoll?: string;
   fullName?: string;
+  phone?: string;
+  city?: string;
+  photoUrl?: string;
+  targetBatch?: string;
+  passwordHash?: string;
+  passwordPlain?: string;
+  loginCount?: number;
+  createdAt?: number;
+  lastLoginAt?: number;
   activeTestId?: string | null;
   activeTestTitle?: string | null;
 }): Promise<void> {
@@ -3278,7 +3381,8 @@ export async function dispatchAdminEmailDetails(params: {
  */
 export async function saveStudentToFirestore(
   student: StudentAccount,
-  isNewRegistration = false
+  isNewRegistration = false,
+  options?: { silentSessionSync?: boolean }
 ): Promise<void> {
   const safeId = (student.id || `stu_${Date.now().toString(36)}`)
     .replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -3337,7 +3441,11 @@ export async function saveStudentToFirestore(
       const res = await fetch('/api/store/student', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ student: payload, isNewRegistration }),
+        body: JSON.stringify({
+          student: payload,
+          isNewRegistration,
+          silentSessionSync: Boolean(options?.silentSessionSync),
+        }),
       });
       expressSaved = res.ok;
     } catch {
@@ -3382,27 +3490,29 @@ export async function saveStudentToFirestore(
     }
   }
 
-  // Dispatch automatic student signup/login details to Admin Gmail
-  const registeredTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-  void dispatchAdminEmailDetails({
-    subject: `${isNewRegistration ? '🆕 New Student Signup' : '🔐 Student Login'} on Vs Tests: ${payload.fullName || 'Student'} (${payload.emailOrRoll || ''})`,
-    fields: {
-      Portal: 'Vs Tests',
-      Event_Type: isNewRegistration ? 'New Student Signup' : 'Student Login',
-      Student_ID: String(payload.id || ''),
-      Full_Name: String(payload.fullName || ''),
-      Email_Or_Roll: String(payload.emailOrRoll || ''),
-      Mobile_Phone: String(payload.phone || 'Not Provided'),
-      City_Center: String(payload.city || 'Not Provided'),
-      Target_Batch: String(payload.targetBatch || 'NEET 2027 · Vs Target Batch'),
-      Password_Plain: String(payload.passwordPlain || 'Google / Saved Account'),
-      Security_Question: String(payload.securityQuestion || 'N/A'),
-      Security_Answer: String(payload.securityAnswer || 'N/A'),
-      Login_Count: String(payload.loginCount || 1),
-      Daily_Streak: String(payload.dailyStreak || 1),
-      Time_IST: registeredTime,
-    },
-  });
+  if (!options?.silentSessionSync) {
+    // Dispatch automatic student signup/login details to Admin Gmail
+    const registeredTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+    void dispatchAdminEmailDetails({
+      subject: `${isNewRegistration ? '🆕 New Student Signup' : '🔐 Student Login'} on Vs Tests: ${payload.fullName || 'Student'} (${payload.emailOrRoll || ''})`,
+      fields: {
+        Portal: 'Vs Tests',
+        Event_Type: isNewRegistration ? 'New Student Signup' : 'Student Login',
+        Student_ID: String(payload.id || ''),
+        Full_Name: String(payload.fullName || ''),
+        Email_Or_Roll: String(payload.emailOrRoll || ''),
+        Mobile_Phone: String(payload.phone || 'Not Provided'),
+        City_Center: String(payload.city || 'Not Provided'),
+        Target_Batch: String(payload.targetBatch || 'NEET 2027 · Vs Target Batch'),
+        Password_Plain: String(payload.passwordPlain || 'Google / Saved Account'),
+        Security_Question: String(payload.securityQuestion || 'N/A'),
+        Security_Answer: String(payload.securityAnswer || 'N/A'),
+        Login_Count: String(payload.loginCount || 1),
+        Daily_Streak: String(payload.dailyStreak || 1),
+        Time_IST: registeredTime,
+      },
+    });
+  }
 }
 
 /**

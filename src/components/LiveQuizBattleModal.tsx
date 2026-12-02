@@ -4,6 +4,8 @@ import {
   BattlePlayerState,
   BattlePlayerStats,
   BattleSubject,
+  BattleHistoryEntry,
+  BattleHistoryQuestionSnapshot,
   CbtTestMeta,
   TestFolder,
   CbtQuestion,
@@ -28,8 +30,55 @@ import {
 } from '../utils/firestoreBattleSync';
 
 const STATS_STORAGE_KEY = 'vs_me_vs_friend_stats_v1';
+const HISTORY_STORAGE_KEY = 'vs_me_vs_friend_history_v1';
 const ACTIVE_ROOM_STORAGE_KEY = 'vs_active_battle_room_v1';
 const CUSTOM_SHARE_ORIGIN_KEY = 'vs_battle_custom_share_origin_v1';
+
+export function loadBattleHistory(): BattleHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => item && typeof item.id === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export function saveBattleHistory(entries: BattleHistoryEntry[]): BattleHistoryEntry[] {
+  const trimmed = entries.slice(0, 50).map((entry, idx) =>
+    // Keep detailed Q&A review snapshots for the latest 12 battles to keep localStorage lightweight
+    idx < 12 ? entry : { ...entry, questions: undefined }
+  );
+  try {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Fallback if storage quota is tight: save summary records without question snapshots
+    try {
+      const compact = trimmed.map((e) => ({ ...e, questions: undefined }));
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(compact));
+      return compact;
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return trimmed;
+}
+
+function formatBattleDateTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    return '';
+  }
+}
 
 function normalizeShareOrigin(raw: string): string {
   const trimmed = String(raw || '').trim();
@@ -123,6 +172,7 @@ export function saveBattlePlayerStats(stats: BattlePlayerStats): BattlePlayerSta
 interface LiveQuizBattleModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onClearInitialRoomCode?: () => void;
   studentName: string;
   studentBatch?: string;
   initialRoomCode?: string | null;
@@ -145,6 +195,7 @@ const QUICK_REACTIONS = ['🔥', '⚡', '🤯', '👏', '🎯'];
 export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
   isOpen,
   onClose,
+  onClearInitialRoomCode,
   studentName,
   studentBatch = 'NEET 2027 Target',
   initialRoomCode,
@@ -257,10 +308,18 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
     text: string;
     type: 'reaction' | 'alert';
   } | null>(null);
+  const [setupTab, setSetupTab] = useState<'create' | 'join' | 'history'>('create');
+  const [battleHistory, setBattleHistory] = useState<BattleHistoryEntry[]>(() => loadBattleHistory());
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'won' | 'lost' | 'tie'>('all');
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState<boolean>(false);
+  const [confirmLeaveActiveRoom, setConfirmLeaveActiveRoom] = useState<boolean>(false);
+
   const lastSeenReactionIdRef = useRef<string>('');
   const lastSeenAlertIdRef = useRef<string>('');
   const lastRoomSignatureRef = useRef<string>('');
   const statsRecordedForRoundRef = useRef<string>('');
+  const historyRecordedForRoundRef = useRef<string>('');
   const mistakesSyncedForRoundRef = useRef<string>('');
   const autoJoinedCodeRef = useRef<string>('');
 
@@ -863,11 +922,158 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
       if (onStatsUpdated) onStatsUpdated(updated);
     }
 
+    if (historyRecordedForRoundRef.current !== roundKey) {
+      historyRecordedForRoundRef.current = roundKey;
+      const myState = room.players?.[playerId];
+      const oppId = (room.playerOrder || Object.keys(room.players || {})).find((id) => id !== playerId);
+      const oppState = oppId ? room.players?.[oppId] : undefined;
+      if (myState) {
+        const outcome: 'won' | 'lost' | 'tie' =
+          room.winnerId === playerId ? 'won' : room.winnerId === 'tie' ? 'tie' : 'lost';
+        const questionSnapshots: BattleHistoryQuestionSnapshot[] = (room.questions || [])
+          .slice(0, 60)
+          .map((q) => ({
+            id: q.id,
+            chapter: q.chapter || String(room.subject || 'NEET'),
+            questionEn: (q.questionEn || q.questionHi || `Question #${q.id}`).slice(0, 260),
+            questionHi: q.questionHi ? q.questionHi.slice(0, 260) : undefined,
+            correctAnswer: String(q.correctAnswer || ''),
+            myAnswer: myState.answers?.[q.id] ?? myAnswers[q.id],
+            opponentAnswer: oppState?.answers?.[q.id],
+            myTimeSeconds: myState.questionTimes?.[q.id] ?? questionTimesRef.current[q.id] ?? 0,
+            opponentTimeSeconds: oppState?.questionTimes?.[q.id] ?? 0,
+          }));
+        const newEntry: BattleHistoryEntry = {
+          id: roundKey,
+          roomCode: room.roomCode,
+          testId: room.testId,
+          testTitle: room.testTitle || `${room.subject} Battle`,
+          subject: String(room.subject || 'Full Syllabus'),
+          questionCount: room.questionCount,
+          maxMarks: room.questionCount * 4,
+          durationMinutes: Math.max(1, Math.round((room.durationSeconds || 600) / 60)),
+          playedAt: room.finishedAt || Date.now(),
+          myName: myState.name || playerName || 'Me',
+          myScore: myState.score ?? 0,
+          myAccuracy: myState.accuracy ?? 0,
+          myCorrect: myState.correctCount ?? 0,
+          myWrong: myState.wrongCount ?? 0,
+          myUnattempted: myState.unattemptedCount ?? 0,
+          myTimeSeconds: myState.timeTakenSeconds ?? 0,
+          opponentName: oppState?.name || 'Friend',
+          opponentIsGhost: Boolean(oppState?.isGhost || room.isGhostMatch),
+          opponentScore: oppState?.score ?? 0,
+          opponentAccuracy: oppState?.accuracy ?? 0,
+          opponentCorrect: oppState?.correctCount ?? 0,
+          opponentWrong: oppState?.wrongCount ?? 0,
+          opponentUnattempted: oppState?.unattemptedCount ?? 0,
+          opponentTimeSeconds: oppState?.timeTakenSeconds ?? 0,
+          outcome,
+          winReason: room.winReason,
+          questions: questionSnapshots,
+        };
+        setBattleHistory((prev) => {
+          const deduped = prev.filter((item) => item.id !== roundKey);
+          return saveBattleHistory([newEntry, ...deduped]);
+        });
+      }
+    }
+
     if (autoSaveMistakes && mistakesSyncedForRoundRef.current !== roundKey) {
       mistakesSyncedForRoundRef.current = roundKey;
       syncWrongQuestionsToMistakeBook(true);
     }
   }, [room?.status, room?.winnerId, room?.roomCode, room?.finishedAt]);
+
+  // Cleanly leave any joined or created room so user can immediately create a new room & start a fresh test
+  const handleLeaveRoom = (forceImmediate = false) => {
+    if (
+      !forceImmediate &&
+      room &&
+      (room.status === 'active' || room.status === 'sudden_death') &&
+      !me?.finished
+    ) {
+      setConfirmLeaveActiveRoom(true);
+      return;
+    }
+    setConfirmLeaveActiveRoom(false);
+    setRoom(null);
+    setIsMatchmaking(false);
+    setMatchmakeWaitSec(0);
+    setJoiningViaLinkCode(null);
+    setMyAnswers({});
+    setMarkedForReview({});
+    setShowFullPalette(false);
+    setQuestionTimes({});
+    questionTimesRef.current = {};
+    setCurrentQIdx(0);
+    setErrorMsg('');
+    setJoinCodeInput('');
+    setMistakesSavedDone(false);
+    lastRoomSignatureRef.current = '';
+    autoJoinedCodeRef.current = '';
+    setSetupTab('create');
+    try {
+      localStorage.removeItem(ACTIVE_ROOM_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    if (
+      window.location.pathname.startsWith('/battle/') ||
+      window.location.search.includes('battle=') ||
+      window.location.search.includes('room=') ||
+      window.location.hash.includes('battle=')
+    ) {
+      window.history.replaceState({}, '', '/');
+    }
+    if (onClearInitialRoomCode) {
+      onClearInitialRoomCode();
+    }
+  };
+
+  const handlePlayHistoryTest = (entry: BattleHistoryEntry) => {
+    if (entry.testId && availableWebsiteTests.some((t) => t.id === entry.testId)) {
+      setSelectedTestId(entry.testId);
+      setSelectedFolderId('ALL');
+      setTestSearchQuery('');
+    }
+    setSelectedSubjects([]);
+    setUseCustomRange(false);
+    setFullPaperMode(false);
+    setQuestionCount(Math.max(1, Math.min(200, entry.questionCount || 10)));
+    setManualDurationMinutes(Math.max(1, Math.min(240, entry.durationMinutes || 10)));
+    setIsCustomTimeTouched(true);
+    setSetupTab('create');
+    setErrorMsg('');
+  };
+
+  const handleDeleteHistoryItem = (entryId: string) => {
+    setBattleHistory((prev) => saveBattleHistory(prev.filter((item) => item.id !== entryId)));
+    if (expandedHistoryId === entryId) setExpandedHistoryId(null);
+  };
+
+  const handleClearAllHistory = () => {
+    setBattleHistory(saveBattleHistory([]));
+    setExpandedHistoryId(null);
+    setConfirmClearHistory(false);
+  };
+
+  const filteredHistory = useMemo(() => {
+    if (historyFilter === 'all') return battleHistory;
+    return battleHistory.filter((item) => item.outcome === historyFilter);
+  }, [battleHistory, historyFilter]);
+
+  const historySummary = useMemo(() => {
+    const total = battleHistory.length;
+    const wins = battleHistory.filter((h) => h.outcome === 'won').length;
+    const losses = battleHistory.filter((h) => h.outcome === 'lost').length;
+    const ties = battleHistory.filter((h) => h.outcome === 'tie').length;
+    const avgAcc =
+      total > 0
+        ? Math.round(battleHistory.reduce((acc, h) => acc + (h.myAccuracy || 0), 0) / total)
+        : 0;
+    return { total, wins, losses, ties, avgAcc };
+  }, [battleHistory]);
 
   const currentRankInfo = computeBattleRank(playerStats.wins);
 
@@ -909,8 +1115,6 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
           const data = await res.json();
           if (data.room) {
             createdRoom = data.room as BattleRoomState;
-            // Ensure room is also written from client to Firestore in case Express cloud sync skipped
-            void saveBattleRoomToFirestore(createdRoom);
           }
         }
       } catch {
@@ -1748,70 +1952,137 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
 
       {/* Full-Display Edge-to-Edge Container */}
       <div className="relative w-full h-full flex flex-col overflow-hidden">
-        {/* Top Full-Width Glass App Bar */}
-        <header className="relative px-3 sm:px-6 py-3 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md border-b border-sky-200/80 dark:border-sky-500/25 flex items-center justify-between gap-2 shrink-0 shadow-xs">
+        {/* Top Full-Width App Bar — Clear Distinction between Exit to Website vs Leave Room */}
+        <header className="relative px-3 sm:px-6 py-2.5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/90 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onClose}
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-500/12 hover:bg-sky-500/20 text-sky-800 dark:text-sky-200 border border-sky-300/60 dark:border-sky-500/30 text-xs font-black flex items-center gap-1 shrink-0 transition"
-              title="Back to Home"
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+              title="Back to Home Portal"
             >
-              ← Back
+              <span>←</span>
+              <span>Home</span>
             </button>
-            <div className="w-9 h-9 rounded-xl bg-sky-500/15 dark:bg-sky-400/15 border border-sky-400/40 flex items-center justify-center text-lg shrink-0">
-              ⚔️
-            </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <h2 className="text-sm sm:text-lg font-black tracking-tight text-slate-900 dark:text-white">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm sm:text-base font-black tracking-tight text-slate-900 dark:text-white">
                   Me vs My Friend
                 </h2>
-                <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-400/30">
-                  {currentRankInfo.icon} {playerStats.rankTitle}
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  · {currentRankInfo.icon} {playerStats.rankTitle}
+                  {playerStats.currentStreak > 0 ? ` · 🔥 ${playerStats.currentStreak}W` : ''}
                 </span>
-                {playerStats.currentStreak > 0 && (
-                  <span className="hidden sm:inline-block px-2 py-0.5 rounded-lg text-[10px] font-black bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-400/30">
-                    🔥 {playerStats.currentStreak} Win Streak
-                  </span>
-                )}
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300 font-semibold truncate">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium truncate">
                 {room?.testTitle
-                  ? `📄 ${room.testTitle} (${room.questionCount} Qs)`
-                  : '1v1 Live NEET Full-Screen Arena • Real Website Tests • +4 / -1'}
+                  ? `${room.testTitle} · ${room.questionCount} Qs · ${Math.round(room.durationSeconds / 60)}m`
+                  : '1v1 Live NEET Battle · Real Website Tests · +4 / -1 Marking'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {room && (
-              <span className="px-2.5 py-1 rounded-xl bg-sky-500/15 border border-sky-400/35 text-sky-800 dark:text-sky-200 text-xs font-black tracking-wider">
-                #{room.roomCode}
-              </span>
+            {room ? (
+              <>
+                <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold tabular-nums">
+                  Room #{room.roomCode}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLeaveRoom(false)}
+                  className="min-h-[38px] px-3 sm:px-3.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-200 border border-rose-300/80 dark:border-rose-700/70 text-xs font-black flex items-center gap-1.5 transition"
+                  title="Leave this room and create or join a new room"
+                >
+                  <span>🚪</span>
+                  <span>Leave Room / New Test</span>
+                </button>
+              </>
+            ) : (
+              <div className="hidden sm:flex items-center gap-1 bg-slate-100 dark:bg-slate-800/90 p-1 rounded-xl border border-slate-200/80 dark:border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setSetupTab('create')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                    setupTab === 'create'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Create Battle
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupTab('join')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                    setupTab === 'join'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Join Code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupTab('history')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition tabular-nums ${
+                    setupTab === 'history'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  History ({battleHistory.length})
+                </button>
+              </div>
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="w-8 h-8 rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-rose-500/20 text-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-slate-700 flex items-center justify-center font-bold transition"
-              title="Close"
-            >
-              ✕
-            </button>
           </div>
         </header>
 
+        {/* Inline Confirmation Bar when Leaving an Active / Sudden Death Battle */}
+        {confirmLeaveActiveRoom && room && (
+          <div className="px-4 py-3 bg-rose-600 text-white flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-md">
+            <div className="text-xs sm:text-sm font-bold">
+              ⚠️ Abhi Room #{room.roomCode} me live test chal raha hai. Kya aap is room se bahar nikal kar naya room banana chahte hain?
+            </div>
+            <div className="flex items-center gap-2 ml-auto">
+              <button
+                type="button"
+                onClick={() => setConfirmLeaveActiveRoom(false)}
+                className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition"
+              >
+                Continue Test
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLeaveRoom(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-white text-rose-700 hover:bg-rose-50 text-xs font-black shadow-xs transition"
+              >
+                🚪 Yes, Exit Room &amp; Create New
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Full-Display Arena Body (Hardware-accelerated, zero heavy nested blur!) */}
         <div className="flex-1 overflow-y-auto overscroll-contain px-3 sm:px-6 py-4 sm:py-5">
-          <div className="max-w-7xl mx-auto w-full space-y-4">
+          <div className="max-w-6xl mx-auto w-full space-y-4">
           {joiningViaLinkCode && !room && (
-            <div className="p-5 rounded-2xl bg-sky-500/15 border border-sky-400/50 text-sky-900 dark:text-sky-100 text-center space-y-2">
-              <div className="text-sm sm:text-base font-black animate-pulse">
-                ⚡ Joining Battle Room #{joiningViaLinkCode}...
+            <div className="p-4 sm:p-5 rounded-2xl bg-sky-500/12 border border-sky-400/50 text-sky-900 dark:text-sky-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm sm:text-base font-black animate-pulse">
+                  ⚡ Joining Friend&apos;s Battle Room #{joiningViaLinkCode}...
+                </div>
+                <p className="text-xs font-medium text-sky-700 dark:text-sky-300 mt-0.5">
+                  Live NEET paper aur opponent room sync ho raha hai...
+                </p>
               </div>
-              <p className="text-xs font-semibold text-sky-700 dark:text-sky-300">
-                Live NEET paper aur opponent room sync ho raha hai — 1 second me countdown shuru hoga!
-              </p>
+              <button
+                type="button"
+                onClick={() => handleLeaveRoom(true)}
+                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shrink-0"
+              >
+                ✕ Cancel &amp; New Room
+              </button>
             </div>
           )}
 
@@ -1825,7 +2096,7 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
                     onClick={() => void handleJoinRoom(joinCodeInput.trim(), true)}
                     className="px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-black"
                   >
-                    🔄 Retry Join #{joinCodeInput.trim()}
+                    🔄 Retry #{joinCodeInput.trim()}
                   </button>
                 )}
                 <button type="button" onClick={() => setErrorMsg('')} className="text-xs underline">
@@ -1835,523 +2106,928 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
             </div>
           )}
 
-          {/* STEP 1: FULL-SCREEN SETUP / FULL WEBSITE TEST ACCESS */}
+          {/* STEP 1: CLEAN, FOCUSED 3-MODE SETUP (Create Battle · Join Room · Battle History) */}
           {!room && (
             <div className="space-y-4">
-              {/* Student Name & Rank Bar */}
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-stretch">
-                <div className="md:col-span-7 p-3.5 rounded-2xl bg-white/85 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-500/25 shadow-xs">
-                  <label className="block text-[11px] font-black uppercase tracking-wider text-sky-700 dark:text-sky-300 mb-1">
-                    👤 Your Battle Name (Me)
-                  </label>
-                  <input
-                    type="text"
-                    value={playerName}
-                    onChange={(e) => setPlayerName(e.target.value)}
-                    placeholder="Enter your name..."
-                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-sky-200 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
+              {/* Top Profile Strip + Segmented Mode Switcher (Eliminates button/option confusion!) */}
+              <div className="p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  {/* Player Name Inline Input */}
+                  <div className="flex items-center gap-2.5 flex-1 max-w-md">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 shrink-0">
+                      Your Name
+                    </span>
+                    <input
+                      type="text"
+                      value={playerName}
+                      onChange={(e) => setPlayerName(e.target.value)}
+                      placeholder="Enter your battle name..."
+                      className="flex-1 min-h-[40px] px-3.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+
+                  {/* Clean Unboxed Career Record Strip (Zero pill clutter) */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                    <span className="font-black text-slate-900 dark:text-white">
+                      {currentRankInfo.icon} {playerStats.rankTitle}
+                    </span>
+                    <span>·</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 font-bold">
+                      {playerStats.wins} Wins
+                    </span>
+                    <span>·</span>
+                    <span>{playerStats.totalBattles} Battles</span>
+                    <span>·</span>
+                    <span className="text-amber-700 dark:text-amber-400 font-bold">
+                      Best Streak {playerStats.bestStreak}x
+                    </span>
+                  </div>
                 </div>
 
-                {/* Rank & Career Stats */}
-                <div className="md:col-span-5 p-3.5 rounded-2xl bg-white/85 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-500/25 shadow-xs flex items-center justify-between">
-                  <div>
-                    <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Battle Rank &amp; Record
-                    </div>
-                    <div className="text-sm sm:text-base font-black text-slate-900 dark:text-white mt-0.5 flex items-center gap-1.5">
-                      <span>{currentRankInfo.icon}</span>
-                      <span>{playerStats.rankTitle}</span>
-                    </div>
-                    <div className="text-[11px] font-bold text-sky-700 dark:text-sky-300 mt-0.5">
-                      🏆 {playerStats.wins} Wins • ⚔️ {playerStats.totalBattles} Battles • 🔥 Best{' '}
-                      {playerStats.bestStreak}x
-                    </div>
-                  </div>
-                  {currentRankInfo.nextAt && (
-                    <span className="px-2.5 py-1 rounded-xl bg-sky-500/12 border border-sky-400/30 text-[10px] font-black text-sky-700 dark:text-sky-300 shrink-0">
-                      Next: {currentRankInfo.nextAt}W
-                    </span>
-                  )}
+                {/* Primary 3-Tab Mode Switcher (Distinct Active State, Zero Confusion) */}
+                <div className="grid grid-cols-3 gap-1.5 p-1.5 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setSetupTab('create')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-black transition flex items-center justify-center gap-1.5 ${
+                      setupTab === 'create'
+                        ? 'bg-slate-900 text-white dark:bg-sky-500 dark:text-slate-950 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-900'
+                    }`}
+                  >
+                    <span>⚔️</span>
+                    <span>Create New Room</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSetupTab('join')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-black transition flex items-center justify-center gap-1.5 ${
+                      setupTab === 'join'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-900'
+                    }`}
+                  >
+                    <span>🔑</span>
+                    <span>Join with Code</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSetupTab('history')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-black transition flex items-center justify-center gap-1.5 tabular-nums ${
+                      setupTab === 'history'
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-900'
+                    }`}
+                  >
+                    <span>📜</span>
+                    <span>Test History ({battleHistory.length})</span>
+                  </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                {/* LEFT COLUMN (7 cols): Choose Website Test + Botany/Zoology/Physics/Chemistry + Count/Range/Time */}
-                <div className="lg:col-span-8 p-4 sm:p-5 rounded-3xl bg-white/85 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-500/25 shadow-sm space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-lg bg-sky-600 text-white text-xs font-black">
-                        STEP 1
+              {/* TAB 1: CREATE BATTLE ROOM (Clean 3-Step Visual Hierarchy) */}
+              {setupTab === 'create' && (
+                <div className="p-4 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-6">
+                  {/* 01. SELECT WEBSITE TEST */}
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <div>
+                        <span className="text-[11px] font-black uppercase tracking-widest text-sky-600 dark:text-sky-400">
+                          Step 01 · Choose Test Paper
+                        </span>
+                        <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                          Kaunsa Test Dena Hai?
+                        </h3>
+                      </div>
+                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                        Showing {filteredWebsiteTests.length} of {availableWebsiteTests.length} website tests
                       </span>
-                      <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                        Kaunsa Test Dena Hai? (Website Tests)
-                      </h3>
                     </div>
-                    <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/12 text-[11px] font-black text-sky-700 dark:text-sky-300">
-                      {filteredWebsiteTests.length} / {availableWebsiteTests.length} Tests
-                    </span>
-                  </div>
 
-                  {/* Website Test Picker */}
-                  {availableWebsiteTests.length > 0 ? (
-                    <div className="space-y-2.5">
-                      {/* Folder Filter Chips */}
-                      {folders.length > 0 && (
-                        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedFolderId('ALL')}
-                            className={`px-2.5 py-1 rounded-xl text-[11px] font-black whitespace-nowrap border ${
-                              selectedFolderId === 'ALL'
-                                ? 'bg-sky-600 text-white border-sky-500'
-                                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-sky-200 dark:border-slate-700'
-                            }`}
-                          >
-                            🌐 All Tests ({availableWebsiteTests.length})
-                          </button>
-                          {folders.map((f) => {
-                            const count = folderTestCounts[f.id] || 0;
-                            if (count === 0) return null;
+                    {availableWebsiteTests.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {/* Folder Filter Strip */}
+                        {folders.length > 0 && (
+                          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFolderId('ALL')}
+                              className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+                                selectedFolderId === 'ALL'
+                                  ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                              }`}
+                            >
+                              All Folders ({availableWebsiteTests.length})
+                            </button>
+                            {folders.map((f) => {
+                              const count = folderTestCounts[f.id] || 0;
+                              if (count === 0) return null;
+                              const activeFolder = selectedFolderId === f.id;
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  onClick={() => setSelectedFolderId(f.id)}
+                                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+                                    activeFolder
+                                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                  }`}
+                                >
+                                  📁 {f.name} ({count})
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Search Input */}
+                        <input
+                          type="text"
+                          value={testSearchQuery}
+                          onChange={(e) => setTestSearchQuery(e.target.value)}
+                          placeholder="🔍 Search website test by name (e.g. NRTS, Sarvam, PTS, Full Syllabus)..."
+                          className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                        />
+
+                        {/* Clean Selectable Test List */}
+                        <div className="max-h-56 overflow-y-auto overscroll-contain divide-y divide-slate-100 dark:divide-slate-800/80 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50">
+                          {filteredWebsiteTests.map((t) => {
+                            const isSelected = selectedTestId === t.id;
                             return (
                               <button
-                                key={f.id}
+                                key={t.id}
                                 type="button"
-                                onClick={() => setSelectedFolderId(f.id)}
-                                className={`px-2.5 py-1 rounded-xl text-[11px] font-black whitespace-nowrap border ${
-                                  selectedFolderId === f.id
-                                    ? 'bg-sky-600 text-white border-sky-500'
-                                    : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-sky-200 dark:border-slate-700'
+                                onClick={() => {
+                                  setSelectedTestId(t.id);
+                                  setSelectedSubjects([]);
+                                  setUseCustomRange(false);
+                                  if (fullPaperMode) {
+                                    const totalQ = Math.max(1, Math.min(200, t.totalQuestions || 180));
+                                    setQuestionCount(totalQ);
+                                    if (!isCustomTimeTouched) {
+                                      setManualDurationMinutes(
+                                        Math.max(1, Math.min(240, t.durationMinutes || totalQ))
+                                      );
+                                    }
+                                  }
+                                }}
+                                className={`w-full min-h-[54px] px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition ${
+                                  isSelected
+                                    ? 'bg-sky-500/12 dark:bg-sky-500/15'
+                                    : 'hover:bg-white dark:hover:bg-slate-900'
                                 }`}
                               >
-                                📁 {f.name} ({count})
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <span
+                                    className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-black shrink-0 border ${
+                                      isSelected
+                                        ? 'bg-sky-600 text-white border-sky-600'
+                                        : 'border-slate-300 dark:border-slate-600 text-transparent'
+                                    }`}
+                                  >
+                                    ✓
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div
+                                      className={`text-xs sm:text-sm truncate ${
+                                        isSelected
+                                          ? 'font-black text-sky-900 dark:text-sky-200'
+                                          : 'font-bold text-slate-800 dark:text-slate-100'
+                                      }`}
+                                    >
+                                      {t.title}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                                      {t.totalQuestions || 180} Qs · {t.durationMinutes || 180} Min ·{' '}
+                                      {t.subTitle || t.subject || 'Live CBT Paper'}
+                                    </div>
+                                  </div>
+                                </div>
+                                {isSelected && (
+                                  <span className="text-[11px] font-black text-sky-700 dark:text-sky-300 shrink-0">
+                                    Active Paper
+                                  </span>
+                                )}
                               </button>
                             );
                           })}
                         </div>
-                      )}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {SUBJECT_OPTIONS.map((sub) => (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => setSelectedSubject(sub.id)}
+                            className={`p-3 rounded-2xl border text-left transition ${
+                              selectedSubject === sub.id
+                                ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 border-slate-900'
+                                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            <div className="text-sm font-black">
+                              {sub.icon} {sub.label}
+                            </div>
+                            <div className="text-[10px] opacity-75 mt-0.5">{sub.desc}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </section>
 
-                      {/* Search Box */}
-                      <input
-                        type="text"
-                        value={testSearchQuery}
-                        onChange={(e) => setTestSearchQuery(e.target.value)}
-                        placeholder="🔍 Search test name (e.g. NRTS, Sarvam, PTS, Full Syllabus, Biology)..."
-                        className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-sky-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                      />
+                  {/* 02. SELECT SUBJECTS & QUESTION ORDER (Distinct Semantic Color Coding per Subject) */}
+                  {availableWebsiteTests.length > 0 && (
+                    <section className="pt-5 border-t border-slate-200/80 dark:border-slate-800 space-y-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="text-[11px] font-black uppercase tracking-widest text-violet-600 dark:text-violet-400">
+                            Step 02 · Subjects &amp; Order
+                          </span>
+                          <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                            Kaunse Subject Ke Questions Rahenge?
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {loadingTestInfo
+                              ? 'Checking paper sections...'
+                              : `${availablePoolCount} real questions available in selected pool (tap multiple subjects to combine)`}
+                          </p>
+                        </div>
 
-                      {/* Fast Scrollable Website Test Cards */}
-                      <div className="max-h-56 overflow-y-auto overscroll-contain space-y-1.5 pr-1">
-                        {filteredWebsiteTests.map((t) => {
-                          const isSelected = selectedTestId === t.id;
+                        {/* Segmented Order Switcher */}
+                        <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => setQuestionOrder('sequential')}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                              questionOrder === 'sequential'
+                                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            📋 Paper Order (Q1→QN)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQuestionOrder('random')}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                              questionOrder === 'random'
+                                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            🔀 Shuffled Mix
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Distinct Semantic Color Toggles for All / Physics / Chemistry / Botany / Zoology */}
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSubjects([])}
+                          className={`min-h-[48px] px-3 py-2.5 rounded-xl text-xs font-black border transition flex flex-col items-center justify-center tabular-nums ${
+                            selectedSubjects.length === 0
+                              ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-950 dark:border-white shadow-sm'
+                              : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-400'
+                          }`}
+                        >
+                          <span>🌐 All Subjects</span>
+                          <span className="text-[10px] font-semibold opacity-80">
+                            {selectedTestInfo?.testId === selectedTestId
+                              ? `${selectedTestInfo.totalQuestions} Qs`
+                              : `${selectedWebsiteTest?.totalQuestions || 180} Qs`}
+                          </span>
+                        </button>
+
+                        {(
+                          [
+                            {
+                              id: 'Physics',
+                              icon: '⚡',
+                              label: 'Physics',
+                              activeCls:
+                                'bg-amber-600 text-white border-amber-500 shadow-sm',
+                              idleHover: 'hover:border-amber-400',
+                            },
+                            {
+                              id: 'Chemistry',
+                              icon: '🧪',
+                              label: 'Chemistry',
+                              activeCls:
+                                'bg-violet-600 text-white border-violet-500 shadow-sm',
+                              idleHover: 'hover:border-violet-400',
+                            },
+                            {
+                              id: 'Botany',
+                              icon: '🌿',
+                              label: 'Botany',
+                              activeCls:
+                                'bg-emerald-600 text-white border-emerald-500 shadow-sm',
+                              idleHover: 'hover:border-emerald-400',
+                            },
+                            {
+                              id: 'Zoology',
+                              icon: '🦁',
+                              label: 'Zoology',
+                              activeCls:
+                                'bg-rose-600 text-white border-rose-500 shadow-sm',
+                              idleHover: 'hover:border-rose-400',
+                            },
+                          ] as const
+                        ).map((sub) => {
+                          const active = selectedSubjects.includes(sub.id);
+                          const cnt =
+                            selectedTestInfo?.testId === selectedTestId
+                              ? selectedTestInfo.subjectCounts[sub.id]
+                              : null;
+                          const isEmptyInTest = cnt === 0;
                           return (
                             <button
-                              key={t.id}
+                              key={sub.id}
                               type="button"
-                              onClick={() => {
-                                setSelectedTestId(t.id);
-                                setSelectedSubjects([]);
-                                setUseCustomRange(false);
-                                if (fullPaperMode) {
-                                  const totalQ = Math.max(1, Math.min(200, t.totalQuestions || 180));
-                                  setQuestionCount(totalQ);
-                                  if (!isCustomTimeTouched) {
-                                    setManualDurationMinutes(
-                                      Math.max(1, Math.min(240, t.durationMinutes || totalQ))
-                                    );
-                                  }
-                                }
-                              }}
-                              className={`w-full p-2.5 rounded-2xl border text-left flex items-center justify-between gap-2 ${
-                                isSelected
-                                  ? 'bg-sky-500/15 border-sky-500'
-                                  : 'bg-white dark:bg-slate-950/70 border-slate-200 dark:border-slate-800 hover:border-sky-400'
+                              disabled={isEmptyInTest}
+                              onClick={() => toggleDetailedSubject(sub.id)}
+                              className={`min-h-[48px] px-3 py-2.5 rounded-xl text-xs font-black border transition flex flex-col items-center justify-center tabular-nums ${
+                                active
+                                  ? sub.activeCls
+                                  : isEmptyInTest
+                                  ? 'bg-slate-100 dark:bg-slate-900/40 text-slate-400 border-slate-200 dark:border-slate-800 opacity-45 cursor-not-allowed'
+                                  : `bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-800 ${sub.idleHover}`
                               }`}
                             >
-                              <div className="min-w-0">
-                                <div className="text-xs sm:text-sm font-black text-slate-900 dark:text-white truncate">
-                                  {isSelected ? '✅ ' : '📄 '}
-                                  {t.title}
-                                </div>
-                                <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 truncate">
-                                  {t.totalQuestions || 180} Real Qs • {t.durationMinutes || 180} Min •{' '}
-                                  {t.subTitle || t.subject || 'Website Live Test'}
-                                </div>
-                              </div>
-                              <span
-                                className={`px-2 py-0.5 rounded-lg text-[10px] font-black shrink-0 ${
-                                  isSelected
-                                    ? 'bg-sky-600 text-white'
-                                    : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                                }`}
-                              >
-                                {isSelected ? 'Selected' : 'Select'}
+                              <span>
+                                {sub.icon} {sub.label} {active ? '✓' : ''}
+                              </span>
+                              <span className="text-[10px] font-semibold opacity-80">
+                                {cnt !== null ? `${cnt} Qs` : 'Select'}
                               </span>
                             </button>
                           );
                         })}
                       </div>
 
-                      {/* STEP 2: FULL SUBJECT ACCESS (Botany, Zoology, Physics, Chemistry Multi-Select + Custom Range) */}
-                      <div className="p-3.5 rounded-2xl bg-sky-50/90 dark:bg-slate-950/80 border border-sky-200 dark:border-sky-500/30 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="text-xs font-black text-sky-900 dark:text-sky-200">
-                              🎯 Kaunse Questions Dene Hain? (Multi-Select Subjects)
-                            </div>
-                            <div className="text-[10px] font-semibold text-slate-600 dark:text-slate-400">
-                              {loadingTestInfo
-                                ? '⏳ Test ke subjects check ho rahe hain...'
-                                : `Selected Pool: ${availablePoolCount} Real Questions ready`}
-                            </div>
-                          </div>
+                      {/* Optional Custom Question Range (From Q# -> To Q#) */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={useCustomRange}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setUseCustomRange(checked);
+                              if (checked) {
+                                const maxQ =
+                                  selectedTestInfo?.testId === selectedTestId
+                                    ? selectedTestInfo.totalQuestions
+                                    : selectedWebsiteTest?.totalQuestions || 180;
+                                setRangeStartQ(1);
+                                setRangeEndQ(Math.min(45, maxQ));
+                              }
+                            }}
+                            className="w-4 h-4 rounded text-sky-600"
+                          />
+                          <span>🔢 Filter by Custom Question Number Range (Q# se Q# tak)</span>
+                        </label>
 
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setQuestionOrder('sequential')}
-                              className={`px-2.5 py-1 rounded-lg text-[10px] font-black border ${
-                                questionOrder === 'sequential'
-                                  ? 'bg-sky-600 text-white border-sky-500'
-                                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                              }`}
-                            >
-                              📋 Real Order (Q1→QN)
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setQuestionOrder('random')}
-                              className={`px-2.5 py-1 rounded-lg text-[10px] font-black border ${
-                                questionOrder === 'random'
-                                  ? 'bg-indigo-600 text-white border-indigo-500'
-                                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                              }`}
-                            >
-                              🔀 Shuffled Mix
-                            </button>
+                        {useCustomRange && (
+                          <div className="flex items-center gap-2 tabular-nums">
+                            <span className="text-xs font-semibold text-slate-500">From Q</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={200}
+                              value={rangeStartQ}
+                              onChange={(e) =>
+                                setRangeStartQ(Math.max(1, Math.min(200, Number(e.target.value) || 1)))
+                              }
+                              className="w-16 min-h-[36px] px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white"
+                            />
+                            <span className="text-xs font-semibold text-slate-500">To Q</span>
+                            <input
+                              type="number"
+                              min={rangeStartQ}
+                              max={200}
+                              value={rangeEndQ}
+                              onChange={(e) =>
+                                setRangeEndQ(
+                                  Math.max(rangeStartQ, Math.min(200, Number(e.target.value) || rangeStartQ))
+                                )
+                              }
+                              className="w-16 min-h-[36px] px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white"
+                            />
                           </div>
+                        )}
+                      </div>
+                    </section>
+                  )}
+
+                  {/* 03. QUESTION COUNT & TIMER */}
+                  <section className="pt-5 border-t border-slate-200/80 dark:border-slate-800 space-y-3.5">
+                    <div>
+                      <span className="text-[11px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400">
+                        Step 03 · Questions &amp; Time Limit
+                      </span>
+                      <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                        Kitne Questions Aur Kitna Time?
+                      </h3>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {/* Left: Number of Questions */}
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/90 dark:border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                            📝 Total Questions
+                          </span>
+                          <span className="text-xs sm:text-sm font-black text-sky-700 dark:text-sky-300 tabular-nums">
+                            {fullPaperMode
+                              ? `All ${availablePoolCount} Qs (${availablePoolCount * 4} Marks)`
+                              : `${Math.min(questionCount, availablePoolCount)} Qs (${Math.min(questionCount, availablePoolCount) * 4} Marks)`}
+                          </span>
                         </div>
 
-                        {/* Subject Multi-Select Chips: All / Physics / Chemistry / Botany / Zoology */}
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedSubjects([])}
-                            className={`px-2.5 py-2 rounded-xl text-[11px] font-black border text-center ${
-                              selectedSubjects.length === 0
-                                ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
-                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                            }`}
-                          >
-                            🌐 All ({selectedTestInfo?.testId === selectedTestId ? selectedTestInfo.totalQuestions : selectedWebsiteTest?.totalQuestions || 180})
-                          </button>
-
-                          {(
-                            [
-                              { id: 'Physics', icon: '⚡', label: 'Physics' },
-                              { id: 'Chemistry', icon: '🧪', label: 'Chemistry' },
-                              { id: 'Botany', icon: '🌿', label: 'Botany' },
-                              { id: 'Zoology', icon: '🦁', label: 'Zoology' },
-                            ] as const
-                          ).map((sub) => {
-                            const active = selectedSubjects.includes(sub.id);
-                            const cnt =
-                              selectedTestInfo?.testId === selectedTestId
-                                ? selectedTestInfo.subjectCounts[sub.id]
-                                : null;
-                            const isEmptyInTest = cnt === 0;
+                        <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 tabular-nums">
+                          {[10, 20, 30, 45, 90, 180].map((cnt) => {
+                            const activeCnt = !fullPaperMode && questionCount === cnt;
                             return (
                               <button
-                                key={sub.id}
+                                key={cnt}
                                 type="button"
-                                disabled={isEmptyInTest}
-                                onClick={() => toggleDetailedSubject(sub.id)}
-                                className={`px-2.5 py-2 rounded-xl text-[11px] font-black border text-center ${
-                                  active
+                                onClick={() => handleSelectQuestionCount(cnt)}
+                                className={`min-h-[38px] px-2 py-1.5 rounded-xl text-xs font-black border transition ${
+                                  activeCnt
                                     ? 'bg-sky-600 text-white border-sky-500 shadow-xs'
-                                    : isEmptyInTest
-                                    ? 'bg-slate-100 dark:bg-slate-900/40 text-slate-400 border-slate-200 dark:border-slate-800 opacity-50 cursor-not-allowed'
-                                    : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-sky-400'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-sky-400'
                                 }`}
                               >
-                                {sub.icon} {sub.label}
-                                {cnt !== null ? ` (${cnt})` : ''}
+                                {cnt}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={() => handleSelectFullPaper(availablePoolCount)}
+                            className={`min-h-[38px] px-2 py-1.5 rounded-xl text-xs font-black border transition ${
+                              fullPaperMode
+                                ? 'bg-sky-600 text-white border-sky-500 shadow-xs'
+                                : 'bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-700'
+                            }`}
+                          >
+                            All ({availablePoolCount})
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            Or enter custom question count (1–200):
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            value={fullPaperMode ? availablePoolCount : questionCount}
+                            onChange={(e) => handleSelectQuestionCount(Number(e.target.value) || 10)}
+                            className="w-20 min-h-[36px] px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Right: Time Limit in Minutes */}
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/90 dark:border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                            ⏱️ Battle Timer
+                          </span>
+                          <span className="text-xs sm:text-sm font-black text-emerald-700 dark:text-emerald-300 tabular-nums">
+                            {manualDurationMinutes} Minutes
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 tabular-nums">
+                          {[5, 10, 18, 30, 45, 60, 180].map((minVal) => {
+                            const activeMin = manualDurationMinutes === minVal;
+                            return (
+                              <button
+                                key={minVal}
+                                type="button"
+                                onClick={() => {
+                                  setIsCustomTimeTouched(true);
+                                  setManualDurationMinutes(minVal);
+                                }}
+                                className={`min-h-[38px] px-2 py-1.5 rounded-xl text-xs font-black border transition ${
+                                  activeMin
+                                    ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-emerald-400'
+                                }`}
+                              >
+                                {minVal}m
                               </button>
                             );
                           })}
                         </div>
 
-                        {/* Optional Exact Question Range Selector (From Q# -> To Q#) */}
-                        <div className="pt-1 border-t border-sky-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex items-center gap-1.5 text-[11px] font-black text-slate-700 dark:text-slate-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={useCustomRange}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setUseCustomRange(checked);
-                                if (checked) {
-                                  const maxQ =
-                                    selectedTestInfo?.testId === selectedTestId
-                                      ? selectedTestInfo.totalQuestions
-                                      : selectedWebsiteTest?.totalQuestions || 180;
-                                  setRangeStartQ(1);
-                                  setRangeEndQ(Math.min(45, maxQ));
-                                }
-                              }}
-                              className="rounded text-sky-600"
-                            />
-                            🔢 Custom Question Range (Q# Se Q# Tak)
-                          </label>
-
-                          {useCustomRange && (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[10px] font-bold text-slate-500">From Q</span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={200}
-                                value={rangeStartQ}
-                                onChange={(e) =>
-                                  setRangeStartQ(Math.max(1, Math.min(200, Number(e.target.value) || 1)))
-                                }
-                                className="w-16 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white"
-                              />
-                              <span className="text-[10px] font-bold text-slate-500">To Q</span>
-                              <input
-                                type="number"
-                                min={rangeStartQ}
-                                max={200}
-                                value={rangeEndQ}
-                                onChange={(e) =>
-                                  setRangeEndQ(
-                                    Math.max(rangeStartQ, Math.min(200, Number(e.target.value) || rangeStartQ))
-                                  )
-                                }
-                                className="w-16 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white"
-                              />
-                            </div>
-                          )}
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            Or set custom minutes (1–240):
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={240}
+                            value={manualDurationMinutes}
+                            onChange={(e) => {
+                              setIsCustomTimeTouched(true);
+                              const v = Math.max(1, Math.min(240, Number(e.target.value) || 1));
+                              setManualDurationMinutes(v);
+                            }}
+                            className="w-20 min-h-[36px] px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white tabular-nums"
+                          />
                         </div>
                       </div>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-2">
-                      {SUBJECT_OPTIONS.map((sub) => (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          onClick={() => setSelectedSubject(sub.id)}
-                          className={`p-3 rounded-2xl border text-left ${
-                            selectedSubject === sub.id
-                              ? 'bg-sky-500/20 border-sky-500'
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          <div className="text-sm font-black text-slate-900 dark:text-white">
-                            {sub.icon} {sub.label}
-                          </div>
-                          <div className="text-[10px] text-slate-500">{sub.desc}</div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  </section>
 
-                  {/* STEP 3: Kitne Question Rahe + Manual Time Limit (Minutes) */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    {/* Number of Questions / Full Selected */}
-                    <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-950/75 border border-sky-200 dark:border-slate-800">
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-[11px] font-black uppercase text-slate-700 dark:text-slate-300">
-                          📝 Kitne Questions Rahe?
-                        </label>
-                        <span className="text-xs font-black text-sky-700 dark:text-sky-300">
-                          {fullPaperMode
-                            ? `ALL ${availablePoolCount} Qs (${availablePoolCount * 4} Marks)`
-                            : `${Math.min(questionCount, availablePoolCount)} Qs (${Math.min(questionCount, availablePoolCount) * 4} Marks)`}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectFullPaper(availablePoolCount)}
-                        className={`w-full mb-2 py-2 px-2.5 rounded-xl text-xs font-black border ${
-                          fullPaperMode
-                            ? 'bg-gradient-to-r from-sky-600 to-indigo-600 text-white border-sky-400 shadow-sm'
-                            : 'bg-sky-500/12 hover:bg-sky-500/20 text-sky-800 dark:text-sky-200 border-sky-400/40'
-                        }`}
-                      >
-                        📚 Full Selected ({availablePoolCount} Qs All)
-                      </button>
-                      <div className="flex flex-wrap gap-1 mb-2">
-                        {[10, 20, 30, 45, 90, 180].map((cnt) => (
-                          <button
-                            key={cnt}
-                            type="button"
-                            onClick={() => handleSelectQuestionCount(cnt)}
-                            className={`px-2 py-1 rounded-lg text-[11px] font-black border ${
-                              !fullPaperMode && questionCount === cnt
-                                ? 'bg-sky-600 text-white border-sky-500'
-                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                            }`}
-                          >
-                            {cnt} Qs
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-bold text-slate-500">Custom Qs (1-200):</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={200}
-                          value={fullPaperMode ? availablePoolCount : questionCount}
-                          onChange={(e) =>
-                            handleSelectQuestionCount(Number(e.target.value) || 10)
-                          }
-                          className="w-20 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-slate-700 text-xs font-black text-center text-slate-900 dark:text-white"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Manual Time Setting (Minutes) */}
-                    <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-950/75 border border-sky-200 dark:border-slate-800">
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-[11px] font-black uppercase text-slate-700 dark:text-slate-300">
-                          ⏱️ Manual Time Limit
-                        </label>
-                        <span className="text-xs font-black text-emerald-700 dark:text-emerald-300">
-                          {manualDurationMinutes} Minutes
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1 mb-2">
-                        {[5, 10, 18, 30, 45, 60, 180].map((minVal) => (
-                          <button
-                            key={minVal}
-                            type="button"
-                            onClick={() => {
-                              setIsCustomTimeTouched(true);
-                              setManualDurationMinutes(minVal);
-                            }}
-                            className={`px-2 py-1 rounded-lg text-[11px] font-black border ${
-                              manualDurationMinutes === minVal
-                                ? 'bg-emerald-600 text-white border-emerald-500'
-                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                            }`}
-                          >
-                            {minVal}m
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-bold text-slate-500">Set Minutes:</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={240}
-                          value={manualDurationMinutes}
-                          onChange={(e) => {
-                            setIsCustomTimeTouched(true);
-                            const v = Math.max(1, Math.min(240, Number(e.target.value) || 1));
-                            setManualDurationMinutes(v);
-                          }}
-                          className="w-20 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-400 dark:border-emerald-600 text-xs font-black text-center text-slate-900 dark:text-white"
-                        />
-                        <span className="text-[10px] font-bold text-slate-500">min</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Create Room & Find Random Opponent Buttons */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  {/* PRIMARY & SECONDARY LAUNCH ACTIONS (1 Dominant Primary CTA, 1 Outlined Secondary Action) */}
+                  <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                     <button
                       type="button"
                       onClick={handleCreateRoom}
                       disabled={loading}
-                      className="w-full py-3.5 px-4 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-black text-xs sm:text-sm shadow-md border border-sky-400/50 active:scale-[0.99] disabled:opacity-50"
+                      className="flex-1 min-h-[50px] py-3.5 px-6 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-black text-sm sm:text-base shadow-md shadow-sky-600/15 transition active:scale-[0.99] disabled:opacity-50 flex items-center justify-center gap-2"
                     >
-                      {loading ? '⏳ Loading Real Paper...' : '⚔️ Create Room (Invite Friend)'}
+                      <span>⚔️</span>
+                      <span>
+                        {loading
+                          ? 'Creating Battle Room...'
+                          : 'Create Room & Get Friend Invite Link'}
+                      </span>
                     </button>
 
                     <button
                       type="button"
                       onClick={handleQuickRandomMatchmake}
                       disabled={loading}
-                      className="w-full py-3.5 px-4 rounded-2xl bg-emerald-600/90 hover:bg-emerald-500 text-white font-black text-xs sm:text-sm shadow-lg shadow-emerald-500/20 border border-emerald-300/40 transition active:scale-[0.99] disabled:opacity-50"
+                      className="sm:w-auto min-h-[50px] py-3.5 px-5 rounded-2xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 font-bold text-xs sm:text-sm transition active:scale-[0.99] disabled:opacity-50 flex items-center justify-center gap-2"
                     >
-                      ⚡ Find Random Opponent (Live)
+                      <span>📡</span>
+                      <span>Find Random Opponent</span>
                     </button>
                   </div>
                 </div>
+              )}
 
-                {/* RIGHT COLUMN (4 cols): Join Friend's Room + Battle Rules */}
-                <div className="lg:col-span-4 p-4 sm:p-5 rounded-3xl bg-white/85 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-500/25 shadow-sm flex flex-col justify-between space-y-4">
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/30 text-xs font-black">
-                        JOIN ROOM
-                      </span>
-                      <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                        Have Friend&apos;s 6-Digit Code?
-                      </h3>
-                    </div>
+              {/* TAB 2: JOIN FRIEND'S ROOM WITH 6-DIGIT CODE */}
+              {setupTab === 'join' && (
+                <div className="max-w-xl mx-auto p-5 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-5">
+                  <div className="text-center space-y-1">
+                    <span className="text-[11px] font-black uppercase tracking-widest text-indigo-600 dark:text-indigo-400">
+                      Instant 1v1 Room Entry
+                    </span>
+                    <h3 className="text-lg sm:text-xl font-black text-slate-900 dark:text-white">
+                      Enter Friend&apos;s 6-Digit Room Code
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Apne dost ka share kiya hua 6-digit code dalein — wahi same website test aur questions turant open honge.
+                    </p>
+                  </div>
 
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                        Enter 6-Digit Battle Room Code
-                      </label>
-                      <input
-                        type="text"
-                        maxLength={6}
-                        value={joinCodeInput}
-                        onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, ''))}
-                        placeholder="849201"
-                        className="w-full px-4 py-3.5 rounded-2xl bg-white/80 dark:bg-slate-900/80 border-2 border-sky-300/70 dark:border-sky-500/40 text-center text-2xl font-black tracking-[0.3em] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                      />
-                    </div>
+                  <div>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={joinCodeInput}
+                      onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, ''))}
+                      placeholder="849201"
+                      className="w-full py-4 px-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border-2 border-indigo-400/70 dark:border-indigo-500/50 text-center text-3xl sm:text-4xl font-black tracking-[0.3em] text-slate-900 dark:text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
 
+                  <button
+                    type="button"
+                    onClick={() => handleJoinRoom()}
+                    disabled={loading || joinCodeInput.length !== 6}
+                    className="w-full min-h-[50px] py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-black text-sm sm:text-base shadow-md transition active:scale-[0.99] disabled:opacity-50"
+                  >
+                    {loading ? '⏳ Joining Battle Room...' : '🚀 Join Battle Room Now'}
+                  </button>
+
+                  <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span>Naya room khud banana hai?</span>
                     <button
                       type="button"
-                      onClick={() => handleJoinRoom()}
-                      disabled={loading || joinCodeInput.length !== 6}
-                      className="w-full py-3.5 rounded-2xl bg-indigo-600/90 hover:bg-indigo-500 text-white font-black text-sm shadow-lg shadow-indigo-500/20 border border-indigo-300/40 transition active:scale-[0.99] disabled:opacity-50"
+                      onClick={() => setSetupTab('create')}
+                      className="font-black text-sky-600 dark:text-sky-400 hover:underline"
                     >
-                      {loading ? '⏳ Joining Battle...' : '🚀 Join Friend’s Battle Now'}
+                      ← Switch to Create New Room
                     </button>
                   </div>
+                </div>
+              )}
 
-                  {/* Advanced Pro Features Box */}
-                  <div className="p-3.5 rounded-2xl bg-white/55 dark:bg-slate-900/55 border border-sky-200/70 dark:border-sky-500/20 space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
-                    <div className="font-black text-sky-800 dark:text-sky-300">
-                      ⚡ Me vs My Friend — Pro Rules:
-                    </div>
+              {/* TAB 3: COMPLETE 1v1 BATTLE TEST HISTORY */}
+              {setupTab === 'history' && (
+                <div className="p-4 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      • <b>Fog of War Pills:</b> See friend&apos;s live status &amp; streak without
-                      option leaking.
+                      <span className="text-[11px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400">
+                        1v1 Battle Log &amp; Solutions
+                      </span>
+                      <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                        My 1v1 Battle Test History ({battleHistory.length})
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                        Total {historySummary.total} Battles · {historySummary.wins} Won ·{' '}
+                        {historySummary.losses} Lost · {historySummary.ties} Tied · Avg Accuracy{' '}
+                        {historySummary.avgAcc}%
+                      </p>
                     </div>
-                    <div>
-                      • <b>Sudden Death Tie-Breaker:</b> Tied score triggers a 30s NCERT
-                      Assertion-Reason round!
-                    </div>
-                    <div>
-                      • <b>Bilingual Freedom:</b> Switch Hindi / English independently on your
-                      phone.
-                    </div>
-                    <div>
-                      • <b>Anti-Cheat Alert:</b> Tab switching warns your friend &amp; deducts
-                      penalty marks.
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Outcome Filter Tabs */}
+                      <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold tabular-nums">
+                        {(
+                          [
+                            { id: 'all', label: `All (${historySummary.total})` },
+                            { id: 'won', label: `Won (${historySummary.wins})` },
+                            { id: 'lost', label: `Lost (${historySummary.losses})` },
+                            { id: 'tie', label: `Tie (${historySummary.ties})` },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setHistoryFilter(f.id)}
+                            className={`px-2.5 py-1 rounded-lg transition ${
+                              historyFilter === f.id
+                                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs font-black'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {battleHistory.length > 0 && (
+                        confirmClearHistory ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleClearAllHistory}
+                              className="px-2.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-black"
+                            >
+                              Confirm Clear All
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearHistory(false)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearHistory(true)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-bold hover:bg-rose-100 transition"
+                          >
+                            🗑️ Clear History
+                          </button>
+                        )
+                      )}
                     </div>
                   </div>
+
+                  {filteredHistory.length === 0 ? (
+                    <div className="py-12 px-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-800 text-center space-y-3">
+                      <div className="text-3xl">⚔️</div>
+                      <div className="text-sm sm:text-base font-black text-slate-800 dark:text-slate-100">
+                        Abhi tak koi 1v1 Battle History nahi hai
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                        Jaise hi aap apne dost ya Ghost opponent ke saath 1v1 test complete karenge, uska poora scorecard aur question breakdown yahan save ho jayega.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSetupTab('create')}
+                        className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black"
+                      >
+                        ⚔️ Create Your First 1v1 Battle
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredHistory.map((item) => {
+                        const isExpanded = expandedHistoryId === item.id;
+                        const outcomeBadge =
+                          item.outcome === 'won'
+                            ? {
+                                label: '🏆 WON',
+                                cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/40',
+                              }
+                            : item.outcome === 'tie'
+                            ? {
+                                label: '🤝 TIE',
+                                cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/40',
+                              }
+                            : {
+                                label: '⚔️ LOST',
+                                cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-400/40',
+                              };
+
+                        return (
+                          <div
+                            key={item.id}
+                            className="p-4 rounded-2xl bg-slate-50/90 dark:bg-slate-950/90 border border-slate-200/90 dark:border-slate-800 space-y-3"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-lg text-[11px] font-black border ${outcomeBadge.cls}`}
+                                  >
+                                    {outcomeBadge.label}
+                                  </span>
+                                  <h4 className="text-sm sm:text-base font-black text-slate-900 dark:text-white truncate">
+                                    {item.testTitle}
+                                  </h4>
+                                </div>
+                                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                                  {formatBattleDateTime(item.playedAt)} · Room #{item.roomCode} ·{' '}
+                                  {item.questionCount} Qs ({item.maxMarks} Marks) ·{' '}
+                                  {item.durationMinutes}m
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handlePlayHistoryTest(item)}
+                                  className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black transition"
+                                  title="Create a new room with this same test"
+                                >
+                                  🔄 Play Again
+                                </button>
+                                {item.questions && item.questions.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedHistoryId(isExpanded ? null : item.id)
+                                    }
+                                    className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold transition"
+                                  >
+                                    {isExpanded ? 'Hide Qs' : `📊 Review (${item.questions.length} Qs)`}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteHistoryItem(item.id)}
+                                  className="w-8 h-8 rounded-xl bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-rose-600 text-xs font-bold flex items-center justify-center transition"
+                                  title="Delete this battle record"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Side-by-Side Score & Accuracy Strip */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 tabular-nums">
+                              <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
+                                <div>
+                                  <div className="text-[10px] font-black uppercase text-sky-600 dark:text-sky-400">
+                                    👤 {item.myName} (You)
+                                  </div>
+                                  <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 mt-0.5">
+                                    ✅ {item.myCorrect} · ❌ {item.myWrong} · ⚪ {item.myUnattempted} ·{' '}
+                                    🎯 {item.myAccuracy}% · ⏱️ {item.myTimeSeconds}s
+                                  </div>
+                                </div>
+                                <div className="text-right">
+                                  <div className="text-lg sm:text-xl font-black text-slate-900 dark:text-white">
+                                    {item.myScore}
+                                    <span className="text-xs font-semibold text-slate-400">
+                                      /{item.maxMarks}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
+                                <div>
+                                  <div className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-400">
+                                    {item.opponentIsGhost ? '👻 ' : '⚔️ '}
+                                    {item.opponentName}
+                                  </div>
+                                  <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 mt-0.5">
+                                    ✅ {item.opponentCorrect} · ❌ {item.opponentWrong} · ⚪{' '}
+                                    {item.opponentUnattempted} · 🎯 {item.opponentAccuracy}% · ⏱️{' '}
+                                    {item.opponentTimeSeconds}s
+                                  </div>
+                                </div>
+                                <div className="text-right">
+                                  <div className="text-lg sm:text-xl font-black text-slate-900 dark:text-white">
+                                    {item.opponentScore}
+                                    <span className="text-xs font-semibold text-slate-400">
+                                      /{item.maxMarks}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Expandable Per-Question Review */}
+                            {isExpanded && item.questions && item.questions.length > 0 && (
+                              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2 max-h-80 overflow-y-auto pr-1">
+                                {item.questions.map((qSnap, qIdx) => {
+                                  const myRight =
+                                    Boolean(qSnap.myAnswer) &&
+                                    String(qSnap.myAnswer).trim() ===
+                                      String(qSnap.correctAnswer).trim();
+                                  const oppRight =
+                                    Boolean(qSnap.opponentAnswer) &&
+                                    String(qSnap.opponentAnswer).trim() ===
+                                      String(qSnap.correctAnswer).trim();
+                                  return (
+                                    <div
+                                      key={qSnap.id || qIdx}
+                                      className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 text-xs space-y-1.5"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-black text-slate-900 dark:text-white">
+                                          Q{qIdx + 1}. {qSnap.chapter}
+                                        </span>
+                                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                                          Correct: Option {formatOptionLabel(qSnap.correctAnswer)}
+                                        </span>
+                                      </div>
+                                      <p className="text-slate-700 dark:text-slate-300 font-medium line-clamp-2">
+                                        {qSnap.questionEn}
+                                      </p>
+                                      <div className="flex flex-wrap items-center gap-3 pt-0.5 text-[11px] font-bold tabular-nums">
+                                        <span
+                                          className={
+                                            !qSnap.myAnswer
+                                              ? 'text-slate-500'
+                                              : myRight
+                                              ? 'text-emerald-600 dark:text-emerald-400'
+                                              : 'text-rose-600 dark:text-rose-400'
+                                          }
+                                        >
+                                          You:{' '}
+                                          {!qSnap.myAnswer
+                                            ? 'Skipped'
+                                            : `${formatOptionLabel(qSnap.myAnswer)} ${
+                                                myRight ? '✓' : '✗'
+                                              }`}{' '}
+                                          ({qSnap.myTimeSeconds || 0}s)
+                                        </span>
+                                        <span>·</span>
+                                        <span
+                                          className={
+                                            !qSnap.opponentAnswer
+                                              ? 'text-slate-500'
+                                              : oppRight
+                                              ? 'text-emerald-600 dark:text-emerald-400'
+                                              : 'text-rose-600 dark:text-rose-400'
+                                          }
+                                        >
+                                          {item.opponentName}:{' '}
+                                          {!qSnap.opponentAnswer
+                                            ? 'Skipped'
+                                            : `${formatOptionLabel(qSnap.opponentAnswer)} ${
+                                                oppRight ? '✓' : '✗'
+                                              }`}{' '}
+                                          ({qSnap.opponentTimeSeconds || 0}s)
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
+              )}
             </div>
           )}
 
           {/* STEP 2: WAITING LOBBY / INVITE LINK / 15s MATCHMAKING RADAR */}
           {room && room.status === 'waiting' && (
-            <div className="p-5 sm:p-7 rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-sky-200/80 dark:border-sky-500/30 shadow-sm text-center space-y-5">
+            <div className="p-5 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs text-center space-y-5">
               {isMatchmaking ? (
-                <div className="space-y-3">
-                  <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-700 dark:text-emerald-300 text-xs font-black animate-pulse">
+                <div className="space-y-2.5">
+                  <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-700 dark:text-emerald-300 text-xs font-black animate-pulse tabular-nums">
                     📡 Searching Active NEET Opponent... ({Math.max(0, 15 - matchmakeWaitSec)}s)
                   </div>
                   <h3 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">
@@ -2364,27 +3040,27 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
                 </div>
               ) : (
                 <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-700 dark:text-amber-300 text-xs font-black">
-                  ⏳ Waiting for your friend to join...
+                  ⏳ Waiting for your friend to join this room...
                 </div>
               )}
 
               <div>
                 <p className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  6-Digit Room Code
+                  6-Digit Battle Room Code
                 </p>
-                <div className="mt-2 inline-block px-7 py-3.5 rounded-3xl bg-white/80 dark:bg-slate-950/80 border-2 border-sky-400/60 text-3xl sm:text-5xl font-black tracking-[0.25em] text-sky-700 dark:text-sky-300 shadow-inner">
+                <div className="mt-2 inline-block px-7 py-3.5 rounded-3xl bg-slate-50 dark:bg-slate-950 border-2 border-sky-400/70 text-3xl sm:text-5xl font-black tracking-[0.25em] text-sky-700 dark:text-sky-300 tabular-nums">
                   {room.roomCode}
                 </div>
-                <p className="mt-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                  📄 {room.testTitle || `${room.subject} Battle`} • {room.questionCount} Qs • ⏱️{' '}
+                <p className="mt-2 text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 tabular-nums">
+                  📄 {room.testTitle || `${room.subject} Battle`} · {room.questionCount} Questions · ⏱️{' '}
                   {Math.round(room.durationSeconds / 60)} Minutes
                 </p>
-                <div className="mt-2.5 max-w-xl mx-auto px-3 py-2 rounded-xl bg-white/80 dark:bg-slate-950/70 border border-sky-200/80 dark:border-slate-800 flex items-center justify-between gap-2">
+                <div className="mt-3 max-w-xl mx-auto px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                   <a
                     href={shareUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="text-[11px] font-mono text-sky-700 dark:text-sky-300 truncate hover:underline text-left"
+                    className="text-xs font-mono text-sky-700 dark:text-sky-300 truncate hover:underline text-left"
                     title="Click to test opening this invite link in a new tab"
                   >
                     🔗 {shareUrl}
@@ -2395,20 +3071,20 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
                       setCustomOriginDraft(customShareOrigin || publicOrigin);
                       setShowCustomOriginEditor((v) => !v);
                     }}
-                    className="shrink-0 px-2 py-0.5 rounded-lg bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[10px] font-black border border-sky-300/50"
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-bold"
                   >
                     🌐 Site URL
                   </button>
                 </div>
 
                 {showCustomOriginEditor && (
-                  <div className="mt-2 max-w-xl mx-auto p-3 rounded-2xl bg-sky-50/90 dark:bg-slate-950/90 border border-sky-300/60 dark:border-sky-500/30 flex flex-wrap items-center gap-2 text-left">
+                  <div className="mt-2 max-w-xl mx-auto p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 flex flex-wrap items-center gap-2 text-left">
                     <input
                       type="text"
                       value={customOriginDraft}
                       onChange={(e) => setCustomOriginDraft(e.target.value)}
-                      placeholder="https://your-live-website.vercel.app"
-                      className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-sky-300/60 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white outline-none"
+                      placeholder="https://vstest.ai.studio"
+                      className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white outline-none"
                     />
                     <button
                       type="button"
@@ -2438,66 +3114,72 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
                   </div>
                 )}
 
-                {isPrivatePreviewLink ? (
-                  <p className="mt-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 max-w-lg mx-auto">
-                    💡 Preview Mode me hain: Is device/tab me link turant khulega! Doosre dost ke phone par bhejne ke liye apni live website (Vercel/Published URL) open karein ya upar <b>🌐 Site URL</b> me apni live site save karein — dono par 6-digit code live sync hota hai!
-                  </p>
-                ) : (
-                  <p className="mt-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                    ✅ Live Invite Link Ready — Koi bhi dost bina login ya error ke 1 tap me join kar sakta hai!
-                  </p>
-                )}
+                <p className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  ✅ Direct Invite Link Ready — Aapka dost link par click karte hi seedha is room me join ho jayega!
+                </p>
               </div>
 
-              {/* Direct WhatsApp Anchor + Copy Link + Copy Code + Test in New Tab + Native Share */}
-              <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {/* Unmistakable Lobby Action Hierarchy: 1 Primary WhatsApp CTA + Crisp Neutral Secondary Actions */}
+              <div className="max-w-xl mx-auto space-y-2.5">
                 <a
                   href={whatsappHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs sm:text-sm shadow-lg shadow-emerald-500/20 flex items-center gap-2 transition"
+                  className="w-full min-h-[48px] py-3 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm shadow-md shadow-emerald-600/15 flex items-center justify-center gap-2 transition"
                 >
-                  📲 Share on WhatsApp
+                  <span>📲</span>
+                  <span>Share Invite Link on WhatsApp</span>
                 </a>
-                <button
-                  type="button"
-                  onClick={handleCopyInvite}
-                  className="px-5 py-3 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-black text-xs sm:text-sm shadow-lg shadow-sky-500/20 transition"
-                >
-                  {copiedCode ? '✅ Invite Link Copied!' : '📋 Copy Invite Link'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCopyOnlyCode}
-                  className="px-4 py-3 rounded-2xl bg-indigo-600/12 hover:bg-indigo-600/20 border border-indigo-400/40 text-indigo-800 dark:text-indigo-200 font-black text-xs sm:text-sm transition"
-                >
-                  {copiedOnlyCode ? '✅ Code Copied!' : `🔑 Copy Code (${room.roomCode})`}
-                </button>
-                <a
-                  href={shareUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-4 py-3 rounded-2xl bg-white/85 dark:bg-slate-800/85 border border-sky-300/60 dark:border-slate-700 text-sky-800 dark:text-sky-200 font-black text-xs sm:text-sm transition"
-                >
-                  🚀 Open Link (Test)
-                </a>
-                <button
-                  type="button"
-                  onClick={handleNativeInviteShare}
-                  className="px-4 py-3 rounded-2xl bg-white/80 dark:bg-slate-800/80 border border-sky-300/60 dark:border-slate-700 text-slate-800 dark:text-white font-bold text-xs sm:text-sm transition"
-                >
-                  🔗 Share
-                </button>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyInvite}
+                    className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs transition"
+                  >
+                    {copiedCode ? '✅ Link Copied' : '📋 Copy Link'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyOnlyCode}
+                    className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs transition tabular-nums"
+                  >
+                    {copiedOnlyCode ? '✅ Code Copied' : `🔑 Code ${room.roomCode}`}
+                  </button>
+                  <a
+                    href={shareUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs flex items-center justify-center transition"
+                  >
+                    🚀 Test Link
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleNativeInviteShare}
+                    className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs transition"
+                  >
+                    🔗 More Share
+                  </button>
+                </div>
               </div>
 
-              {/* Instant Ghost Opponent Fallback Button */}
-              <div className="pt-2">
+              {/* Bottom Auxiliary Actions: Start vs Ghost Opponent OR Leave Room to Change Test */}
+              <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
                   onClick={() => triggerGhostOpponentStart(room.roomCode)}
-                  className="px-4 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/40 text-indigo-700 dark:text-indigo-300 text-xs font-black transition"
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-500/12 hover:bg-indigo-500/20 border border-indigo-400/40 text-indigo-700 dark:text-indigo-300 text-xs font-black transition"
                 >
-                  ⚡ Friend Offline? Start Now vs Ghost Opponent (Past Student Playback)
+                  ⚡ Friend Offline? Start Now vs Ghost Opponent
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleLeaveRoom(true)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 border border-rose-300/70 dark:border-rose-700/60 text-rose-700 dark:text-rose-200 text-xs font-black transition"
+                >
+                  🚪 Leave Room &amp; Change Test
                 </button>
               </div>
             </div>
@@ -2505,28 +3187,28 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
 
           {/* STEP 3: 5-SECOND COUNTDOWN LOBBY */}
           {room && room.status === 'countdown' && (
-            <div className="p-8 rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-sky-300/70 dark:border-sky-500/30 shadow-sm text-center space-y-6">
+            <div className="p-8 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs text-center space-y-6">
               <div className="text-xs font-black uppercase tracking-widest text-sky-600 dark:text-sky-400">
                 ⚡ ME VS MY FRIEND MATCH LOCKED! GET READY
               </div>
 
               <div className="flex flex-col sm:flex-row items-center justify-center gap-4 sm:gap-8">
-                <div className="p-4 rounded-2xl bg-white/75 dark:bg-slate-800/75 border border-sky-300/60 min-w-[170px]">
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-sky-300/60 min-w-[180px]">
                   <div className="text-xs font-black text-sky-600 dark:text-sky-400">
-                    YOU • {me?.rankTitle || playerStats.rankTitle}
+                    YOU · {me?.rankTitle || playerStats.rankTitle}
                   </div>
                   <div className="text-lg font-black text-slate-900 dark:text-white truncate">
                     {me?.name}
                   </div>
                 </div>
 
-                <div className="w-14 h-14 rounded-2xl bg-sky-600 text-white font-black text-xl flex items-center justify-center shadow-lg">
+                <div className="w-14 h-14 rounded-2xl bg-slate-900 dark:bg-sky-500 text-white dark:text-slate-950 font-black text-xl flex items-center justify-center shadow-md">
                   VS
                 </div>
 
-                <div className="p-4 rounded-2xl bg-white/75 dark:bg-slate-800/75 border border-emerald-300/60 min-w-[170px]">
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-emerald-300/60 min-w-[180px]">
                   <div className="text-xs font-black text-emerald-600 dark:text-emerald-400">
-                    {opponent?.isGhost ? '👻 GHOST STUDENT' : 'MY FRIEND'} •{' '}
+                    {opponent?.isGhost ? '👻 GHOST STUDENT' : 'MY FRIEND'} ·{' '}
                     {opponent?.rankTitle || 'Intern'}
                   </div>
                   <div className="text-lg font-black text-slate-900 dark:text-white truncate">
@@ -2536,13 +3218,23 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
               </div>
 
               <div className="py-2">
-                <div className="text-6xl sm:text-7xl font-black text-sky-600 dark:text-sky-400 animate-bounce">
+                <div className="text-6xl sm:text-7xl font-black text-sky-600 dark:text-sky-400 animate-bounce tabular-nums">
                   {countdownSeconds > 0 ? countdownSeconds : 'GO!'}
                 </div>
-                <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mt-2">
-                  {room.testTitle || room.subject} • {room.questionCount} Questions •{' '}
+                <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mt-2 tabular-nums">
+                  {room.testTitle || room.subject} · {room.questionCount} Questions ·{' '}
                   {Math.round(room.durationSeconds / 60)} Minutes
                 </p>
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => handleLeaveRoom(true)}
+                  className="px-4 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-200 border border-rose-300/70 dark:border-rose-700 text-xs font-bold hover:bg-rose-100 transition"
+                >
+                  🚪 Leave Room
+                </button>
               </div>
             </div>
           )}
@@ -3278,49 +3970,52 @@ export const LiveQuizBattleModal: React.FC<LiveQuizBattleModalProps> = ({
                   </div>
                 )}
 
-                {/* Action Buttons: Instant Rematch, 9:16 IceGlass Story Share, New Battle */}
+                {/* Action Buttons: Instant Rematch (Primary), Leave Room & Create New, 9:16 Story Share, View History */}
                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-3">
                   <button
                     type="button"
                     onClick={handleInstantRematch}
                     disabled={loading}
-                    className="px-5 py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs sm:text-sm shadow-lg transition active:scale-95"
+                    className="min-h-[46px] px-5 py-3 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-black text-xs sm:text-sm shadow-md transition active:scale-95"
                   >
-                    🔥 Instant Rematch / Revenge (Fresh Qs)
+                    🔥 Instant Rematch (Same Friend)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleLeaveRoom(true)}
+                    className="min-h-[46px] px-5 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-950 font-black text-xs sm:text-sm shadow-sm transition"
+                  >
+                    🚪 Exit Room &amp; Create New Room
                   </button>
 
                   <button
                     type="button"
                     onClick={() => handleShare916BattleCard(false)}
                     disabled={sharingCard}
-                    className="px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs sm:text-sm shadow-lg transition"
+                    className="min-h-[46px] px-4 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm transition"
                   >
-                    {sharingCard
-                      ? '⏳ Rendering 9:16 Card...'
-                      : '📲 Share 9:16 Story / Status Card'}
+                    {sharingCard ? '⏳ Rendering...' : '📲 Share 9:16 Story Card'}
                   </button>
 
                   <button
                     type="button"
                     onClick={() => handleShare916BattleCard(true)}
                     disabled={sharingCard}
-                    className="px-4 py-3 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-black text-xs sm:text-sm shadow-lg transition"
+                    className="min-h-[46px] px-4 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 font-bold text-xs sm:text-sm transition"
                   >
-                    📥 Download 9:16 PNG
+                    📥 Download PNG
                   </button>
 
                   <button
                     type="button"
                     onClick={() => {
-                      setRoom(null);
-                      setMyAnswers({});
-                      setQuestionTimes({});
-                      questionTimesRef.current = {};
-                      setErrorMsg('');
+                      handleLeaveRoom(true);
+                      setSetupTab('history');
                     }}
-                    className="px-4 py-3 rounded-2xl bg-white/80 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-white font-bold text-xs sm:text-sm"
+                    className="min-h-[46px] px-4 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 font-bold text-xs sm:text-sm transition tabular-nums"
                   >
-                    🔄 Change Test / New Room
+                    📜 All Test History ({battleHistory.length})
                   </button>
                 </div>
               </div>
