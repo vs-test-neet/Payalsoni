@@ -41,6 +41,7 @@ import {
   WifiOff,
   Pause,
   Check,
+  Swords,
 } from 'lucide-react';
 import {
   auth,
@@ -73,7 +74,6 @@ import {
   isUsingStaticStore,
   saveTestsMetaToLocalStorageSafe,
   saveFoldersToLocalStorageSafe,
-  prefetchTestPaper,
   fetchAllStudentsAndAttemptsForAdmin,
   findStudentByEmailInFirestore,
   isFirestoreQuotaCurrentlyExhausted,
@@ -90,11 +90,13 @@ import {
   TestFolder,
   UnfinishedTestSummary,
   WeakLinkRescuePlan,
+  BattlePlayerStats,
 } from './types';
 import {
   DEFAULT_SEED_TESTS,
   DEFAULT_SEED_FOLDERS,
   BUILT_IN_COMPANION_QUESTIONS,
+  ensureImageDataUrl,
   loadBuiltInPrayas06Html,
   loadBuiltInPrayas06Questions,
   normalizeCbtQuestion,
@@ -102,8 +104,14 @@ import {
   parseCbtHtmlFile,
 } from './utils/htmlTestParser';
 import { CbtExamRunner } from './components/CbtExamRunner';
+import { GoogleDriveStoragePanel } from './components/GoogleDriveStoragePanel';
 import { MyStudioAdmin } from './components/MyStudioAdmin';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  LiveQuizBattleModal,
+  loadBattlePlayerStats,
+  computeBattleRank,
+} from './components/LiveQuizBattleModal';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   downloadSingleTestOffline,
@@ -114,6 +122,12 @@ import {
   getQueuedOfflineAttempts,
   OfflineBatchProgress,
 } from './utils/offlineSyncManager';
+import {
+  deleteDriveFile,
+  getConfiguredRootDriveFolderId,
+  getDriveAccessToken,
+  markDriveFileDeletedLocally,
+} from './utils/googleDriveStorage';
 
 const NormalPdfViewerModal = React.lazy(() =>
   import('./components/NormalPdfViewerModal').then((m) => ({
@@ -801,6 +815,45 @@ function AppContent() {
 
   // Post-Login Student Profile Modal State (Update Photo, Name, Phone, Batch, City, Password, Security Question)
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showBattleModal, setShowBattleModal] = useState(false);
+  const [initialBattleRoomCode, setInitialBattleRoomCode] = useState<string | null>(null);
+  const [battleStats, setBattleStats] = useState<BattlePlayerStats>(() => loadBattlePlayerStats());
+  const [quickJoinBattleCode, setQuickJoinBattleCode] = useState('');
+
+  // Detect "Me vs My Friend" 1v1 Battle Invite Link (/battle/849201, ?battle=849201, ?room=849201, or #battle=849201)
+  useEffect(() => {
+    const extractBattleInviteCode = (): string | null => {
+      try {
+        const pathMatch = window.location.pathname.match(/\/battle\/(\d{6})/);
+        if (pathMatch?.[1]) return pathMatch[1];
+        const params = new URLSearchParams(window.location.search);
+        const qBattle = params.get('battle') || params.get('room');
+        if (qBattle && /^\d{6}$/.test(qBattle.trim())) return qBattle.trim();
+        const hashMatch = window.location.hash.match(/(?:battle|room)[=\/](\d{6})/i);
+        if (hashMatch?.[1]) return hashMatch[1];
+      } catch {
+        // ignore URL parse error
+      }
+      return null;
+    };
+
+    const syncFromUrl = () => {
+      const code = extractBattleInviteCode();
+      if (code) {
+        setInitialBattleRoomCode(code);
+        setShowTelegramWelcomeModal(false);
+        setShowBattleModal(true);
+      }
+    };
+
+    syncFromUrl();
+    window.addEventListener('hashchange', syncFromUrl);
+    window.addEventListener('popstate', syncFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncFromUrl);
+      window.removeEventListener('popstate', syncFromUrl);
+    };
+  }, []);
   const [profileName, setProfileName] = useState('');
   const [profilePhone, setProfilePhone] = useState('');
   const [profileBatch, setProfileBatch] = useState('NEET 2027 · Vs Target Batch');
@@ -813,6 +866,17 @@ function AppContent() {
   const profilePhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Folders, Tests, Attempts & Notifications State (Backed by Server + Permanent Vault + localStorage)
+  const sanitizeStudentVisibleText = useCallback(
+    (text?: string, fallback = 'NEET & Paramedical Bilingual Test Series'): string => {
+      const raw = String(text || '').trim();
+      if (!raw || /google\s*drive|live\s*from/i.test(raw)) {
+        return fallback;
+      }
+      return raw;
+    },
+    []
+  );
+
   const [folders, setFolders] = useState<TestFolder[]>(() => {
     try {
       const delRaw = localStorage.getItem('vs_neet_deleted_folder_ids_v1');
@@ -820,13 +884,19 @@ function AppContent() {
       const savedRaw = localStorage.getItem('vs_neet_2027_folders_cache_v1');
       const savedList = savedRaw ? (JSON.parse(savedRaw) as TestFolder[]) : [];
       const map = new Map<string, TestFolder>();
-      const baseList = savedList.length > 0 ? savedList : DEFAULT_SEED_FOLDERS;
-      for (const f of baseList) {
-        if (f && f.id && !delSet.has(f.id)) map.set(f.id, f);
+      for (const f of savedList) {
+        if (f && f.id && !delSet.has(f.id)) {
+          const rawDesc = String(f.description || '').trim();
+          const cleanDesc =
+            !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
+              ? 'NEET & Paramedical Bilingual Test Series'
+              : rawDesc;
+          map.set(f.id, { ...f, description: cleanDesc });
+        }
       }
       return Array.from(map.values());
     } catch {
-      return DEFAULT_SEED_FOLDERS;
+      return [];
     }
   });
   const [tests, setTests] = useState<CbtTestMeta[]>(() => {
@@ -836,7 +906,7 @@ function AppContent() {
       const savedRaw = localStorage.getItem('vs_neet_2027_tests_meta_v3');
       const savedList = savedRaw ? (JSON.parse(savedRaw) as CbtTestMeta[]) : [];
       const map = new Map<string, CbtTestMeta>();
-      const baseTests = savedList.length > 0 ? savedList : DEFAULT_SEED_TESTS;
+      const baseTests = savedList;
       for (const t of baseTests) {
         if (t && t.id && t.title && !deletedIds.has(t.id)) {
           if (t.isPdfOnly) {
@@ -864,7 +934,7 @@ function AppContent() {
       }
       return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     } catch {
-      return DEFAULT_SEED_TESTS;
+      return [];
     }
   });
   const [attempts, setAttempts] = useState<TestAttempt[]>(() => {
@@ -899,7 +969,6 @@ function AppContent() {
     getQueuedOfflineAttempts().length
   );
   const offlineAbortRef = useRef<AbortController | null>(null);
-  const autoOfflineStartedRef = useRef<boolean>(false);
   const [liveIncomingNotif, setLiveIncomingNotif] = useState<PortalNotification | null>(null);
   const [lastSeenNotifTime, setLastSeenNotifTime] = useState<number>(() => {
     try {
@@ -976,16 +1045,72 @@ function AppContent() {
     Record<number, string>
   >({});
 
+  // Helper to ensure every Mistake Book item always has valid question diagrams (heals items whose images were stripped or came from Drive HTML tests)
+  const healMistakeNotebookItem = useCallback((rawItem: MistakeNotebookItem): MistakeNotebookItem => {
+    if (!rawItem || !rawItem.question) return rawItem;
+    const q = rawItem.question;
+    const rawTestId = String(rawItem.testId || '').trim();
+    const safeTestId = rawTestId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const qNumFromUid = Number(String(rawItem.uid || '').split('_q_')[1] || 0);
+    const qNum = Number(q.id) || qNumFromUid || 1;
+    const qIdx = Math.max(0, qNum - 1);
+
+    let hiImg =
+      ensureImageDataUrl(q.imageHi || '') ||
+      (Array.isArray(q.imageUrls) && q.imageUrls[0] ? ensureImageDataUrl(q.imageUrls[0]) : '') ||
+      ensureImageDataUrl(q.imageUrl || '') ||
+      ensureImageDataUrl(q.questionHi || '');
+    let enImg =
+      ensureImageDataUrl(q.imageEn || '') ||
+      (Array.isArray(q.imageUrls) && q.imageUrls[1] ? ensureImageDataUrl(q.imageUrls[1]) : '') ||
+      ensureImageDataUrl(q.questionEn || '');
+
+    const qTextEn = String(q.questionEn || '').trim();
+    const qTextHi = String(q.questionHi || '').trim();
+    const isPlaceholderText =
+      (!qTextEn && !qTextHi) ||
+      /^(?:Question|प्रश्न)\s*(?:संख्या\s*)?#?\d+/i.test(qTextEn) ||
+      /^(?:Question|प्रश्न)\s*(?:संख्या\s*)?#?\d+/i.test(qTextHi);
+
+    if (!hiImg && !enImg && isPlaceholderText && safeTestId && safeTestId !== 'mistake_retest_session') {
+      hiImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi`;
+      enImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en`;
+    }
+
+    const finalHi = hiImg || enImg || undefined;
+    const finalEn = enImg || hiImg || undefined;
+    const uniqueUrls = Array.from(new Set([finalHi, finalEn].filter((u): u is string => Boolean(u))));
+
+    return {
+      ...rawItem,
+      question: {
+        ...q,
+        id: qNum,
+        hasImage: Boolean(finalHi || finalEn || q.hasImage),
+        imageHi: finalHi,
+        imageEn: finalEn,
+        imageUrl: finalHi || finalEn || q.imageUrl || null,
+        imageUrls: uniqueUrls.length > 0 ? uniqueUrls : q.imageUrls,
+      },
+    };
+  }, []);
+
   // Feature 1: Mistake Notebook & Bookmarks State (IndexedDB + Quota-Safe localStorage)
   const [mistakeNotebook, setMistakeNotebook] = useState<MistakeNotebookItem[]>(() => {
     try {
       const raw = localStorage.getItem('vs_neet_mistake_notebook_v1');
-      return raw ? (JSON.parse(raw) as MistakeNotebookItem[]) : [];
+      const parsed = raw ? (JSON.parse(raw) as MistakeNotebookItem[]) : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((it) => it && it.uid && it.question);
     } catch {
       return [];
     }
   });
   const [mistakeFilter, setMistakeFilter] = useState<'all' | 'wrong' | 'bookmarked'>('all');
+
+  useEffect(() => {
+    setMistakeNotebook((prev) => prev.map((it) => healMistakeNotebookItem(it)));
+  }, [healMistakeNotebookItem]);
 
   const persistMistakeNotebookEverywhere = useCallback((items: MistakeNotebookItem[]) => {
     // 1. Save full items (including base64 question & solution images) to IndexedDB
@@ -1012,30 +1137,54 @@ function AppContent() {
         // ignore idb open error
       }
     }
-    // 2. Save to localStorage with automatic fallback if base64 images exceed 5MB quota
+    // 2. Save to localStorage with automatic /qimg fallback if inline base64 images exceed 5MB quota
     try {
       localStorage.setItem('vs_neet_mistake_notebook_v1', JSON.stringify(items));
     } catch {
       try {
-        const compactItems = items.slice(0, 120).map((it) => ({
-          ...it,
-          question: {
-            ...it.question,
-            imageUrls: undefined,
-            explanation: it.question?.explanation
-              ? {
-                  hi:
-                    it.question.explanation.hi && it.question.explanation.hi.length > 15000
-                      ? ''
-                      : it.question.explanation.hi,
-                  en:
-                    it.question.explanation.en && it.question.explanation.en.length > 15000
-                      ? ''
-                      : it.question.explanation.en,
-                }
-              : undefined,
-          },
-        }));
+        const compactItems = items.slice(0, 150).map((it) => {
+          const safeTid = String(it.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const qNum = Number(it.question?.id) || Number(String(it.uid || '').split('_q_')[1]) || 1;
+          const qIdx = Math.max(0, qNum - 1);
+          const canUseQimg = Boolean(safeTid && safeTid !== 'mistake_retest_session');
+          const hiUrl = canUseQimg
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/hi`
+            : it.question?.imageHi;
+          const enUrl = canUseQimg
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/en`
+            : it.question?.imageEn;
+          return {
+            ...it,
+            question: {
+              ...it.question,
+              imageHi:
+                it.question?.imageHi && it.question.imageHi.length > 15000
+                  ? hiUrl
+                  : it.question?.imageHi,
+              imageEn:
+                it.question?.imageEn && it.question.imageEn.length > 15000
+                  ? enUrl
+                  : it.question?.imageEn,
+              imageUrl:
+                it.question?.imageUrl && it.question.imageUrl.length > 15000
+                  ? hiUrl
+                  : it.question?.imageUrl,
+              imageUrls: undefined,
+              explanation: it.question?.explanation
+                ? {
+                    hi:
+                      it.question.explanation.hi && it.question.explanation.hi.length > 15000
+                        ? ''
+                        : it.question.explanation.hi,
+                    en:
+                      it.question.explanation.en && it.question.explanation.en.length > 15000
+                        ? ''
+                        : it.question.explanation.en,
+                  }
+                : undefined,
+            },
+          };
+        });
         localStorage.setItem('vs_neet_mistake_notebook_v1', JSON.stringify(compactItems));
       } catch {
         // IndexedDB still holds the full items
@@ -1067,15 +1216,19 @@ function AppContent() {
               setMistakeNotebook((prev) => {
                 const map = new Map<string, MistakeNotebookItem>();
                 for (const item of prev) {
-                  if (item && item.uid) map.set(item.uid, item);
+                  if (item && item.uid) map.set(item.uid, healMistakeNotebookItem(item));
                 }
-                for (const item of idbItems) {
-                  if (item && item.uid) {
+                for (const rawItem of idbItems) {
+                  if (rawItem && rawItem.uid) {
+                    const item = healMistakeNotebookItem(rawItem);
                     const existing = map.get(item.uid);
+                    const itemHasDataImg =
+                      String(item.question?.imageEn || '').startsWith('data:image/') ||
+                      String(item.question?.imageHi || '').startsWith('data:image/');
                     if (
                       !existing ||
-                      (item.savedAt || 0) >= (existing.savedAt || 0) ||
-                      Boolean(item.question?.imageEn || item.question?.imageHi)
+                      itemHasDataImg ||
+                      (item.savedAt || 0) >= (existing.savedAt || 0)
                     ) {
                       map.set(item.uid, item);
                     }
@@ -1095,7 +1248,7 @@ function AppContent() {
     } catch {
       // ignore
     }
-  }, []);
+  }, [healMistakeNotebookItem]);
 
   // Feature 2: Auto-Saved Unfinished Test Session State ("Resume Test From Where You Left")
   const [unfinishedTest, setUnfinishedTest] = useState<UnfinishedTestSummary | null>(() => {
@@ -1136,12 +1289,13 @@ function AppContent() {
         const map = new Map<string, MistakeNotebookItem>();
         for (const existing of prev) {
           if (existing && existing.uid && !removeSet.has(existing.uid)) {
-            map.set(existing.uid, existing);
+            map.set(existing.uid, healMistakeNotebookItem(existing));
           }
         }
         let addedCount = 0;
-        for (const item of newItems) {
-          if (!item || !item.uid || removeSet.has(item.uid)) continue;
+        for (const rawItem of newItems) {
+          if (!rawItem || !rawItem.uid || removeSet.has(rawItem.uid)) continue;
+          const item = healMistakeNotebookItem(rawItem);
           const prevItem = map.get(item.uid);
           if (!prevItem) addedCount++;
           const mergedReason =
@@ -1167,7 +1321,7 @@ function AppContent() {
         return updated;
       });
     },
-    [persistMistakeNotebookEverywhere]
+    [persistMistakeNotebookEverywhere, healMistakeNotebookItem]
   );
 
   const handleRemoveMistakeItem = (uid: string) => {
@@ -1179,27 +1333,60 @@ function AppContent() {
     showToast('Removed question from Mistake Notebook.', 'info');
   };
 
-  const handleStartMistakeRetest = () => {
-    const filteredList = mistakeNotebook.filter((item) => {
-      if (mistakeFilter === 'wrong') return item.reason === 'wrong' || item.reason === 'both';
-      if (mistakeFilter === 'bookmarked') return item.reason === 'bookmarked' || item.reason === 'both';
-      return true;
-    });
+  const handleClearAllMistakes = () => {
+    setMistakeNotebook([]);
+    persistMistakeNotebookEverywhere([]);
+    try {
+      localStorage.removeItem('vs_neet_mistake_notebook_v1');
+    } catch {
+      // ignore
+    }
+    showToast('Mistake Book ke sabhi questions delete kar diye gaye.', 'info');
+  };
+
+  const handleStartMistakeRetest = (mode: 'test' | 'practice' = 'test') => {
+    const filteredList = mistakeNotebook
+      .filter((item) => {
+        if (mistakeFilter === 'wrong') return item.reason === 'wrong' || item.reason === 'both';
+        if (mistakeFilter === 'bookmarked') return item.reason === 'bookmarked' || item.reason === 'both';
+        return true;
+      })
+      .map((item) => healMistakeNotebookItem(item));
+
     if (filteredList.length === 0) {
       showToast('No saved questions in this filter to start a Re-Test.', 'error');
       return;
     }
-    const retestQuestions: CbtQuestion[] = filteredList.map((item, idx) => ({
-      ...normalizeCbtQuestion(item.question, idx),
-      id: idx + 1,
-      chapter: item.question.chapter || item.testTitle || 'Mistake Revision',
-      sourceUid: item.uid,
-    } as CbtQuestion));
+    const retestQuestions: CbtQuestion[] = filteredList.map((item, idx) => {
+      const healedQ = item.question;
+      const normQ = normalizeCbtQuestion(healedQ, idx);
+      const finalHi = healedQ.imageHi || normQ.imageHi;
+      const finalEn = healedQ.imageEn || normQ.imageEn;
+      const finalUrls = Array.from(
+        new Set([finalHi, finalEn, ...(normQ.imageUrls || [])].filter((u): u is string => Boolean(u)))
+      );
+      return {
+        ...normQ,
+        id: idx + 1,
+        chapter: healedQ.chapter || item.testTitle || 'Mistake Revision',
+        hasImage: Boolean(finalHi || finalEn || normQ.hasImage),
+        imageHi: finalHi,
+        imageEn: finalEn,
+        imageUrl: finalHi || finalEn || normQ.imageUrl || null,
+        imageUrls: finalUrls.length > 0 ? finalUrls : undefined,
+        sourceUid: item.uid,
+      } as CbtQuestion;
+    });
 
+    const isPracticeSession = mode === 'practice';
     const retestMeta: CbtTestMeta = {
       id: 'mistake_retest_session',
-      title: `My Mistakes & Bookmarks Re-Test (${retestQuestions.length} Qs)`,
-      subTitle: 'Targeted Mistake & Bookmark Revision Test',
+      title: isPracticeSession
+        ? `My Mistakes Practice (${retestQuestions.length} Qs)`
+        : `My Mistakes & Bookmarks Re-Test (${retestQuestions.length} Qs)`,
+      subTitle: isPracticeSession
+        ? 'Instant Answer & Solution Practice Mode'
+        : 'Targeted Mistake & Bookmark Revision Test',
       chapter: 'Saved Mistakes & Bookmarked Questions',
       subject: 'Biology · Chemistry · Physics',
       difficulty: 'Medium',
@@ -1224,8 +1411,9 @@ function AppContent() {
     setActiveRunningTest({
       meta: retestMeta,
       questions: retestQuestions,
-      practiceMode: false,
+      practiceMode: isPracticeSession,
       initialHtmlMode: false,
+      useServerHtmlStream: false,
       reviewAttempt: null,
     });
   };
@@ -1378,13 +1566,22 @@ function AppContent() {
     // Reconcile server tests with local IndexedDB Permanent Vault + localStorage so uploaded tests NEVER disappear
     // AND enforce permanent deletion tombstones so Admin-deleted tests NEVER return
     const serverDeletedIds = Array.isArray(boot.deletedTestIds) ? boot.deletedTestIds : [];
+    const serverDeletedSet = new Set(serverDeletedIds);
+    const activeBootTestIdSet = new Set(
+      (boot.tests || []).map((t) => (t && t.id ? String(t.id) : '')).filter(Boolean)
+    );
     for (const delId of serverDeletedIds) {
       markTestDeletedLocally(delId);
     }
     let localDeletedIds: string[] = [];
     try {
       const rawDel = localStorage.getItem('vs_neet_deleted_test_ids_v1');
-      if (rawDel) localDeletedIds = JSON.parse(rawDel) as string[];
+      if (rawDel) {
+        const parsed = JSON.parse(rawDel) as string[];
+        localDeletedIds = Array.isArray(parsed)
+          ? parsed.filter((id) => !activeBootTestIdSet.has(id) || serverDeletedSet.has(id))
+          : [];
+      }
     } catch {
       // ignore
     }
@@ -1396,26 +1593,31 @@ function AppContent() {
       // ignore
     }
 
+    const hardPurgeBefore = Number(boot.hardPurgeTestsBefore) || 0;
+    const isAuthoritativeOnlineBoot = boot.offline !== true;
     const reconciledTests = await reconcilePermanentTestsWithServer(
       boot.tests || [],
-      combinedDeletedIds
+      combinedDeletedIds,
+      hardPurgeBefore,
+      isAuthoritativeOnlineBoot
     );
     hasReconciledVaultRef.current = true;
 
     // Fast signature check: if server + vault state hasn't changed, skip state updates for zero micro-lag
     const sig = JSON.stringify({
       v: boot.version || 0,
+      hp: hardPurgeBefore,
       l: boot.portalLogoUrl || '',
       g: boot.globalAttachmentPdf
         ? `${boot.globalAttachmentPdf.id}_${boot.globalAttachmentPdf.updatedAt || 0}`
         : '',
       f: boot.folders.map(
         (x) =>
-          `${x.id}_${x.name}_${(x.bannerUrl || '').length}_${(x.bannerUrl || '').slice(-40)}`
+          `${x.id}_${x.name}_${x.driveFolderId || ''}_${(x.bannerUrl || '').length}_${(x.bannerUrl || '').slice(-40)}`
       ),
       t: reconciledTests.map(
         (x) =>
-          `${x.id}_${x.title}_${x.totalQuestions || 0}_${(x.bannerUrl || '').length}_${(x.bannerUrl || '').slice(-40)}_${x.scheduledAt || 0}_${x.isPinned ? 1 : 0}_${x.pinnedAt || 0}_${x.playCount || 0}_${x.completionCount || 0}_${x.folderId || ''}_${x.attachmentPdfId || ''}_${x.isPdfOnly ? 1 : 0}`
+          `${x.id}_${x.title}_${x.totalQuestions || 0}_${(x.bannerUrl || '').length}_${(x.bannerUrl || '').slice(-40)}_${x.scheduledAt || 0}_${x.isPinned ? 1 : 0}_${x.pinnedAt || 0}_${x.playCount || 0}_${x.completionCount || 0}_${x.folderId || ''}_${x.attachmentPdfId || ''}_${x.isPdfOnly ? 1 : 0}_${x.driveFileId || ''}_${x.drivePdfFileId || ''}_${x.hasPlayablePaper ? 1 : 0}_${x.storageSource || ''}`
       ),
       d: combinedDeletedIds,
       df: boot.deletedFolderIds || [],
@@ -1469,10 +1671,19 @@ function AppContent() {
 
     // Track explicitly deleted folders so Admin can delete any folder (including default folders) permanently
     const serverDeletedFolderIds = Array.isArray(boot.deletedFolderIds) ? boot.deletedFolderIds : [];
+    const serverDeletedFolderSet = new Set(serverDeletedFolderIds);
+    const activeBootFolderIdSet = new Set(
+      (boot.folders || []).map((f) => (f && f.id ? String(f.id) : '')).filter(Boolean)
+    );
     let localDeletedFolderIds: string[] = [];
     try {
       const rawDelFolders = localStorage.getItem('vs_neet_deleted_folder_ids_v1');
-      if (rawDelFolders) localDeletedFolderIds = JSON.parse(rawDelFolders) as string[];
+      if (rawDelFolders) {
+        const parsed = JSON.parse(rawDelFolders) as string[];
+        localDeletedFolderIds = Array.isArray(parsed)
+          ? parsed.filter((id) => !activeBootFolderIdSet.has(id) || serverDeletedFolderSet.has(id))
+          : [];
+      }
     } catch {
       // ignore
     }
@@ -1489,113 +1700,115 @@ function AppContent() {
       // ignore
     }
 
-    const hasSeededFolders = localStorage.getItem('neet_cbt_folders_seeded_v2');
-    if (!hasSeededFolders && boot.folders.length === 0 && combinedDeletedFolderIds.length === 0) {
-      safeLocalStorageSet('neet_cbt_folders_seeded_v2', 'true');
-      for (const seedFolder of DEFAULT_SEED_FOLDERS) {
-        await saveFolderToFirestore(seedFolder);
-      }
-    }
+    // Never auto-seed legacy built-in folders or tests when the portal is intentionally empty or synced from Google Drive.
 
-    const hasSeededTests = localStorage.getItem('neet_cbt_seeded_v4');
-    if (!hasSeededTests && reconciledTests.length === 0 && combinedDeletedIds.length === 0) {
-      safeLocalStorageSet('neet_cbt_seeded_v4', 'true');
-      for (const seedTest of DEFAULT_SEED_TESTS) {
-        if (!deletedSet.has(seedTest.id)) {
-          await saveTestToFirestore(seedTest, undefined, undefined, { explicitAdminCreate: true });
-        }
-      }
-    }
-
-    // Authoritative Folders Sync from Server + Firestore + Local Cache (never keep stale DEFAULT_SEED_FOLDERS when server already has folders)
+    // Authoritative Folders Sync from Server + Firestore + Local Cache (Strictly show ONLY folders present in Google Drive)
     setFolders((prev) => {
       const map = new Map<string, TestFolder>();
-      const staleSeedFolderIds = new Set(['folder_trackprep', 'folder_ubt_mock']);
-      const referencedFolderIds = new Set(reconciledTests.map((t) => t?.folderId).filter(Boolean));
       const bootHasFolders = boot.folders.length > 0;
+      const hasDriveBackedFolders = boot.folders.some((f) => Boolean(f && f.driveFolderId));
 
       if (bootHasFolders) {
-        // Put authoritative server+Firestore folders first in exact order
+        const seenDriveFolderIds = new Map<string, string>();
         for (const f of boot.folders) {
-          if (f && f.id && !deletedFolderSet.has(f.id)) {
-            const prevF = prev.find((p) => p && p.id === f.id);
-            const hasBannerProp = Object.prototype.hasOwnProperty.call(f, 'bannerUrl');
-            map.set(f.id, {
-              ...(prevF || {}),
-              ...f,
-              bannerUrl: hasBannerProp
-                ? f.bannerUrl
-                  ? String(f.bannerUrl)
-                  : undefined
-                : prevF?.bannerUrl,
-            });
+          if (!f || !f.id || deletedFolderSet.has(f.id)) continue;
+
+          // When Google Drive folders are active, strictly ignore and purge any non-Drive folder
+          if (hasDriveBackedFolders && !f.driveFolderId) {
+            void deleteFolderFromFirestore(f.id).catch(() => {});
+            continue;
+          }
+
+          // Deduplicate if two portal folder IDs point to the same Google Drive folder ID
+          if (f.driveFolderId) {
+            const existingPortalId = seenDriveFolderIds.get(f.driveFolderId);
+            if (existingPortalId && existingPortalId !== f.id) {
+              const preferNew = f.id.startsWith('folder_drv_') && !existingPortalId.startsWith('folder_drv_');
+              if (preferNew) {
+                map.delete(existingPortalId);
+                void deleteFolderFromFirestore(existingPortalId).catch(() => {});
+                seenDriveFolderIds.set(f.driveFolderId, f.id);
+              } else {
+                void deleteFolderFromFirestore(f.id).catch(() => {});
+                continue;
+              }
+            } else {
+              seenDriveFolderIds.set(f.driveFolderId, f.id);
+            }
+          }
+
+          const prevF = prev.find((p) => p && p.id === f.id);
+          const hasBannerProp = Object.prototype.hasOwnProperty.call(f, 'bannerUrl');
+          const hadDriveText =
+            Boolean(f.description) && /google\s*drive|live\s*from/i.test(String(f.description));
+          const cleanDescription = sanitizeStudentVisibleText(f.description);
+          const mergedFolder: TestFolder = {
+            ...(prevF || {}),
+            ...f,
+            description: cleanDescription,
+            bannerUrl: hasBannerProp
+              ? f.bannerUrl
+                ? String(f.bannerUrl)
+                : undefined
+              : prevF?.bannerUrl,
+          };
+          map.set(f.id, mergedFolder);
+          if (hadDriveText) {
+            void saveFolderToFirestore(mergedFolder).catch(() => {});
           }
         }
-        // Only retain extra prev folders if they were not phantom seed folders
+      } else if (!isAuthoritativeOnlineBoot) {
         for (const f of prev) {
           if (
             f &&
             f.id &&
-            !map.has(f.id) &&
+            Boolean(f.driveFolderId) &&
             !deletedFolderSet.has(f.id) &&
-            (!staleSeedFolderIds.has(f.id) || referencedFolderIds.has(f.id)) &&
-            (referencedFolderIds.has(f.id) || !DEFAULT_SEED_FOLDERS.some((sf) => sf.id === f.id))
+            !DEFAULT_SEED_FOLDERS.some((sf) => sf.id === f.id)
           ) {
-            map.set(f.id, f);
-          }
-        }
-      } else {
-        const seedFallback =
-          prev.length === 0 && combinedDeletedFolderIds.length === 0 ? DEFAULT_SEED_FOLDERS : [];
-        for (const f of [...seedFallback, ...prev]) {
-          if (f && f.id && !deletedFolderSet.has(f.id)) {
-            map.set(f.id, f);
+            map.set(f.id, {
+              ...f,
+              description: sanitizeStudentVisibleText(f.description),
+            });
           }
         }
       }
 
-      for (const t of reconciledTests) {
-        if (
-          t &&
-          t.folderId &&
-          t.folderName &&
-          !deletedFolderSet.has(t.folderId) &&
-          !map.has(t.folderId)
-        ) {
-          map.set(t.folderId, {
-            id: t.folderId,
-            name: t.folderName,
-            description: 'Vs Tests Series',
-            createdAt: t.createdAt || Date.now(),
-          });
-        }
-      }
       const mergedFolders = Array.from(map.values());
       saveFoldersToLocalStorageSafe(mergedFolders);
       return mergedFolders;
     });
 
-    // Permanent Tests Sync: merges Existing State + Reconciled Vault & Server Tests (prunes leftover seed prayas_06 if not on server)
+    // Permanent Tests Sync: online server catalog is 100% authoritative across all phones
     setTests((prev) => {
       const map = new Map<string, CbtTestMeta>();
       const serverTestIdSet = new Set(reconciledTests.map((t) => t.id));
-      const cleanPrev =
-        reconciledTests.length > 0
-          ? prev.filter((p) => p && p.id && (serverTestIdSet.has(p.id) || !DEFAULT_SEED_TESTS.some((st) => st.id === p.id)))
-          : prev;
-      const seedTestFallback =
-        boot.tests.length === 0 && reconciledTests.length === 0 && combinedDeletedIds.length === 0
-          ? DEFAULT_SEED_TESTS
-          : [];
-      const sourceTests = [...seedTestFallback, ...cleanPrev, ...reconciledTests];
+      const cleanPrev = isAuthoritativeOnlineBoot
+        ? []
+        : prev.filter((p) => {
+            if (!p || !p.id) return false;
+            if (deletedSet.has(p.id)) return false;
+            if (hardPurgeBefore > 0 && Number(p.createdAt || 0) <= hardPurgeBefore) return false;
+            if (DEFAULT_SEED_TESTS.some((st) => st.id === p.id) && !serverTestIdSet.has(p.id)) return false;
+            if (
+              reconciledTests.length > 0 &&
+              (p.driveFileId || p.drivePdfFileId || p.storageSource === 'google-drive') &&
+              !serverTestIdSet.has(p.id)
+            ) {
+              return false;
+            }
+            return true;
+          });
+      const sourceTests = [...cleanPrev, ...reconciledTests];
 
       // Build folder-level Syllabus PDF lookup so every test in a folder automatically gets its folder's Syllabus PDF
-      const folderPdfLookup = new Map<string, { id: string; name: string }>();
+      const folderPdfLookup = new Map<string, { id: string; name: string; drivePdfFileId?: string }>();
       for (const f of boot.folders) {
-        if (f && f.id && f.attachmentPdfId) {
+        if (f && f.id && (f.attachmentPdfId || f.drivePdfFileId)) {
           folderPdfLookup.set(f.id, {
-            id: f.attachmentPdfId,
+            id: f.attachmentPdfId || `pdf_folder_${f.id}`,
             name: f.attachmentPdfName || `${f.name} Syllabus.pdf`,
+            drivePdfFileId: f.drivePdfFileId,
           });
         }
       }
@@ -1604,6 +1817,7 @@ function AppContent() {
           folderPdfLookup.set(t.folderId, {
             id: t.attachmentPdfId,
             name: t.attachmentPdfName || `${t.title} Syllabus.pdf`,
+            drivePdfFileId: t.drivePdfFileId,
           });
         }
       }
@@ -1617,6 +1831,7 @@ function AppContent() {
           !t.id ||
           !t.title ||
           deletedSet.has(t.id) ||
+          (hardPurgeBefore > 0 && Number(t.createdAt || 0) <= hardPurgeBefore) ||
           (t.folderId && deletedFolderSet.has(t.folderId))
         ) {
           continue;
@@ -1650,6 +1865,8 @@ function AppContent() {
             attachmentPdfId: t.attachmentPdfId || inheritedPdf?.id || prevEntry?.attachmentPdfId,
             attachmentPdfName:
               t.attachmentPdfName || inheritedPdf?.name || prevEntry?.attachmentPdfName,
+            drivePdfFileId:
+              t.drivePdfFileId || inheritedPdf?.drivePdfFileId || prevEntry?.drivePdfFileId,
             scheduledAt: t.scheduledAt ? Number(t.scheduledAt) : undefined,
             isPinned: Boolean(t.isPinned),
             pinnedAt: t.pinnedAt ? Number(t.pinnedAt) : undefined,
@@ -1694,6 +1911,8 @@ function AppContent() {
           attachmentPdfId: t.attachmentPdfId || inheritedPdf?.id || prevEntry?.attachmentPdfId,
           attachmentPdfName:
             t.attachmentPdfName || inheritedPdf?.name || prevEntry?.attachmentPdfName,
+          drivePdfFileId:
+            t.drivePdfFileId || inheritedPdf?.drivePdfFileId || prevEntry?.drivePdfFileId,
           scheduledAt: t.scheduledAt ? Number(t.scheduledAt) : undefined,
           isPinned: Boolean(t.isPinned),
           pinnedAt: t.pinnedAt ? Number(t.pinnedAt) : undefined,
@@ -1990,21 +2209,6 @@ function AppContent() {
     return students.find((s) => String(s?.emailOrRoll || '').toLowerCase() === cleanEmail);
   }, [authEmailOrRoll, authModalMode, students]);
 
-  // Pre-warm browser cache for the top 3 tests inside whichever folder the student opens so clicking a test is instant (0ms)
-  useEffect(() => {
-    if (homeViewStep !== 'folder_tests' || !selectedFolderFilter || selectedFolderFilter === 'ALL') return;
-    if (!isOnline) return;
-    const folderTests = tests
-      .filter((t) => t && !t.isPdfOnly && t.folderId === selectedFolderFilter)
-      .slice(0, 3);
-    const timer = window.setTimeout(() => {
-      for (const ft of folderTests) {
-        prefetchTestPaper(ft.id, (ft as any).updatedAt || ft.createdAt || 1);
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [homeViewStep, selectedFolderFilter, tests, isOnline]);
-
   // Refresh which tests are currently saved offline (Cache Storage + IndexedDB Vault)
   useEffect(() => {
     let cancelled = false;
@@ -2025,35 +2229,7 @@ function AppContent() {
     }
   }, [activeRunningTest]);
 
-  // Polite automatic background caching of all tests when online so offline mode works seamlessly without extra steps
-  useEffect(() => {
-    if (!isOnline || tests.length === 0 || activeRunningTest || autoOfflineStartedRef.current) return;
-    const navConn = (navigator as unknown as { connection?: { saveData?: boolean } }).connection;
-    if (navConn?.saveData) return;
-
-    const timer = window.setTimeout(() => {
-      if (autoOfflineStartedRef.current || activeRunningTest || !navigator.onLine) return;
-      autoOfflineStartedRef.current = true;
-      const controller = new AbortController();
-      offlineAbortRef.current = controller;
-      void downloadTestsBatchOffline(tests, {
-        signal: controller.signal,
-        delayMsBetweenTests: 1200,
-        onProgress: (prog, updatedIds) => {
-          setOfflineCachedIds(updatedIds);
-          setOfflineBatchProgress(prog);
-        },
-      }).finally(() => {
-        if (offlineAbortRef.current === controller) {
-          offlineAbortRef.current = null;
-        }
-      });
-    }, 8000);
-
-    return () => window.clearTimeout(timer);
-  }, [isOnline, tests, activeRunningTest]);
-
-  // Manual 1-tap Offline Download (for all tests or a specific folder)
+  // Manual 1-tap Offline Download ONLY (automatic background downloading is strictly OFF — tests download only when a student clicks Download)
   const handleDownloadTestsOffline = useCallback(
     async (targetList?: CbtTestMeta[], label?: string) => {
       if (!navigator.onLine) {
@@ -2068,7 +2244,6 @@ function AppContent() {
       }
       const controller = new AbortController();
       offlineAbortRef.current = controller;
-      autoOfflineStartedRef.current = true;
 
       showToast(
         `⬇️ Saving ${label || `${list.length} tests`} for Offline Mode...`,
@@ -3000,48 +3175,6 @@ function AppContent() {
         useServerHtmlStream: cachedHtmlNow.length <= 20,
         reviewAttempt: null,
       });
-
-      // Hydrate compact answer keys & /qimg URLs in background without disrupting an active server HTML stream
-      if (!hasPlayableCachedQs && test.id !== 'prayas_06') {
-        void loadTestFastForLaunch(test.id)
-          .then((fastLaunch) => {
-            if (fastLaunch.questions.length > 0) {
-              setLocalQuestionsCache((prev) => ({
-                ...prev,
-                [test.id]: fastLaunch.questions,
-              }));
-            }
-            const hasFreshRawHtml = Boolean(
-              fastLaunch.rawHtml && fastLaunch.rawHtml.trim().length > 20
-            );
-            if (hasFreshRawHtml) {
-              setLocalRawHtmlCache((prev) => ({
-                ...prev,
-                [test.id]: fastLaunch.rawHtml,
-              }));
-            }
-            if (fastLaunch.questions.length > 0 || hasFreshRawHtml) {
-              setActiveRunningTest((prev) => {
-                if (!prev || prev.meta.id !== test.id) return prev;
-                // Keep live server/CDN iframe stream untouched once streaming to avoid mid-load resets or stale HTML swaps
-                if (prev.useServerHtmlStream) {
-                  return {
-                    ...prev,
-                    questions:
-                      fastLaunch.questions.length > 0 ? fastLaunch.questions : prev.questions,
-                  };
-                }
-                return {
-                  ...prev,
-                  questions:
-                    fastLaunch.questions.length > 0 ? fastLaunch.questions : prev.questions,
-                  rawHtmlContent: hasFreshRawHtml ? fastLaunch.rawHtml : prev.rawHtmlContent,
-                };
-              });
-            }
-          })
-          .catch(() => {});
-      }
       return;
     }
 
@@ -3202,6 +3335,7 @@ function AppContent() {
       explicitAdminCreate?: boolean;
       skipLocalVault?: boolean;
       skipLocalStateUpdate?: boolean;
+      rawHtmlFile?: File | Blob;
       onProgress?: (transferredBytes: number, totalBytes: number) => void;
     }
   ) => {
@@ -3228,7 +3362,13 @@ function AppContent() {
         return { ...Object.fromEntries(recentEntries), [meta.id]: normalized };
       });
     }
-    if (rawHtml && rawHtml.trim().length > 0 && !options?.awaitServerSync) {
+    if (
+      rawHtml &&
+      rawHtml.trim().length > 0 &&
+      rawHtml.length <= 2 * 1024 * 1024 &&
+      !options?.rawHtmlFile &&
+      !options?.awaitServerSync
+    ) {
       setLocalRawHtmlCache((prev) => {
         const recentEntries = Object.entries(prev)
           .filter(([k]) => k !== meta.id)
@@ -3265,6 +3405,22 @@ function AppContent() {
   };
 
   const handleAdminDeleteTest = async (testId: string) => {
+    const targetTest = tests.find((t) => t && t.id === testId);
+    const parentFolder = targetTest?.folderId
+      ? folders.find((f) => f && f.id === targetTest.folderId)
+      : undefined;
+    const driveParentId = parentFolder?.driveFolderId || getConfiguredRootDriveFolderId();
+
+    if (targetTest?.driveFileId) {
+      markDriveFileDeletedLocally(targetTest.driveFileId);
+    }
+    if (
+      targetTest?.drivePdfFileId &&
+      parentFolder?.drivePdfFileId !== targetTest.drivePdfFileId
+    ) {
+      markDriveFileDeletedLocally(targetTest.drivePdfFileId);
+    }
+
     markTestDeletedLocally(testId);
     setLocalQuestionsCache((prev) => {
       if (!prev[testId]) return prev;
@@ -3284,9 +3440,21 @@ function AppContent() {
       return next;
     });
     try {
+      if (getDriveAccessToken()) {
+        if (targetTest?.driveFileId) {
+          await deleteDriveFile(targetTest.driveFileId, driveParentId).catch(() => {});
+        }
+        if (
+          targetTest?.drivePdfFileId &&
+          targetTest.drivePdfFileId !== targetTest.driveFileId &&
+          parentFolder?.drivePdfFileId !== targetTest.drivePdfFileId
+        ) {
+          await deleteDriveFile(targetTest.drivePdfFileId, driveParentId).catch(() => {});
+        }
+      }
       await deleteTestFromFirestore(testId);
       await syncPortalStore(testId);
-      showToast('Test permanently deleted from portal across all devices.', 'info');
+      showToast('Test permanently deleted from portal and Google Drive folder.', 'info');
     } catch {
       showToast('Removed test permanently.', 'info');
     }
@@ -3327,9 +3495,17 @@ function AppContent() {
     } catch {
       // ignore
     }
+    const targetFolder = folders.find((f) => f && f.id === folderId);
+    const driveParentId = targetFolder?.driveFolderId || getConfiguredRootDriveFolderId();
     const testsInsideFolder = tests.filter((t) => t && t.folderId === folderId);
     for (const tf of testsInsideFolder) {
       markTestDeletedLocally(tf.id);
+      if (tf.driveFileId) {
+        markDriveFileDeletedLocally(tf.driveFileId);
+      }
+      if (tf.drivePdfFileId) {
+        markDriveFileDeletedLocally(tf.drivePdfFileId);
+      }
     }
     setFolders((prev) => {
       const next = prev.filter((f) => f.id !== folderId);
@@ -3341,12 +3517,31 @@ function AppContent() {
       saveTestsMetaToLocalStorageSafe(next);
       return next;
     });
+    if (getDriveAccessToken()) {
+      await Promise.all(
+        testsInsideFolder.map(async (tf) => {
+          if (tf.driveFileId) {
+            await deleteDriveFile(tf.driveFileId, driveParentId).catch(() => {});
+          }
+          if (tf.drivePdfFileId && tf.drivePdfFileId !== tf.driveFileId) {
+            await deleteDriveFile(tf.drivePdfFileId, driveParentId).catch(() => {});
+          }
+        })
+      );
+      if (targetFolder?.drivePdfFileId) {
+        await deleteDriveFile(targetFolder.drivePdfFileId, driveParentId).catch(() => {});
+      }
+      const rootDriveId = getConfiguredRootDriveFolderId();
+      if (targetFolder?.driveFolderId && targetFolder.driveFolderId !== rootDriveId) {
+        await deleteDriveFile(targetFolder.driveFolderId, rootDriveId).catch(() => {});
+      }
+    }
     await deleteFolderFromFirestore(folderId);
     await Promise.all(
       testsInsideFolder.map((tf) => deleteTestFromFirestore(tf.id).catch(() => {}))
     );
     await syncPortalStore('force_refresh');
-    showToast('Folder and its tests permanently deleted across all devices.', 'info');
+    showToast('Folder and its tests permanently deleted from website and Google Drive.', 'info');
   };
 
   const handleAdminSendNotification = async (
@@ -3990,8 +4185,23 @@ function AppContent() {
             </div>
           </div>
 
-          {/* Top-Right Corner: Notification Bell + Light/Dark Switch + Profile (with Flame Streak) + 3-Line Menu Button */}
+          {/* Top-Right Corner: Me vs My Friend + Notification Bell + Light/Dark Switch + Profile + 3-Line Menu Button */}
           <div className="relative flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Me vs My Friend (Transparent Ice-Glass Button) */}
+            <button
+              type="button"
+              onClick={() => {
+                setInitialBattleRoomCode(null);
+                setShowBattleModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl ice-glass border border-sky-400/50 dark:border-sky-400/35 text-black dark:text-white text-xs font-extrabold shadow-sm transition cursor-pointer hover:border-sky-500"
+              title="Me vs My Friend — 1v1 Live NEET Quiz Battle"
+            >
+              <Swords className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span className="hidden sm:inline">Me vs My Friend</span>
+              <span className="sm:hidden">1v1</span>
+            </button>
+
             {/* Notification Bell Icon (Shows Unread Badge & Opens Phone Push Notification Center) */}
             <button
               type="button"
@@ -4036,7 +4246,7 @@ function AppContent() {
                 type="button"
                 onClick={openStudentProfileModal}
                 className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl ice-glass text-left transition"
-                title="My Profile & Daily Study Streak"
+                title="My Profile & Battle Rank"
               >
                 <div className="w-7 h-7 rounded-full overflow-hidden bg-blue-600 text-white flex items-center justify-center font-bold text-xs shrink-0">
                   {currentStudent.photoUrl ? (
@@ -4053,24 +4263,15 @@ function AppContent() {
                   {(currentStudent.fullName || 'Student').split(' ')[0]}
                 </span>
                 <span
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-amber-500/15 dark:bg-amber-500/20 border border-amber-500/40 text-amber-600 dark:text-amber-400 text-[11px] font-black font-mono-tabular shrink-0"
-                  title={`Daily Study Streak: ${studyStreak} Days`}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-sky-500/15 dark:bg-sky-500/20 border border-sky-400/40 text-sky-700 dark:text-sky-300 text-[10px] font-black font-mono-tabular shrink-0"
+                  title={`Me vs My Friend Rank: ${battleStats.rankTitle} (${battleStats.wins} Wins)`}
                 >
-                  <Flame className="w-3.5 h-3.5 fill-amber-500 text-orange-500 shrink-0" />
-                  <span>{studyStreak}</span>
+                  <span>{computeBattleRank(battleStats.wins).icon}</span>
+                  <span>{battleStats.wins}W</span>
                 </span>
               </button>
             ) : (
               <div className="inline-flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setStudentTab('dashboard')}
-                  className="inline-flex items-center gap-0.5 px-2 py-1.5 rounded-xl bg-amber-500/15 dark:bg-amber-500/20 border border-amber-500/40 text-amber-600 dark:text-amber-400 text-xs font-black font-mono-tabular"
-                  title={`Daily Study Streak: ${studyStreak} Days`}
-                >
-                  <Flame className="w-3.5 h-3.5 fill-amber-500 text-orange-500 shrink-0" />
-                  <span>{studyStreak}</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -4129,11 +4330,11 @@ function AppContent() {
                       {currentStudent ? currentStudent.fullName : 'Vs Tests'}
                     </h3>
                     <span
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-xs font-black font-mono-tabular shrink-0"
-                      title="Daily Study Streak"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-700 dark:text-sky-300 text-xs font-black font-mono-tabular shrink-0"
+                      title="Me vs My Friend Rank"
                     >
-                      <Flame className="w-3.5 h-3.5 fill-amber-500 text-orange-500" />
-                      <span>{studyStreak}</span>
+                      <span>{computeBattleRank(battleStats.wins).icon}</span>
+                      <span>{battleStats.rankTitle}</span>
                     </span>
                   </div>
                   <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
@@ -4156,6 +4357,24 @@ function AppContent() {
 
             {/* Line-by-Line Options List (One Option Per Row) */}
             <div className="flex flex-col space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowQuickMenu(false);
+                  setInitialBattleRoomCode(null);
+                  setShowBattleModal(true);
+                }}
+                className="liquid-glass-item w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-xs sm:text-sm font-extrabold text-black dark:text-white border border-sky-400/50"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Swords className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <span>Me vs My Friend (1v1 Battle)</span>
+                </span>
+                <span className="text-xs font-mono-tabular text-sky-700 dark:text-sky-300 font-black">
+                  🏆 {battleStats.wins}W
+                </span>
+              </button>
+
               {currentStudent ? (
                 <button
                   type="button"
@@ -4169,10 +4388,7 @@ function AppContent() {
                     <Settings className="w-4 h-4 text-sky-600 dark:text-sky-400" />
                     <span>Edit Profile &amp; Photo</span>
                   </span>
-                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-mono-tabular text-xs">
-                    <Flame className="w-4 h-4 fill-amber-500 text-orange-500" />
-                    {studyStreak}d
-                  </span>
+                  <ChevronRight className="w-4 h-4 opacity-60" />
                 </button>
               ) : (
                 <>
@@ -4442,6 +4658,25 @@ function AppContent() {
         </div>
       )}
 
+      {/* Silent Background Google Drive 2-Way Mirror Sync Engine (keeps folders, renames, uploads, deletes & syllabus synced automatically even on Student screen) */}
+      {!(appMode === 'studio' && isAdminUnlocked) && (
+        <div className="hidden" aria-hidden="true">
+          <GoogleDriveStoragePanel
+            tests={tests}
+            folders={folders}
+            autoUploadToDrive={true}
+            onToggleAutoUploadToDrive={() => {}}
+            notifyOnPublish={true}
+            onToggleNotifyOnPublish={() => {}}
+            onSendNotification={handleAdminSendNotification}
+            onSaveFolder={handleAdminSaveFolder}
+            onSaveTest={handleAdminSaveTest}
+            onRefreshPortal={() => void syncPortalStore('force_refresh')}
+            showToast={() => {}}
+          />
+        </div>
+      )}
+
       {/* Main Content Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 md:px-8 py-5 md:py-7">
         {appMode === 'studio' && isAdminUnlocked ? (
@@ -4541,20 +4776,25 @@ function AppContent() {
                     <GraduationCap className="w-5 h-5 text-sky-600 dark:text-sky-400" /> Vs Test · Performance &amp; Analysis
                   </span>
 
-                  {/* Student Profile Name + Flame Icon Daily Study Streak Counter Right Next to Name */}
+                  {/* Student Profile Name + Me vs My Friend Rank Pill Right Next to Name */}
                   <div className="flex flex-wrap items-center gap-2.5 mt-1">
                     <h2 className="text-2xl sm:text-3xl font-extrabold text-black dark:text-white">
                       {currentStudent ? currentStudent.fullName : 'NEET Student'}
                     </h2>
 
-                    <div
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 dark:bg-amber-500/20 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-xs sm:text-sm font-black shadow-sm"
-                      title="Daily Study Streak increments when you complete a test or revise a topic!"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialBattleRoomCode(null);
+                        setShowBattleModal(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl ice-glass border border-sky-400/50 text-sky-800 dark:text-sky-200 text-xs sm:text-sm font-black shadow-sm cursor-pointer transition hover:border-sky-500"
+                      title="Open Me vs My Friend 1v1 Battle Arena"
                     >
-                      <Flame className="w-4 h-4 fill-amber-500 text-orange-500 animate-pulse shrink-0" />
-                      <span className="font-mono-tabular">{studyStreak}</span>
-                      <span>Day Study Streak</span>
-                    </div>
+                      <Swords className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>Me vs My Friend · {computeBattleRank(battleStats.wins).icon} {battleStats.rankTitle}</span>
+                      <span className="font-mono-tabular">({battleStats.wins}W)</span>
+                    </button>
                   </div>
 
                   <p className="text-sm text-slate-700 dark:text-slate-300 mt-1">
@@ -4588,17 +4828,23 @@ function AppContent() {
               )}
             </div>
 
-            {/* Student 5 KPI Cards (Including Daily Study Streak) */}
+            {/* Student 5 KPI Cards (Including Me vs My Friend Battle Wins) */}
             <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-              <div className="ice-glass rounded-2xl p-5">
-                <div className="text-xs font-extrabold uppercase text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                  <Flame className="w-4 h-4 fill-amber-500 text-orange-500" />
-                  <span>Daily Study Streak</span>
+              <div
+                onClick={() => {
+                  setInitialBattleRoomCode(null);
+                  setShowBattleModal(true);
+                }}
+                className="ice-glass rounded-2xl p-5 cursor-pointer transition hover:border-sky-400"
+              >
+                <div className="text-xs font-extrabold uppercase text-sky-600 dark:text-sky-400 flex items-center gap-1">
+                  <Swords className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  <span>Me vs My Friend</span>
                 </div>
                 <div className="text-3xl sm:text-4xl font-extrabold text-black dark:text-white font-mono-tabular mt-2 flex items-baseline gap-1.5">
-                  <span>{studyStreak}</span>
-                  <span className="text-xs font-bold uppercase text-amber-600 dark:text-amber-400">
-                    Days
+                  <span>{battleStats.wins}</span>
+                  <span className="text-xs font-bold uppercase text-sky-600 dark:text-sky-400">
+                    Wins · {battleStats.rankTitle}
                   </span>
                 </div>
               </div>
@@ -4662,7 +4908,7 @@ function AppContent() {
                       Weak Topic Revision &amp; Notes (कमजोर टॉपिक्स का रिवीजन)
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300">
-                      Revising weak chapters or solving rescue questions automatically increases your 🔥 Daily Study Streak!
+                      Revise your weak chapters and challenge friends in ⚔️ Me vs My Friend live battles!
                     </p>
                   </div>
                 </div>
@@ -4941,14 +5187,33 @@ function AppContent() {
               </button>
 
               {mistakeNotebook.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleStartMistakeRetest}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl ice-glow-btn text-xs sm:text-sm font-extrabold shadow-md active:scale-[0.98] transition"
-                >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>⚡ Start Re-Test of My Mistakes ({mistakeNotebook.length} Qs)</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleStartMistakeRetest('test')}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl ice-glow-btn text-xs sm:text-sm font-extrabold shadow-md active:scale-[0.98] transition cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>⚡ Start Mistake Test ({mistakeNotebook.length} Qs)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStartMistakeRetest('practice')}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-extrabold shadow-md active:scale-[0.98] transition cursor-pointer"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    <span>📖 Practice Mistakes ({mistakeNotebook.length} Qs)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearAllMistakes}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-extrabold shadow-md active:scale-[0.98] transition cursor-pointer"
+                    title="Delete all saved questions from Mistake Book"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete All Questions</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -5030,7 +5295,8 @@ function AppContent() {
 
                 return (
                   <div className="space-y-4">
-                    {visibleMistakes.map((item, idx) => {
+                    {visibleMistakes.map((rawMistakeItem, idx) => {
+                      const item = healMistakeNotebookItem(rawMistakeItem);
                       const q = item.question;
                       return (
                         <div
@@ -5214,51 +5480,82 @@ function AppContent() {
                 {/* 1. Compact Side-Benzene NEET 2027 Countdown */}
                 <Neet2027Countdown isDarkMode={isDarkMode} />
 
-                {/* 2. Daily Study Streak (Day Streak) 7-Day Tracker Bar */}
-                <div className="ice-glass-strong rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-12 h-12 rounded-2xl bg-amber-500/15 dark:bg-amber-500/20 border border-amber-500/40 flex items-center justify-center shrink-0">
-                      <Flame className="w-6 h-6 fill-amber-500 text-orange-500 animate-pulse" />
+                {/* 2. "Me vs My Friend" — Transparent Ice-Glass 1v1 Live NEET Quiz Battle Arena (Replaces Daily Study Streak) */}
+                <div className="ice-glass-strong rounded-2xl p-4 sm:p-5 border border-white/75 dark:border-sky-400/35 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div
+                    onClick={() => {
+                      setInitialBattleRoomCode(null);
+                      setShowBattleModal(true);
+                    }}
+                    className="flex items-start sm:items-center gap-3.5 cursor-pointer min-w-0"
+                  >
+                    <div className="w-12 h-12 rounded-2xl bg-sky-500/15 dark:bg-sky-400/15 border border-sky-400/45 flex items-center justify-center shrink-0 shadow-inner">
+                      <Swords className="w-6 h-6 text-sky-600 dark:text-sky-300" />
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-lg sm:text-xl font-black text-black dark:text-white font-mono-tabular">
-                          {studyStreak} Day Study Streak
+                        <span className="text-lg sm:text-xl font-black text-black dark:text-white tracking-tight">
+                          Me vs My Friend
                         </span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-xs font-extrabold">
-                          Active 🔥
+                        <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-800 dark:text-sky-200 text-xs font-extrabold">
+                          {computeBattleRank(battleStats.wins).icon} {battleStats.rankTitle}
                         </span>
+                        <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-800 dark:text-emerald-200 text-xs font-extrabold font-mono-tabular">
+                          🏆 {battleStats.wins} Wins
+                        </span>
+                        {battleStats.currentStreak > 0 && (
+                          <span className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-800 dark:text-amber-200 text-xs font-extrabold font-mono-tabular">
+                            🔥 {battleStats.currentStreak}x Win Streak
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 mt-0.5">
-                        {currentStudent ? `${currentStudent.fullName} · ` : ''}
-                        Complete any test or revise a topic daily to build your streak
+                        Website ke kisi bhi Test se 1v1 Live Quiz Battle · Manual Time · Fog of War · 30s Sudden Death · Bilingual HI/EN
                       </p>
                     </div>
                   </div>
 
-                  {/* 7-Day Week Pills (Mon - Sun) */}
-                  <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
-                    {currentWeekDays.map((day) => (
-                      <div
-                        key={day.dateKey}
-                        className={`px-2 py-1.5 rounded-xl border text-center transition ${
-                          day.isCompleted
-                            ? 'bg-amber-500/20 dark:bg-amber-950/80 border-amber-500 text-black dark:text-amber-200 font-extrabold'
-                            : day.isToday
-                              ? 'bg-sky-500/15 border-sky-500 text-black dark:text-white font-bold'
-                              : 'bg-slate-100/80 dark:bg-slate-900/80 border-slate-300 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}
+                  {/* Quick Actions: Launch Me vs My Friend + Direct 6-Digit Room Code Join */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 bg-white/65 dark:bg-slate-900/65 backdrop-blur-md px-2.5 py-1.5 rounded-xl border border-sky-300/70 dark:border-sky-500/35">
+                      <input
+                        type="text"
+                        maxLength={6}
+                        value={quickJoinBattleCode}
+                        onChange={(e) =>
+                          setQuickJoinBattleCode(e.target.value.replace(/\D/g, ''))
+                        }
+                        placeholder="6-Digit Code"
+                        className="w-24 bg-transparent text-xs font-black tracking-widest text-center text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (quickJoinBattleCode.length === 6) {
+                            setInitialBattleRoomCode(quickJoinBattleCode);
+                          } else {
+                            setInitialBattleRoomCode(null);
+                          }
+                          setShowBattleModal(true);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-sky-600/90 hover:bg-sky-500 text-white text-[11px] font-black transition cursor-pointer"
                       >
-                        <div className="text-[10px] uppercase font-extrabold">{day.label}</div>
-                        <div className="mt-0.5 flex items-center justify-center">
-                          {day.isCompleted ? (
-                            <Flame className="w-3.5 h-3.5 fill-amber-500 text-orange-500" />
-                          ) : (
-                            <span className="text-xs font-mono-tabular font-bold">{day.dateNum}</span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
+                        Join
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialBattleRoomCode(null);
+                        setShowBattleModal(true);
+                      }}
+                      className="px-4 py-2.5 rounded-xl ice-glass border border-sky-400/60 dark:border-sky-400/45 hover:bg-sky-500/15 text-slate-900 dark:text-white font-black text-xs sm:text-sm inline-flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+                    >
+                      <Swords className="w-4 h-4 text-sky-600 dark:text-sky-300" />
+                      <span>Play Me vs My Friend</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
               </>
@@ -5418,7 +5715,7 @@ function AppContent() {
                           ? `Downloading: ${offlineBatchProgress.currentTitle || 'Test paper'} (${offlineBatchProgress.done}/${offlineBatchProgress.total})`
                           : !isOnline
                             ? 'Bina internet ke saved sabhi tests abhi chala sakte hain.'
-                            : 'Ek baar save kar lein — phir bina internet ke sabhi tests 100% work karenge.'}
+                            : 'Auto-download band hai — jis test ko offline save karna ho uspar Download button dabayein.'}
                       </p>
                       {offlineBatchProgress.active && offlineBatchProgress.total > 0 && (
                         <div className="mt-2 h-1.5 w-full max-w-md rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -5549,7 +5846,7 @@ function AppContent() {
                             {folder.name}
                           </h4>
                           <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 line-clamp-2">
-                            {folder.description || 'Vs Tests Series'}
+                            {sanitizeStudentVisibleText(folder.description)}
                           </p>
                         </div>
 
@@ -7173,7 +7470,7 @@ function AppContent() {
                   </strong>
                 </li>
                 <li>
-                  Completing this test automatically increases your 🔥 Daily Study Streak!
+                  You can also challenge your friend on this test anytime in ⚔️ Me vs My Friend!
                 </li>
               </ul>
             </div>
@@ -7348,7 +7645,7 @@ function AppContent() {
       {/* =====================================================================
           MODAL 7: WELCOME TELEGRAM POPUP ("More Test for Telegram")
          ===================================================================== */}
-      {showTelegramWelcomeModal && !activeRunningTest && (
+      {showTelegramWelcomeModal && !activeRunningTest && !showBattleModal && (
         <div
           onClick={() => setShowTelegramWelcomeModal(false)}
           className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
@@ -7409,6 +7706,49 @@ function AppContent() {
           </div>
         </div>
       )}
+
+      {/* "Me vs My Friend" — 1v1 Live NEET Quiz Battle Modal (Transparent Ice-Glass) */}
+      <LiveQuizBattleModal
+        isOpen={showBattleModal}
+        onClose={() => {
+          setShowBattleModal(false);
+          setInitialBattleRoomCode(null);
+          if (
+            window.location.pathname.startsWith('/battle/') ||
+            window.location.search.includes('battle=') ||
+            window.location.search.includes('room=') ||
+            window.location.hash.includes('battle=')
+          ) {
+            window.history.replaceState({}, '', '/');
+          }
+        }}
+        onClearInitialRoomCode={() => setInitialBattleRoomCode(null)}
+        studentName={currentStudent?.fullName || 'NEET Aspirant'}
+        studentBatch={currentStudent?.targetBatch || 'NEET 2027 · Vs Target Batch'}
+        initialRoomCode={initialBattleRoomCode}
+        tests={tests}
+        folders={folders}
+        seedQuestions={Object.values(BUILT_IN_COMPANION_QUESTIONS).flat()}
+        onStatsUpdated={(updatedStats) => setBattleStats(updatedStats)}
+        onSyncMistakes={(newItems) => {
+          setMistakeNotebook((prev) => {
+            const map = new Map<string, MistakeNotebookItem>();
+            for (const item of prev) {
+              if (item && item.uid) map.set(item.uid, item);
+            }
+            for (const rawNew of newItems) {
+              if (rawNew && rawNew.uid) {
+                map.set(rawNew.uid, healMistakeNotebookItem(rawNew));
+              }
+            }
+            const merged = Array.from(map.values()).sort(
+              (a, b) => (b.savedAt || 0) - (a.savedAt || 0)
+            );
+            persistMistakeNotebookEverywhere(merged);
+            return merged;
+          });
+        }}
+      />
 
       {/* Floating Offline Connectivity Indicator Banner */}
       {!isOnline && (

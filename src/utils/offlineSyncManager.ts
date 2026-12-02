@@ -2,9 +2,33 @@ import { CbtTestMeta, TestAttempt } from '../types';
 import { ensurePersistent5GBVaultQuota, getAllVaultHtmlIds } from './permanentTestVault';
 import { isUsingStaticStore } from '../firebase';
 
-export const OFFLINE_PAPERS_CACHE_NAME = 'vs-test-papers-offline-v1';
+export const OFFLINE_PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const OFFLINE_ATTEMPT_QUEUE_KEY = 'vs_neet_offline_attempt_queue_v1';
 const OFFLINE_UNAVAILABLE_IDS_KEY = 'vs_neet_offline_unavailable_ids_v1';
+
+export function isPoisonedOrErrorHtml(html: string | null | undefined): boolean {
+  if (!html || typeof html !== 'string') return false;
+  const trimmed = html.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed.includes('Your application failed to start') ||
+    trimmed.includes('There was an error during the build process') ||
+    trimmed.includes('VS_CBT_HTML_NOT_FOUND') ||
+    trimmed.includes('<div id="root"></div>')
+  ) {
+    return true;
+  }
+  if (
+    trimmed.length < 8000 &&
+    (trimmed.includes('Cannot GET /') ||
+      trimmed.includes('502 Bad Gateway') ||
+      trimmed.includes('503 Service Unavailable') ||
+      trimmed.includes('504 Gateway Timeout'))
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export interface QueuedOfflineAttempt {
   attempt: Omit<TestAttempt, 'id'> & { id?: string };
@@ -83,8 +107,12 @@ export async function readCachedTestHtmlFromSwCache(testId: string): Promise<str
         (await cache.match(fullUrl, { ignoreSearch: true }));
       if (match && match.ok) {
         const text = await match.text();
-        if (text && text.trim().length > 200 && !text.includes('VS_CBT_HTML_NOT_FOUND')) {
+        if (text && text.trim().length > 200 && !isPoisonedOrErrorHtml(text)) {
           return text;
+        }
+        if (isPoisonedOrErrorHtml(text)) {
+          await cache.delete(fullUrl).catch(() => {});
+          await cache.delete(path).catch(() => {});
         }
       }
     }
@@ -125,7 +153,7 @@ export async function getCachedOfflineTestIds(tests: CbtTestMeta[]): Promise<Set
         }
       }
 
-      const appCache = await caches.open('vs-test-app-v14');
+      const appCache = await caches.open('vs-test-app-v19');
       const prayasCached = Boolean(
         (await appCache.match('/assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html')) ||
           (await caches.match('/assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html')) ||
@@ -244,7 +272,7 @@ export async function downloadSingleTestOffline(
     }
 
     const htmlText = await paperRes.text();
-    if (!htmlText || htmlText.trim().length < 250 || htmlText.includes('VS_CBT_HTML_NOT_FOUND')) {
+    if (!htmlText || htmlText.trim().length < 250 || isPoisonedOrErrorHtml(htmlText)) {
       markTestUnavailableThisSession(test.id);
       return { ok: false, cached: false, skippedUnavailable: true };
     }
@@ -253,6 +281,7 @@ export async function downloadSingleTestOffline(
     const storedHeaders = new Headers({
       'Content-Type': 'text/html; charset=utf-8',
       'X-VS-Offline-Inline': '1',
+      'X-VS-Paper-Version': String(versionTag),
       'X-VS-Offline-Cached-At': String(Date.now()),
     });
     const makeStoredResponse = () => new Response(htmlText, { status: 200, headers: storedHeaders });

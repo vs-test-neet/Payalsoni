@@ -1,6 +1,22 @@
-const APP_CACHE_NAME = 'vs-test-app-v14';
-const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v1';
+const APP_CACHE_NAME = 'vs-test-app-v24';
+const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const VALID_CACHES = [APP_CACHE_NAME, PAPERS_CACHE_NAME];
+
+async function isPoisonedErrorResponse(res) {
+  try {
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('html')) return false;
+    const text = await res.clone().text();
+    return (
+      text.includes('Your application failed to start') ||
+      text.includes('error during the build process') ||
+      text.includes('VS_CBT_HTML_NOT_FOUND') ||
+      (text.length < 4000 && text.includes('Cannot GET /'))
+    );
+  } catch {
+    return false;
+  }
+}
 
 const PRECACHE_URLS = [
   '/',
@@ -14,7 +30,6 @@ const PRECACHE_URLS = [
   '/favicon.png',
   '/assets/aistudio/Screenshot_2026-11-11-14-19-47-09_40deb401b9ffe8e1df2f1cc5ba480b12_d6e28b87.jpg',
   '/assets/aistudio/Screenshot_2026-11-11-14-19-47-09_40deb401b9ffe8e1df2f1cc5ba480b12_d6e28b87.jpg?v=3',
-  '/assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html',
 ];
 
 self.addEventListener('install', (event) => {
@@ -78,20 +93,36 @@ self.addEventListener('fetch', (event) => {
   if (method !== 'GET' && method !== 'HEAD') return;
   const url = new URL(event.request.url);
 
-  // Never intercept Server-Sent Events stream
-  if (url.pathname === '/api/store/stream') {
+  // Never intercept Server-Sent Events streams or Live 1v1 Battle APIs
+  if (url.pathname === '/api/store/stream' || url.pathname.startsWith('/api/battle/')) {
     return;
   }
 
   // 1. Test papers, HTML, questions JSON, PDFs, and question images (/qimg):
-  //    Cache-first + background refresh (for GET), and instant cached 200 OK for HEAD so offline iframes NEVER abort!
+  //    Cache-first + version validation (for GET), and network-first/cached fallback for HEAD.
   if (isTestPaperOrAssetPath(url.pathname)) {
     const canonicalPathKey = url.origin + url.pathname;
     const isExplicitOfflineInline = url.searchParams.get('offline') === '1';
+    const isSkipHtml =
+      url.searchParams.get('skipHtml') === '1' || url.searchParams.get('skipHtml') === 'true';
+    const isPaperHtml =
+      url.pathname.endsWith('/paper.html') || url.pathname.startsWith('/static-store/paper/');
+    const reqPaperVer = url.searchParams.get('v') || '';
 
     if (method === 'HEAD') {
       event.respondWith(
         caches.open(PAPERS_CACHE_NAME).then(async (cache) => {
+          // Online: prefer live server HEAD so 404/updates are always accurate; offline: serve cached 200 OK
+          if (navigator.onLine !== false) {
+            try {
+              const liveHead = await fetch(event.request);
+              if (liveHead && liveHead.status !== 503) {
+                return liveHead;
+              }
+            } catch {
+              // fall through to cache
+            }
+          }
           const cached =
             (await cache.match(canonicalPathKey)) ||
             (await cache.match(event.request.url, { ignoreSearch: true })) ||
@@ -105,11 +136,7 @@ self.addEventListener('fetch', (event) => {
               },
             });
           }
-          try {
-            return await fetch(event.request);
-          } catch {
-            return new Response(null, { status: 503 });
-          }
+          return new Response(null, { status: 503 });
         })
       );
       return;
@@ -117,28 +144,37 @@ self.addEventListener('fetch', (event) => {
 
     event.respondWith(
       caches.open(PAPERS_CACHE_NAME).then(async (cache) => {
-        const isPaperHtml = url.pathname.endsWith('/paper.html') || url.pathname.startsWith('/static-store/paper/');
-        const cacheKey = url.search.includes('skipHtml=1')
-          ? canonicalPathKey + '?skipHtml=1'
-          : canonicalPathKey;
+        const cacheKey = isSkipHtml ? canonicalPathKey + '?skipHtml=1' : canonicalPathKey;
 
         if (!isExplicitOfflineInline) {
-          const cachedMatch =
-            (await cache.match(cacheKey)) ||
-            (await cache.match(event.request)) ||
-            (await cache.match(event.request, { ignoreSearch: true }));
+          // Never cross-match ?skipHtml=1 JSON against full /api/store/test/:id JSON requests
+          let cachedMatch = (await cache.match(cacheKey)) || (await cache.match(event.request));
+          if (!cachedMatch && isPaperHtml) {
+            cachedMatch = await cache.match(event.request, { ignoreSearch: true });
+          }
+
           if (cachedMatch) {
-            // Serve cached test paper instantly in 0ms without saturating mobile RAM/bandwidth by re-downloading 10-12MB in parallel!
-            if (!isPaperHtml && navigator.onLine !== false) {
-              fetch(event.request)
-                .then((fresh) => {
-                  if (fresh && fresh.status === 200) {
-                    cache.put(cacheKey, fresh).catch(() => {});
-                  }
-                })
-                .catch(() => {});
+            const cachedPaperVer = cachedMatch.headers.get('x-vs-paper-version') || '';
+            const isVersionStale =
+              isPaperHtml &&
+              navigator.onLine !== false &&
+              Boolean(reqPaperVer) &&
+              Boolean(cachedPaperVer) &&
+              cachedPaperVer !== reqPaperVer;
+
+            if (!isVersionStale) {
+              // Serve cached test paper instantly in 0ms without saturating mobile RAM/bandwidth by re-downloading 10-12MB in parallel!
+              if (!isPaperHtml && navigator.onLine !== false) {
+                fetch(event.request)
+                  .then((fresh) => {
+                    if (fresh && fresh.status === 200) {
+                      cache.put(cacheKey, fresh).catch(() => {});
+                    }
+                  })
+                  .catch(() => {});
+              }
+              return cachedMatch;
             }
-            return cachedMatch;
           }
         }
 
@@ -153,20 +189,26 @@ self.addEventListener('fetch', (event) => {
               ct.includes('pdf') ||
               ct.includes('octet-stream')
             ) {
-              // Single clone ONLY (saves 50%+ RAM on 10-12.5MB papers) under canonical path key
-              const singleClone = response.clone();
-              cache.put(cacheKey, singleClone).catch(() => {});
+              // Never cache a SPA index.html fallback or proxy startup error page under a paper.html key
+              const isExpressPaper = response.headers.get('x-vs-express-store') === '1';
+              if (!isPaperHtml || isExpressPaper || url.pathname.startsWith('/static-store/paper/')) {
+                const poisoned = await isPoisonedErrorResponse(response);
+                if (!poisoned) {
+                  const singleClone = response.clone();
+                  cache.put(cacheKey, singleClone).catch(() => {});
+                }
+              }
             }
           }
           return response;
         } catch {
           const fallbackAny =
-            (await cache.match(canonicalPathKey)) ||
-            (await cache.match(event.request, { ignoreSearch: true })) ||
-            (await caches.match(event.request, { ignoreSearch: true }));
+            (await cache.match(cacheKey)) ||
+            (isPaperHtml ? await cache.match(event.request, { ignoreSearch: true }) : null) ||
+            (await caches.match(cacheKey));
           if (fallbackAny) return fallbackAny;
 
-          if (url.search.includes('skipHtml=1') || url.pathname.endsWith('.json')) {
+          if (isSkipHtml || url.pathname.endsWith('.json')) {
             return new Response(JSON.stringify({ offline: true, questions: [] }), {
               status: 503,
               headers: { 'Content-Type': 'application/json' },
@@ -192,7 +234,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.open(APP_CACHE_NAME).then(async (cache) => {
         try {
-          const response = await fetch(event.request);
+          const response = await fetch(event.request, { cache: 'no-store' });
           if (response && response.status === 200) {
             if (!url.search.includes('sinceVersion=')) {
               cache.put(canonicalKey, response.clone()).catch(() => {});
@@ -208,7 +250,10 @@ self.addEventListener('fetch', (event) => {
           if (staticBoot) return staticBoot;
           return new Response(JSON.stringify({ unchanged: true, offline: true }), {
             status: 200,
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-VS-Offline-Fallback': '1',
+            },
           });
         }
       })
@@ -243,17 +288,24 @@ self.addEventListener('fetch', (event) => {
   //    Network-first with full Cache Storage fallback so refreshing or opening the app offline always works!
   event.respondWith(
     fetch(event.request)
-      .then((response) => {
+      .then(async (response) => {
         if (response && response.status === 200 && (response.type === 'basic' || response.type === 'cors')) {
-          const isRootShell = url.pathname === '/' || url.pathname === '/index.html';
-          const responseClone = response.clone();
-          const rootClone = isRootShell ? response.clone() : null;
-          const indexClone = isRootShell ? response.clone() : null;
-          caches.open(APP_CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseClone).catch(() => {});
-            if (rootClone) cache.put(url.origin + '/', rootClone).catch(() => {});
-            if (indexClone) cache.put(url.origin + '/index.html', indexClone).catch(() => {});
-          });
+          const isBattleInviteNav =
+            url.pathname.startsWith('/battle/') ||
+            url.searchParams.has('battle') ||
+            url.searchParams.has('room');
+          const poisoned = await isPoisonedErrorResponse(response);
+          if (!poisoned && !isBattleInviteNav) {
+            const isRootShell = url.pathname === '/' || url.pathname === '/index.html';
+            const responseClone = response.clone();
+            const rootClone = isRootShell ? response.clone() : null;
+            const indexClone = isRootShell ? response.clone() : null;
+            caches.open(APP_CACHE_NAME).then((cache) => {
+              cache.put(event.request, responseClone).catch(() => {});
+              if (rootClone) cache.put(url.origin + '/', rootClone).catch(() => {});
+              if (indexClone) cache.put(url.origin + '/index.html', indexClone).catch(() => {});
+            });
+          }
         }
         return response;
       })

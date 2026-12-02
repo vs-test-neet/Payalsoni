@@ -43,7 +43,16 @@ import {
 } from '../utils/htmlTestParser';
 import { generateQuestionPaperPdfWithWatermark } from '../utils/questionPaperPdfGenerator';
 import { isUsingStaticStore, loadTestBundleFromFirestore } from '../firebase';
-import { readCachedTestHtmlFromSwCache } from '../utils/offlineSyncManager';
+import { isPoisonedOrErrorHtml, readCachedTestHtmlFromSwCache } from '../utils/offlineSyncManager';
+import {
+  downloadDriveFileBlob,
+  ensureSubfolderInVsStorage,
+  isDriveConnected,
+  listAllDriveTestFiles,
+  setDriveFilePublicReader,
+  signInWithGoogleDrive,
+  uploadFileToGoogleDrive,
+} from '../utils/googleDriveStorage';
 import { HeartCelebrationCanvas } from './HeartCelebrationCanvas';
 
 interface CbtExamRunnerProps {
@@ -291,8 +300,13 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
 
   const [localFallbackHtml, setLocalFallbackHtml] = useState<string>('');
   const [serverStreamFailed, setServerStreamFailed] = useState<boolean>(false);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
   const [isLoadingFallbackHtml, setIsLoadingFallbackHtml] = useState<boolean>(false);
   const [missingPaperNotice, setMissingPaperNotice] = useState<boolean>(false);
+  const [quickFixBusy, setQuickFixBusy] = useState<boolean>(false);
+  const [quickFixMessage, setQuickFixMessage] = useState<string>('');
+  const quickFixFileInputRef = useRef<HTMLInputElement>(null);
+  const autoHealedToDriveRef = useRef<boolean>(false);
   const activeRawHtml = localFallbackHtml || rawHtmlContent;
 
   const [exactHtmlMode, setExactHtmlMode] = useState<boolean>(() =>
@@ -1815,11 +1829,12 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     }
     if (!testMeta.id) return '';
     const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+    const retryParam = retryNonce > 0 ? `&r=${retryNonce}` : '';
     if (isUsingStaticStore()) {
-      return `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}`;
+      return `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}${retryParam}`;
     }
-    return `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}`;
-  }, [exactHtmlMode, isSubmitted, useServerHtmlStream, serverStreamFailed, activeRawHtml, testMeta.id, paperVersionTag]);
+    return `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}${retryParam}`;
+  }, [exactHtmlMode, isSubmitted, useServerHtmlStream, serverStreamFailed, activeRawHtml, testMeta.id, paperVersionTag, retryNonce]);
 
   const [verifiedStreamUrl, setVerifiedStreamUrl] = useState<string>('');
 
@@ -1850,12 +1865,101 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     setIsLoadingFallbackHtml(true);
     setServerStreamFailed(true);
     try {
-      // 1. Check Service Worker Cache Storage directly first (works 100% offline in ~5ms even if iframe stream errored!)
+      // 1. If online, try alternate & fresh paper endpoints in case of transient stream hiccup or host mode drift
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        const safeId = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+        const altPaperUrls = isUsingStaticStore()
+          ? [
+              `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}&fresh=${Date.now()}`,
+            ]
+          : [
+              `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${paperVersionTag}&fresh=${Date.now()}`,
+              `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${paperVersionTag}`,
+            ];
+        for (const altUrl of altPaperUrls) {
+          try {
+            const ctrl = new AbortController();
+            const tm = window.setTimeout(() => ctrl.abort(), 16000);
+            const altRes = await fetch(altUrl, { cache: 'no-store', signal: ctrl.signal });
+            window.clearTimeout(tm);
+            const altCt = (altRes.headers.get('content-type') || '').toLowerCase();
+            if (altRes.ok && altCt.includes('html')) {
+              const altHtml = await altRes.text();
+              if (
+                altHtml &&
+                altHtml.trim().length > 250 &&
+                !isPoisonedOrErrorHtml(altHtml)
+              ) {
+                setMissingPaperNotice(false);
+                setLocalFallbackHtml(altHtml);
+                return;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      // 2. If Admin session has cloud storage connected in this browser, fetch directly & ensure public student access
+      if (testMeta.driveFileId && isDriveConnected()) {
+        try {
+          void setDriveFilePublicReader(testMeta.driveFileId).catch(() => {});
+          const driveBlob = await downloadDriveFileBlob(testMeta.driveFileId);
+          const driveHtml = await driveBlob.text();
+          if (driveHtml && driveHtml.trim().length > 200 && !isPoisonedOrErrorHtml(driveHtml)) {
+            setMissingPaperNotice(false);
+            setLocalFallbackHtml(driveHtml);
+            return;
+          }
+        } catch {
+          // fall through to cache/Firestore
+        }
+      }
+      const tryBackgroundHealToDrive = (recoveredHtml: string) => {
+        if (
+          autoHealedToDriveRef.current ||
+          testMeta.hasPlayablePaper !== false ||
+          testMeta.driveFileId ||
+          !isDriveConnected() ||
+          recoveredHtml.trim().length < 250
+        ) {
+          return;
+        }
+        autoHealedToDriveRef.current = true;
+        void (async () => {
+          try {
+            const folder = await ensureSubfolderInVsStorage(
+              testMeta.folderName || 'General Tests'
+            );
+            const blob = new Blob([recoveredHtml], { type: 'text/html' });
+            const uploaded = await uploadFileToGoogleDrive(blob, {
+              fileName: `${testMeta.id}_${testMeta.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 60)}.html`,
+              mimeType: 'text/html',
+              folderId: folder.id,
+              makePublic: true,
+            });
+            await fetch(`/api/store/test/${encodeURIComponent(testMeta.id)}/drive-link`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                driveFileId: uploaded.id,
+                driveFileName: uploaded.name,
+                driveFileSize: uploaded.size || blob.size,
+                storageSource: 'google-drive',
+              }),
+            });
+          } catch {
+            // non-fatal background heal
+          }
+        })();
+      };
+      // 3. Check Service Worker Cache Storage directly (works 100% offline in ~5ms even if iframe stream errored!)
       try {
         const swCachedHtml = await readCachedTestHtmlFromSwCache(testMeta.id);
-        if (swCachedHtml && swCachedHtml.trim().length > 200) {
+        if (swCachedHtml && swCachedHtml.trim().length > 200 && !isPoisonedOrErrorHtml(swCachedHtml)) {
           setMissingPaperNotice(false);
           setLocalFallbackHtml(swCachedHtml);
+          tryBackgroundHealToDrive(swCachedHtml);
           return;
         }
       } catch {
@@ -1863,14 +1967,21 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
       }
       try {
         const bundle = await loadTestBundleFromFirestore(testMeta.id);
-        if (bundle.rawHtml && bundle.rawHtml.trim().length > 20) {
+        if (
+          bundle.rawHtml &&
+          bundle.rawHtml.trim().length > 20 &&
+          !isPoisonedOrErrorHtml(bundle.rawHtml)
+        ) {
           setMissingPaperNotice(false);
           setLocalFallbackHtml(bundle.rawHtml);
+          tryBackgroundHealToDrive(bundle.rawHtml);
           return;
         }
         if (hasRealPlayableQuestions(bundle.questions)) {
+          const builtHtml = buildStandaloneCbtHtmlFromQuestions(testMeta, bundle.questions);
           setMissingPaperNotice(false);
-          setLocalFallbackHtml(buildStandaloneCbtHtmlFromQuestions(testMeta, bundle.questions));
+          setLocalFallbackHtml(builtHtml);
+          tryBackgroundHealToDrive(builtHtml);
           return;
         }
       } catch {
@@ -1907,7 +2018,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     } finally {
       setIsLoadingFallbackHtml(false);
     }
-  }, [testMeta, questions, hasRealPlayableQuestions]);
+  }, [testMeta, questions, hasRealPlayableQuestions, paperVersionTag]);
 
   // Mount the direct paper stream URL in 0ms (NO redundant HEAD/GET pre-flight delay!).
   // When offline and already saved in Cache Storage, hydrate directly from Cache Storage if SW isn't controlling yet.
@@ -1940,8 +2051,8 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     setVerifiedStreamUrl(serverHtmlPaperUrl);
   }, [serverHtmlPaperUrl, testMeta.id]);
 
-  // Safety guard: if a brand-new Firestore test isn't in static /static-store/paper/ yet, auto-load from Cache/Vault/Firestore.
-  // Uses a generous 6.5s timeout so large 9-12.5MB papers downloading on mobile are NEVER aborted mid-stream!
+  // Safety guard: if a brand-new test isn't available at verifiedStreamUrl, auto-load from alternate endpoint/Cache/Vault/Firestore.
+  // Uses a generous 10s online timeout so large 15-20MB papers downloading on slow 4G are NEVER aborted mid-stream!
   useEffect(() => {
     if (!verifiedStreamUrl || htmlBridgeReady || !exactHtmlMode || isSubmitted || isLoadingFallbackHtml) return;
     let cancelled = false;
@@ -1952,17 +2063,20 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         void triggerLocalHtmlFallback();
         return;
       }
-      void fetch(verifiedStreamUrl, { method: 'HEAD', cache: 'default' })
+      void fetch(verifiedStreamUrl, { method: 'HEAD', cache: 'no-store' })
         .then((res) => {
           const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (!cancelled && (!res.ok || !ct.includes('html'))) {
+          if (!cancelled && (res.status === 404 || (!res.ok && res.status !== 503) || !ct.includes('html'))) {
             void triggerLocalHtmlFallback();
           }
         })
         .catch(() => {
-          if (!cancelled) void triggerLocalHtmlFallback();
+          // Do not abort an actively streaming large iframe on a transient HEAD network glitch unless offline
+          if (!cancelled && typeof navigator !== 'undefined' && !navigator.onLine) {
+            void triggerLocalHtmlFallback();
+          }
         });
-    }, isOfflineNow ? 2600 : 6500);
+    }, isOfflineNow ? 2600 : 10000);
     return () => {
       cancelled = true;
       window.clearTimeout(guardTimer);
@@ -1973,7 +2087,8 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
   // Handles ANY partial, legacy, or full HTML structure safely without blocking alert/open or stale storage.
   const effectiveHtmlDoc = useMemo(() => {
     if (!exactHtmlMode || isSubmitted || serverHtmlPaperUrl) return '';
-    const trimmedRaw = (activeRawHtml || '').trim();
+    const rawTrimmed = (activeRawHtml || '').trim();
+    const trimmedRaw = isPoisonedOrErrorHtml(rawTrimmed) ? '' : rawTrimmed;
 
     // If this HTML was already patched by server /paper.html (e.g. read from Offline Cache Storage),
     // return it directly! Re-patching would double-inject `__vsHook` and cause a fatal JS SyntaxError (white screen).
@@ -1990,7 +2105,9 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         ? trimmedRaw
         : isLoadingFallbackHtml
           ? ''
-          : buildStandaloneCbtHtmlFromQuestions(testMeta, questions);
+          : hasRealPlayableQuestions(questions)
+            ? buildStandaloneCbtHtmlFromQuestions(testMeta, questions)
+            : '';
 
     if (!sourceHtml) return '';
 
@@ -2236,38 +2353,64 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
 
     var posted = false;
 
+    function normalizeOptionValue(v) {
+      if (v === undefined || v === null || v === '') return '';
+      var s = String(v).trim().toUpperCase();
+      if (s === 'A') return '1';
+      if (s === 'B') return '2';
+      if (s === 'C') return '3';
+      if (s === 'D') return '4';
+      var d = s.replace(/[^1-4]/g, '');
+      return d ? d.charAt(0) : s;
+    }
+
     // Handler for modern uploaded HTML tests (triggered when renderAnalysisDashboard computes res)
     window.__vsOnHtmlAnalysisResult = function(res) {
       try {
-        if (!res || typeof res !== 'object' || res.isPractice === true) return;
+        if (!res || typeof res !== 'object') return;
         var items = Array.isArray(res.items) ? res.items : [];
         var zeroIndexedAnswers = {};
         var extractedMistakes = [];
+        var fallbackQArr = (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS))
+          ? QUESTIONS
+          : ((typeof DATA !== 'undefined' && Array.isArray(DATA)) ? DATA : null);
         for (var i = 0; i < items.length; i++) {
           var it = items[i];
           if (!it) continue;
           var qIdx = (typeof it.qNum === 'number' && it.qNum >= 1) ? it.qNum - 1 : i;
+          var rawQ = (fallbackQArr && fallbackQArr[qIdx]) ? fallbackQArr[qIdx] : {};
           if (it.userAns !== undefined && it.userAns !== null && String(it.userAns) !== '') {
-            zeroIndexedAnswers[qIdx] = String(it.userAns);
+            zeroIndexedAnswers[qIdx] = normalizeOptionValue(it.userAns);
           }
-          var isWrong = it.status === 'incorrect';
+          var isWrong = it.status === 'incorrect' || it.status === 'wrong';
           var isMarked = Boolean(it.marked);
           if (isWrong || isMarked) {
             extractedMistakes.push({
-              qNum: it.qNum || (i + 1),
-              subject: it.subject || '',
-              userAns: it.userAns ? String(it.userAns) : '',
-              corrAns: it.corrAns ? String(it.corrAns) : '1',
+              qNum: it.qNum || (qIdx + 1),
+              subject: it.subject || rawQ.subject || rawQ.s || '',
+              userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
+              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img(it.enImg || ''),
-              hiImg: fixBase64Img(it.hiImg || ''),
-              seImg: fixBase64Img(it.seImg || ''),
-              shImg: fixBase64Img(it.shImg || ''),
-              expEn: it.expEn || '',
-              ref: it.ref || ''
+              enImg: fixBase64Img(it.enImg || rawQ.en || rawQ.enImg || ''),
+              hiImg: fixBase64Img(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
+              seImg: fixBase64Img(it.seImg || rawQ.se || rawQ.seImg || ''),
+              shImg: fixBase64Img(it.shImg || rawQ.sh || rawQ.shImg || ''),
+              expEn: it.expEn || rawQ.e || rawQ.exp || '',
+              ref: it.ref || rawQ.r || ''
             });
           }
         }
+
+        // Always sync mistakes immediately (works in both Test Analysis & Practice Analysis)
+        if (extractedMistakes.length > 0) {
+          window.parent.postMessage({
+            type: 'VS_CBT_HTML_MISTAKES',
+            extractedMistakes: extractedMistakes
+          }, '*');
+        }
+
+        if (res.isPractice === true) return;
+
         var summaryStats = {
           score: Number(res.obtained || 0),
           maxMarks: Number(res.maxMarks || (items.length * 4) || 360),
@@ -2278,14 +2421,6 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           totalTimeSpent: Math.max(1, Math.round(Number(res.timeTaken || 60)))
         };
         injectHtmlShareButton(summaryStats);
-
-        // Always sync mistakes immediately (works in both Test Analysis & Practice Analysis)
-        if (extractedMistakes.length > 0) {
-          window.parent.postMessage({
-            type: 'VS_CBT_HTML_MISTAKES',
-            extractedMistakes: extractedMistakes
-          }, '*');
-        }
 
         if (!posted) {
           posted = true;
@@ -2305,6 +2440,19 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
       } catch (err) {}
     };
 
+    if (typeof window.computeResults === 'function') {
+      var origComputeResults = window.computeResults;
+      window.computeResults = function() {
+        var r = origComputeResults.apply(this, arguments);
+        try {
+          if (typeof window.__vsOnHtmlAnalysisResult === 'function') {
+            window.__vsOnHtmlAnalysisResult(r);
+          }
+        } catch (e) {}
+        return r;
+      };
+    }
+
     function notifyParentSubmitted() {
       if (posted) return;
       posted = true;
@@ -2312,16 +2460,25 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         var isAiatsTemplate = (typeof state !== 'undefined' && state && state.answers && typeof questions !== 'undefined' && Array.isArray(questions));
         var ansMap = isAiatsTemplate
           ? state.answers
-          : (typeof A !== 'undefined' && A)
-            ? A
-            : (typeof userAnswers !== 'undefined' && userAnswers)
-              ? userAnswers
-              : (typeof answers !== 'undefined' && answers ? answers : {});
+          : (typeof state !== 'undefined' && state && state.answers)
+            ? state.answers
+            : (typeof A !== 'undefined' && A)
+              ? A
+              : (typeof userAnswers !== 'undefined' && userAnswers)
+                ? userAnswers
+                : (typeof answers !== 'undefined' && answers ? answers : {});
+        var markSet = (typeof state !== 'undefined' && state && state.marked)
+          ? state.marked
+          : (typeof M !== 'undefined' && M)
+            ? M
+            : (typeof marked !== 'undefined' && marked ? marked : null);
         var qArr = isAiatsTemplate
           ? questions
           : (typeof DATA !== 'undefined' && Array.isArray(DATA))
             ? DATA
-            : (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS) ? QUESTIONS : null);
+            : (typeof DATA !== 'undefined' && DATA && Array.isArray(DATA.items))
+              ? DATA.items
+              : (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS) ? QUESTIONS : null);
         var totalQ = (typeof N !== 'undefined' && N) ? N : (qArr ? qArr.length : ${questions.length || 90});
         var maxM = (typeof MAX !== 'undefined' && MAX) ? MAX : totalQ * 4;
         var dur = (typeof DURATION !== 'undefined' && DURATION) ? DURATION : ${safeInitialSeconds};
@@ -2334,44 +2491,65 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         var extractedMistakes = [];
         for (var i = 0; i < totalQ; i++) {
           var qObj = qArr && qArr[i] ? qArr[i] : null;
-          var picked = isAiatsTemplate
+          var rawPicked = isAiatsTemplate
             ? (ansMap[i] !== undefined ? Number(ansMap[i]) + 1 : undefined)
-            : (ansMap[i + 1] !== undefined ? ansMap[i + 1] : ansMap[i]);
-          var rightAns = null;
+            : (ansMap[i + 1] !== undefined && ansMap[i] === undefined ? ansMap[i + 1] : (ansMap[i] !== undefined ? ansMap[i] : ansMap[i + 1]));
+          var picked = normalizeOptionValue(rawPicked);
+          var rawRight = null;
           if (isAiatsTemplate && qObj && qObj.correct !== undefined) {
-            rightAns = Number(qObj.correct) + 1;
+            rawRight = Number(qObj.correct) + 1;
           } else if (qObj && qObj.ans !== undefined) {
-            rightAns = qObj.ans;
+            rawRight = qObj.ans;
+          } else if (qObj && qObj.a !== undefined) {
+            rawRight = qObj.a;
+          } else if (qObj && qObj.k !== undefined) {
+            rawRight = qObj.k;
           } else if (typeof ANS !== 'undefined' && Array.isArray(ANS) && ANS[i] !== undefined) {
-            rightAns = ANS[i];
+            rawRight = ANS[i];
           } else if (qObj) {
-            rightAns = qObj.correctAnswer || qObj.correctOption || qObj.answer;
+            rawRight = qObj.correctAnswer || qObj.correctOption || qObj.answer;
           }
-          if (picked !== undefined && picked !== null && String(picked) !== '') {
-            zeroIndexedAnswers[i] = String(picked);
-            if (rightAns !== null && rightAns !== undefined) {
-              if (String(picked) === String(rightAns)) {
+          var rightAns = normalizeOptionValue(rawRight);
+          var isMarked = false;
+          if (markSet) {
+            if (typeof markSet.has === 'function') {
+              isMarked = Boolean(markSet.has(i + 1) || markSet.has(i));
+            } else if (Array.isArray(markSet)) {
+              isMarked = Boolean(markSet[i]);
+            } else if (typeof markSet === 'object') {
+              isMarked = Boolean(markSet[i + 1] || markSet[i]);
+            }
+          }
+          var isWrong = false;
+          if (picked !== '') {
+            zeroIndexedAnswers[i] = picked;
+            if (rightAns !== '') {
+              if (picked === rightAns) {
                 correct++;
               } else {
                 wrong++;
-                extractedMistakes.push({
-                  qNum: i + 1,
-                  subject: (qObj && (qObj.subject || qObj.sub || qObj.sec)) || '',
-                  userAns: String(picked),
-                  corrAns: String(rightAns),
-                  reason: 'wrong',
-                  enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-                  hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
-                  seImg: fixBase64Img((qObj && (qObj.seImg || qObj.solEn)) || ''),
-                  shImg: fixBase64Img((qObj && (qObj.shImg || qObj.solHi)) || ''),
-                  expEn: (qObj && (qObj.expEn || qObj.explanation || qObj.sol || '')) || ''
-                });
+                isWrong = true;
               }
             } else {
               correct++;
             }
           } else {
             blank++;
+          }
+          if (isWrong || isMarked) {
+            extractedMistakes.push({
+              qNum: (qObj && (qObj.q || qObj.n || qObj.id)) || (i + 1),
+              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec)) || '',
+              userAns: picked,
+              corrAns: rightAns || '1',
+              reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
+              enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
+              hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
+              seImg: fixBase64Img((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
+              shImg: fixBase64Img((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
+              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
+              ref: (qObj && (qObj.ref || qObj.r || '')) || ''
+            });
           }
         }
         var score = correct * 4 - wrong;
@@ -2387,6 +2565,13 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           totalTimeSpent: spent
         };
         injectHtmlShareButton(summaryStats);
+
+        if (extractedMistakes.length > 0) {
+          window.parent.postMessage({
+            type: 'VS_CBT_HTML_MISTAKES',
+            extractedMistakes: extractedMistakes
+          }, '*');
+        }
 
         window.parent.postMessage({
           type: 'VS_CBT_HTML_SUBMIT',
@@ -2531,6 +2716,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     (rawExtracted: unknown, cleanedAns: Record<number, string>) => {
       if (!onSyncMistakesAndBookmarks) return;
       const htmlMistakes: MistakeNotebookItem[] = [];
+      const safeTestId = String(testMeta.id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
 
       if (Array.isArray(rawExtracted) && rawExtracted.length > 0) {
         rawExtracted.forEach((rawIt: Record<string, any>, mIdx: number) => {
@@ -2545,24 +2731,25 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           const userAns = rawIt.userAns
             ? normalizeOptCode(rawIt.userAns, String(rawIt.userAns))
             : cleanedAns[qIdx] || '';
-          const enImg =
-            typeof rawIt.enImg === 'string' && rawIt.enImg.startsWith('data:image/')
-              ? rawIt.enImg
-              : fallbackQ?.imageEn;
-          const hiImg =
-            typeof rawIt.hiImg === 'string' && rawIt.hiImg.startsWith('data:image/')
-              ? rawIt.hiImg
-              : fallbackQ?.imageHi;
-          const seImg =
-            typeof rawIt.seImg === 'string' && rawIt.seImg.startsWith('data:image/')
-              ? rawIt.seImg
+
+          const rawEnImg = ensureImageDataUrl(String(rawIt.enImg || '')) || fallbackQ?.imageEn || '';
+          const rawHiImg = ensureImageDataUrl(String(rawIt.hiImg || '')) || fallbackQ?.imageHi || '';
+          const fallbackQimgHi =
+            safeTestId && safeTestId !== 'mistake_retest_session'
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi`
               : '';
-          const shImg =
-            typeof rawIt.shImg === 'string' && rawIt.shImg.startsWith('data:image/')
-              ? rawIt.shImg
+          const fallbackQimgEn =
+            safeTestId && safeTestId !== 'mistake_retest_session'
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en`
               : '';
+
+          const hiImg = rawHiImg || rawEnImg || fallbackQimgHi;
+          const enImg = rawEnImg || rawHiImg || fallbackQimgEn;
+          const seImg = ensureImageDataUrl(String(rawIt.seImg || ''));
+          const shImg = ensureImageDataUrl(String(rawIt.shImg || ''));
           const expText = String(rawIt.expEn || rawIt.ref || '').trim();
-          const hasDiagram = Boolean(enImg || hiImg);
+          const hasDiagram = Boolean(hiImg || enImg);
+          const uniqueImgUrls = Array.from(new Set([hiImg, enImg].filter(Boolean)));
 
           const questionForNotebook: CbtQuestion = {
             ...(fallbackQ || {
@@ -2588,13 +2775,15 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             questionEn: hasDiagram
               ? `Question #${qNum} (${rawIt.subject || testMeta.subject || 'NEET'})`
               : fallbackQ?.questionEn || `Question #${qNum}`,
-            imageHi: hiImg || enImg || fallbackQ?.imageHi,
-            imageEn: enImg || hiImg || fallbackQ?.imageEn,
-            imageUrl: hiImg || enImg || fallbackQ?.imageUrl,
+            hasImage: hasDiagram,
+            imageHi: hiImg || undefined,
+            imageEn: enImg || undefined,
+            imageUrl: hiImg || enImg || fallbackQ?.imageUrl || null,
+            imageUrls: uniqueImgUrls.length > 0 ? uniqueImgUrls : undefined,
             correctAnswer: corrAns,
             explanation: {
-              hi: shImg || expText || fallbackQ?.explanation?.hi || '',
-              en: seImg || expText || fallbackQ?.explanation?.en || '',
+              hi: shImg || seImg || expText || fallbackQ?.explanation?.hi || '',
+              en: seImg || shImg || expText || fallbackQ?.explanation?.en || '',
             },
           };
 
@@ -2610,7 +2799,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             savedAt: Date.now(),
           });
         });
-      } else if (questions.length > 0) {
+      } else if (questions.length > 0 && hasRealPlayableQuestions(questions)) {
         questions.forEach((q, idx) => {
           const picked = cleanedAns[idx];
           if (picked) {
@@ -2636,7 +2825,15 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         onSyncMistakesAndBookmarks(htmlMistakes);
       }
     },
-    [onSyncMistakesAndBookmarks, questions, normalizeOptCode, testMeta.id, testMeta.title, testMeta.subject]
+    [
+      onSyncMistakesAndBookmarks,
+      questions,
+      hasRealPlayableQuestions,
+      normalizeOptCode,
+      testMeta.id,
+      testMeta.title,
+      testMeta.subject,
+    ]
   );
 
   useEffect(() => {
@@ -2874,45 +3071,39 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             </button>
           </div>
         )}
-        {htmlResultOverride && (
-          <div className="fixed bottom-4 right-4 z-[65] flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={isGeneratingQuestionPdf}
-              onClick={() => handleDownloadQuestionPaperPdf(htmlResultOverride)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 via-sky-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold shadow-xl border border-white/30 cursor-pointer transition"
-            >
-              {isGeneratingQuestionPdf ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <FileDown className="w-4 h-4" />
-              )}
-              <span>Download Question PDF (VS)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleShareResult('open_modal', htmlResultOverride)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white text-xs sm:text-sm font-extrabold shadow-xl border border-white/30 cursor-pointer transition"
-            >
-              <Share2 className="w-4 h-4" />
-              <span>Share Scorecard</span>
-            </button>
-          </div>
-        )}
         {(activeIframeSrc || activeIframeSrcDoc) && (
           <iframe
             key={activeIframeSrc || 'srcdoc-paper'}
             src={activeIframeSrc}
             srcDoc={activeIframeSrcDoc}
             onLoad={(ev) => {
-              // Avoid revealing an iframe that only loaded a 404/503 fallback trigger stub
+              // Avoid revealing an iframe that only loaded a 404/503 fallback stub or the parent React SPA index.html
               try {
-                const bodyText = ev.currentTarget?.contentDocument?.body?.innerText || '';
+                const doc = ev.currentTarget?.contentDocument;
+                const bodyText = doc?.body?.innerText || '';
                 if (
                   bodyText.includes('Test paper loading fallback') ||
-                  bodyText.includes('Checking saved test on device')
+                  bodyText.includes('Checking saved test on device') ||
+                  bodyText.includes('Your application failed to start') ||
+                  bodyText.includes('error during the build process') ||
+                  bodyText.includes('502 Bad Gateway') ||
+                  bodyText.includes('503 Service Unavailable') ||
+                  bodyText.includes('504 Gateway Timeout') ||
+                  bodyText.includes('Sign in - Google Accounts') ||
+                  (bodyText.length < 4000 && bodyText.includes('Cannot GET /'))
                 ) {
+                  if (serverHtmlPaperUrl) {
+                    void triggerLocalHtmlFallback();
+                  } else {
+                    setMissingPaperNotice(true);
+                    setExactHtmlMode(false);
+                  }
+                  return;
+                }
+                if (doc?.getElementById('root') && !doc.getElementById('vsPortalBackBtn')) {
+                  if (serverHtmlPaperUrl) {
+                    void triggerLocalHtmlFallback();
+                  }
                   return;
                 }
               } catch {
@@ -2939,8 +3130,145 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
 
   if (missingPaperNotice && !isSubmitted) {
     const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+    const handleQuickUploadHtmlToDrive = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+      const file = ev.target.files?.[0];
+      ev.target.value = '';
+      if (!file || quickFixBusy) return;
+      setQuickFixBusy(true);
+      setQuickFixMessage('Uploading test paper...');
+      try {
+        if (!isDriveConnected()) {
+          await signInWithGoogleDrive();
+        }
+        const folder = await ensureSubfolderInVsStorage(testMeta.folderName || 'General Tests');
+        const uploaded = await uploadFileToGoogleDrive(file, {
+          fileName: `${testMeta.id}_${file.name}`,
+          mimeType: 'text/html',
+          folderId: folder.id,
+          existingFileId: testMeta.driveFileId,
+          makePublic: true,
+        });
+        await fetch(`/api/store/test/${encodeURIComponent(testMeta.id)}/drive-link`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            driveFileId: uploaded.id,
+            driveFileName: uploaded.name,
+            driveFileSize: uploaded.size || file.size,
+            storageSource: 'google-drive',
+          }),
+        });
+        const uploadedText = await file.text();
+        setQuickFixMessage('Paper uploaded! Opening test...');
+        setMissingPaperNotice(false);
+        setServerStreamFailed(true);
+        setHtmlBridgeReady(false);
+        setLocalFallbackHtml(uploadedText);
+        setExactHtmlMode(true);
+      } catch (err) {
+        setQuickFixMessage(
+          err instanceof Error ? err.message : 'Upload failed. Please try again.'
+        );
+      } finally {
+        setQuickFixBusy(false);
+      }
+    };
+
+    const handleQuickAutoFindInDrive = async () => {
+      if (quickFixBusy) return;
+      setQuickFixBusy(true);
+      setQuickFixMessage('Checking server for this test paper...');
+      try {
+        if (!isDriveConnected()) {
+          await signInWithGoogleDrive();
+        }
+        const allFiles = await listAllDriveTestFiles(500);
+        const htmlFiles = allFiles.filter(
+          (f) => f.mimeType === 'text/html' || /\.html?$/i.test(f.name)
+        );
+        const titleLower = String(testMeta.title || '').toLowerCase();
+        const idLower = String(testMeta.id || '').toLowerCase();
+        const titleNums = (titleLower.match(/\d+/g) || []).map((n) => String(parseInt(n, 10)));
+        const titleTokens = titleLower
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter(
+            (w) =>
+              w.length >= 2 &&
+              !['neet', 'cbt', 'test', '2026', '2027', 'english', 'hindi', 'series', 'all', 'india', 'paper'].includes(w)
+          );
+
+        let bestMatch: { id: string; name: string; size: number } | null = null;
+        let bestScore = 0;
+        for (const df of htmlFiles) {
+          const fnLower = df.name.toLowerCase();
+          if (fnLower.includes(idLower)) {
+            bestMatch = df;
+            bestScore = 1;
+            break;
+          }
+          const fnTokens = fnLower
+            .replace(/\.(html?|gz)$/i, '')
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .split(/\s+/);
+          const fnNums = (fnLower.match(/\d+/g) || []).map((n) => String(parseInt(n, 10)));
+          const overlap = titleTokens.filter((t) => fnTokens.includes(t)).length;
+          const numOverlap = titleNums.filter((n) => fnNums.includes(n)).length;
+          const sc =
+            (titleTokens.length > 0 ? (overlap / titleTokens.length) * 0.65 : 0) +
+            (titleNums.length > 0 ? (numOverlap / titleNums.length) * 0.35 : 0);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestMatch = df;
+          }
+        }
+
+        if (!bestMatch || bestScore < 0.5) {
+          setQuickFixMessage(
+            'Is test ki HTML file abhi sync ho rahi hai. Kripya thodi der baad Retry dabayein.'
+          );
+          return;
+        }
+
+        await setDriveFilePublicReader(bestMatch.id);
+        await fetch(`/api/store/test/${encodeURIComponent(testMeta.id)}/drive-link`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            driveFileId: bestMatch.id,
+            driveFileName: bestMatch.name,
+            driveFileSize: bestMatch.size,
+            storageSource: 'google-drive',
+          }),
+        });
+        const blob = await downloadDriveFileBlob(bestMatch.id);
+        const text = await blob.text();
+        setMissingPaperNotice(false);
+        setServerStreamFailed(true);
+        setHtmlBridgeReady(false);
+        setLocalFallbackHtml(text);
+        setExactHtmlMode(true);
+      } catch (err) {
+        setQuickFixMessage(
+          err instanceof Error ? err.message : 'Could not load test right now.'
+        );
+      } finally {
+        setQuickFixBusy(false);
+      }
+    };
+
     return (
       <div className="min-h-dvh w-full flex items-center justify-center p-4 bg-gradient-to-br from-sky-50 via-white to-cyan-50 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950">
+        <input
+          ref={quickFixFileInputRef}
+          type="file"
+          accept=".html,.htm,text/html"
+          onChange={(e) => void handleQuickUploadHtmlToDrive(e)}
+          className="hidden"
+        />
         <div className="max-w-lg w-full ice-glass-strong rounded-3xl p-6 sm:p-8 text-center shadow-2xl border border-rose-300/60 dark:border-rose-700/60">
           <div className="w-14 h-14 mx-auto mb-4 rounded-2xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-2xl">
             {isCurrentlyOffline ? '📶' : '📄'}
@@ -2962,20 +3290,38 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           ) : (
             <>
               <p className="mt-2 text-sm font-bold text-rose-700 dark:text-rose-300">
-                Is test ka original HTML paper abhi server par upload nahi hai.
+                Test paper load ho raha hai ya server par update kiya ja raha hai.
               </p>
               <p className="mt-2 text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                Galat ya dusre test ke questions nahi dikhaye ja rahe hain. Admin Studio me is test ke
-                card par <strong>&ldquo;⚠️ Re-upload HTML&rdquo;</strong> button dabakar iska asli HTML file upload
-                karein — uske baad sabhi students ko exact paper dikhega.
+                Kripya neeche <strong>&ldquo;Retry Loading Paper&rdquo;</strong> button dabayein.
               </p>
+              {quickFixMessage && (
+                <div className="mt-3 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-700/70 text-xs font-bold text-amber-900 dark:text-amber-200">
+                  {quickFixMessage}
+                </div>
+              )}
             </>
           )}
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={quickFixBusy}
+              onClick={() => {
+                setQuickFixMessage('');
+                setMissingPaperNotice(false);
+                setServerStreamFailed(false);
+                setHtmlBridgeReady(false);
+                setRetryNonce((n) => n + 1);
+                setExactHtmlMode(true);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold shadow-md transition cursor-pointer"
+            >
+              🔄 Retry Loading
+            </button>
             <button
               type="button"
               onClick={onExit}
-              className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-extrabold shadow-md transition cursor-pointer"
+              className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-extrabold shadow-md transition cursor-pointer"
             >
               ← Back to Portal
             </button>

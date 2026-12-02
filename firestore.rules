@@ -112,6 +112,18 @@ service cloud.firestore {
              data.completedAt is number;
     }
 
+    function isValidBattleRoom(data) {
+      return data.keys().hasAll(['roomCode', 'status', 'hostId', 'createdAt', 'updatedAt', 'payloadJson']) &&
+             data.keys().hasOnly(['roomCode', 'status', 'hostId', 'testId', 'createdAt', 'updatedAt', 'payloadJson']) &&
+             data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[0-9]{6}$') &&
+             data.status in ['waiting', 'countdown', 'active', 'sudden_death', 'finished'] &&
+             data.hostId is string && data.hostId.size() > 0 && data.hostId.size() <= 128 &&
+             (!('testId' in data) || (data.testId is string && data.testId.size() <= 128)) &&
+             data.createdAt is number &&
+             data.updatedAt is number &&
+             data.payloadJson is string && data.payloadJson.size() > 2 && data.payloadJson.size() <= 950000;
+    }
+
     // ===============================================================
     // Users Collection (PII Isolated to Owner / Admin)
     // ===============================================================
@@ -185,6 +197,25 @@ service cloud.firestore {
       allow create: if isValidId(attemptId) && isValidAttempt(request.resource.data);
       allow update: if isValidId(attemptId) && isValidAttempt(request.resource.data);
       allow delete: if isValidId(attemptId);
+    }
+
+    // ===============================================================
+    // 1v1 Live NEET Quiz Battle Rooms (Cross-Instance Real-Time Sync)
+    // ===============================================================
+    match /battle_rooms/{roomCode} {
+      allow get: if isValidId(roomCode) && roomCode.matches('^[0-9]{6}$');
+      allow list: if resource.data.status == 'waiting';
+      allow create: if isValidId(roomCode) &&
+                       roomCode.matches('^[0-9]{6}$') &&
+                       isValidBattleRoom(request.resource.data) &&
+                       request.resource.data.roomCode == roomCode;
+      allow update: if isValidId(roomCode) &&
+                       roomCode.matches('^[0-9]{6}$') &&
+                       isValidBattleRoom(request.resource.data) &&
+                       request.resource.data.roomCode == resource.data.roomCode &&
+                       request.resource.data.hostId == resource.data.hostId &&
+                       request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isValidId(roomCode) && roomCode.matches('^[0-9]{6}$');
     }
   }
 }

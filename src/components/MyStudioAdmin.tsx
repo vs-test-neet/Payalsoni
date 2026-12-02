@@ -30,6 +30,7 @@ import {
   Folder,
   Check,
   Bell,
+  BellOff,
   Send,
   Calendar,
   ShieldCheck,
@@ -37,7 +38,20 @@ import {
   Pin,
   ArrowLeft,
   RefreshCw,
+  Sparkles,
+  Cloud,
 } from 'lucide-react';
+import { GoogleDriveStoragePanel } from './GoogleDriveStoragePanel';
+import {
+  ensureSubfolderInVsStorage,
+  ensureVsTestStorageFolder,
+  isDriveConnected,
+  listAllDriveTestFiles,
+  moveDriveFile,
+  setDriveFilePublicReader,
+  signInWithGoogleDrive,
+  uploadFileToGoogleDrive,
+} from '../utils/googleDriveStorage';
 import {
   CbtQuestion,
   CbtTestMeta,
@@ -55,15 +69,19 @@ import {
   prestageTestHtmlOnServer,
   setBatchUploadActive,
   saveAdminStudentTickToFirestore,
+  republishSingleTestLive,
+  loadTestBundleFromFirestore,
 } from '../firebase';
 import {
   parseCbtHtmlFile,
+  parseCbtHtmlFileStreaming,
   exportStandaloneCbtHtml,
   BUILT_IN_PRAYAS_06_ASSET,
   normalizeCbtQuestion,
   inferTrueQuestionCountFromHtml,
 } from '../utils/htmlTestParser';
-import { ensurePersistent5GBVaultQuota } from '../utils/permanentTestVault';
+import { ensurePersistent5GBVaultQuota, getVaultTestHtml } from '../utils/permanentTestVault';
+import { isPoisonedOrErrorHtml, readCachedTestHtmlFromSwCache } from '../utils/offlineSyncManager';
 
 function toDatetimeLocalValue(timestamp?: number): string {
   if (!timestamp || timestamp <= 0) return '';
@@ -394,6 +412,7 @@ interface MyStudioAdminProps {
       explicitAdminCreate?: boolean;
       skipLocalVault?: boolean;
       skipLocalStateUpdate?: boolean;
+      rawHtmlFile?: File | Blob;
       onProgress?: (transferredBytes: number, totalBytes: number) => void;
     }
   ) => Promise<void>;
@@ -429,7 +448,7 @@ interface MyStudioAdminProps {
   showToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-type StudioSubTab = 'analytics' | 'upload' | 'manage' | 'notifications' | 'students' | 'domain';
+type StudioSubTab = 'analytics' | 'upload' | 'manage' | 'drive' | 'notifications' | 'students' | 'domain';
 type ChartMetricFilter = 'both' | 'openCount' | 'playCount' | 'completionCount';
 
 type BannerUploadTarget =
@@ -470,6 +489,9 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   showToast,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<StudioSubTab>('analytics');
+  const [autoUploadToDrive, setAutoUploadToDrive] = useState<boolean>(true);
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
+  const [driveConnectedEmail, setDriveConnectedEmail] = useState<string>('');
   const [chartFilter, setChartFilter] = useState<ChartMetricFilter>('both');
   const [hoveredBarId, setHoveredBarId] = useState<string | null>(null);
 
@@ -594,6 +616,31 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         Number(a.lastOnlineAt || a.lastLoginAt || a.createdAt || 0)
     );
   }, [students, attempts]);
+
+  const [isRepostingAllLive, setIsRepostingAllLive] = useState(false);
+
+  const handleRepostAllTestsLive = async () => {
+    if (isRepostingAllLive) return;
+    setIsRepostingAllLive(true);
+    try {
+      const res = await fetch('/api/store/repost-all-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notify: true }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { totalTests?: number; unlockedCount?: number };
+      await onRefreshPortal?.();
+      showToast(
+        `🚀 Sabhi ${data.totalTests ?? tests.length} tests repost & LIVE kar diye gaye hain!`,
+        'success'
+      );
+    } catch {
+      showToast('Repost live failed. Please try again.', 'error');
+    } finally {
+      setIsRepostingAllLive(false);
+    }
+  };
 
   // Portal Logo Upload & URL State
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -727,13 +774,105 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   const [isUploadingNormalPdf, setIsUploadingNormalPdf] = useState<boolean>(false);
   const [convertingTestId, setConvertingTestId] = useState<string | null>(null);
   const [reuploadTargetTest, setReuploadTargetTest] = useState<CbtTestMeta | null>(null);
+  const bulkMatchReuploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [missingRecoveryState, setMissingRecoveryState] = useState<{
+    running: boolean;
+    current: number;
+    total: number;
+    recovered: number;
+    label: string;
+  } | null>(null);
+  const [confirmDeleteMissingCards, setConfirmDeleteMissingCards] = useState(false);
+  const [isDeletingMissingCards, setIsDeletingMissingCards] = useState(false);
   const [isParsingFile, setIsParsingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [draftMeta, setDraftMeta] = useState<CbtTestMeta | null>(null);
   const [draftQuestions, setDraftQuestions] = useState<CbtQuestion[]>([]);
   const [draftRawHtml, setDraftRawHtml] = useState<string>('');
+  const draftHtmlFileRef = useRef<File | null>(null);
+  const [draftFileSizeBytes, setDraftFileSizeBytes] = useState<number>(0);
+  const [draftRepublishTargetId, setDraftRepublishTargetId] = useState<string>('');
+  const [quickRepublishTestId, setQuickRepublishTestId] = useState<string>('');
+  const [republishingTestId, setRepublishingTestId] = useState<string | null>(null);
+  const [singlePublishProgress, setSinglePublishProgress] = useState<{
+    loaded: number;
+    total: number;
+    label: string;
+  } | null>(null);
   const [isPublishing, setIsPublishing] = useState(false);
-  const [notifyOnPublish, setNotifyOnPublish] = useState(true);
+  const [notifyOnPublish, setNotifyOnPublishState] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('vs_admin_notify_on_upload_v1');
+      if (saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
+  const setNotifyOnPublish = (enabled: boolean) => {
+    setNotifyOnPublishState(enabled);
+    try {
+      window.localStorage.setItem('vs_admin_notify_on_upload_v1', enabled ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const [driveRootSyncTrigger, setDriveRootSyncTrigger] = useState<number>(0);
+
+  const resolveDriveFolderForPortalFolder = async (folder?: TestFolder): Promise<string> => {
+    if (!folder) return ensureVsTestStorageFolder();
+    const ensured = await ensureSubfolderInVsStorage(folder.name, folder.driveFolderId);
+    if (!folder.driveFolderId || folder.driveFolderId !== ensured.id) {
+      void fetch(`/api/store/folder/${encodeURIComponent(folder.id)}/drive-link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          driveFolderId: ensured.id,
+          driveFolderWebUrl: ensured.webViewLink,
+        }),
+      }).catch(() => {});
+    }
+    return ensured.id;
+  };
+
+  const ensureDriveConnectedForAutoUpload = async (forcePrompt = false): Promise<boolean> => {
+    if (isDriveConnected()) return true;
+    if (!autoUploadToDrive && !forcePrompt) return false;
+    try {
+      const signed = await signInWithGoogleDrive();
+      setDriveConnected(true);
+      setDriveConnectedEmail(signed.user.email || '');
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Drive sign-in cancelled.';
+      showToast(`Google Drive not connected (${msg}). Saving to server fallback.`, 'info');
+      return false;
+    }
+  };
+
+  const persistDriveLinkOnServer = async (
+    testId: string,
+    payload: {
+      driveFileId?: string;
+      drivePdfFileId?: string;
+      driveFileName?: string;
+      driveFileSize?: number;
+    }
+  ) => {
+    if (!payload.driveFileId && !payload.drivePdfFileId) return;
+    try {
+      await fetch(`/api/store/test/${encodeURIComponent(testId)}/drive-link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          storageSource: 'google-drive',
+        }),
+      });
+    } catch {
+      // ignore if static/offline
+    }
+  };
   const [batchUploadProgress, setBatchUploadProgress] = useState<{
     current: number;
     total: number;
@@ -746,6 +885,32 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   } | null>(null);
   const [uploadTargetFolderId, setUploadTargetFolderId] = useState<string>('');
 
+  const handleRepublishSingleTest = async (test: CbtTestMeta) => {
+    if (!test?.id || republishingTestId) return;
+    setRepublishingTestId(test.id);
+    try {
+      const res = await republishSingleTestLive(test.id, notifyOnPublish);
+      if (res.ok) {
+        await onRefreshPortal?.();
+        showToast(`🔄 Republished "${test.title}" LIVE for all students!`, 'success');
+      } else {
+        // Fallback metadata touch via onSaveTest if direct endpoint unavailable
+        await onSaveTest(
+          { ...test, scheduledAt: 0, updatedAt: Date.now() },
+          undefined,
+          undefined,
+          { awaitServerSync: true, explicitAdminCreate: true }
+        );
+        await onRefreshPortal?.();
+        showToast(`🔄 Republished "${test.title}" LIVE!`, 'success');
+      }
+    } catch {
+      showToast(`Failed to republish "${test.title}". Please try again.`, 'error');
+    } finally {
+      setRepublishingTestId(null);
+    }
+  };
+
   const handleSymbolsPdfFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !symbolsPdfTarget) return;
@@ -754,6 +919,81 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     setSymbolsPdfTarget(null);
     setIsUploadingNormalPdf(true);
     try {
+      const canUseDrive = await ensureDriveConnectedForAutoUpload(false);
+      if (canUseDrive) {
+        if (activeTarget.kind === 'folder') {
+          const folderObj = folders.find((f) => f.id === activeTarget.folderId);
+          const driveFolderId = await resolveDriveFolderForPortalFolder(folderObj);
+          const uploadedPdf = await uploadFileToGoogleDrive(file, {
+            fileName: file.name,
+            mimeType: 'application/pdf',
+            folderId: driveFolderId,
+            makePublic: true,
+          });
+          const pdfId = folderObj?.attachmentPdfId || `pdf_folder_${activeTarget.folderId}`;
+          await fetch(
+            `/api/store/folder/${encodeURIComponent(activeTarget.folderId)}/drive-link`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                driveFolderId,
+                drivePdfFileId: uploadedPdf.id,
+                attachmentPdfId: pdfId,
+                attachmentPdfName: file.name,
+              }),
+            }
+          );
+          if (folderObj) {
+            await onSaveFolder({
+              ...folderObj,
+              driveFolderId,
+              drivePdfFileId: uploadedPdf.id,
+              attachmentPdfId: pdfId,
+              attachmentPdfName: file.name,
+            });
+          }
+          await onRefreshPortal?.();
+          showToast(
+            `Attached Syllabus PDF "${file.name}" to "${activeTarget.folderName}" in Google Drive (0 B server disk)!`,
+            'success'
+          );
+          return;
+        } else if (activeTarget.kind === 'test') {
+          const folderObj = folders.find((f) => f.id === activeTarget.test.folderId);
+          const driveFolderId = await resolveDriveFolderForPortalFolder(folderObj);
+          const uploadedPdf = await uploadFileToGoogleDrive(file, {
+            fileName: file.name,
+            mimeType: 'application/pdf',
+            folderId: driveFolderId,
+            makePublic: true,
+          });
+          const pdfId = activeTarget.test.attachmentPdfId || `pdf_${activeTarget.test.id}`;
+          await onSaveTest(
+            {
+              ...activeTarget.test,
+              attachmentPdfId: pdfId,
+              attachmentPdfName: file.name,
+              drivePdfFileId: uploadedPdf.id,
+            },
+            undefined,
+            undefined,
+            { awaitServerSync: true }
+          );
+          await persistDriveLinkOnServer(activeTarget.test.id, {
+            drivePdfFileId: uploadedPdf.id,
+            driveFileName: file.name,
+            driveFileSize: file.size,
+          });
+          await onRefreshPortal?.();
+          showToast(
+            `Attached PDF "${file.name}" to "${activeTarget.test.title}" in Google Drive (0 B server disk)!`,
+            'success'
+          );
+          return;
+        }
+      }
+
       let res = null;
       if (activeTarget.kind === 'all') {
         res = await uploadNormalPdfFileToServer(file, {
@@ -781,7 +1021,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
               : `Attached exact PDF "${file.name}" to "${activeTarget.test.title}"!`;
         showToast(msg, 'success');
       } else {
-        showToast('Failed to upload PDF file. Please try again.', 'error');
+        showToast('Failed to upload PDF file. Please connect Google Drive and try again.', 'error');
       }
     } catch {
       showToast('Error uploading normal PDF file.', 'error');
@@ -989,6 +1229,9 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     }
 
     // Sequential Streaming Batch Engine (1 file at a time with GC yields prevents mobile browser crashes)
+    if (autoUploadToDrive && !isDriveConnected()) {
+      await ensureDriveConnectedForAutoUpload(false);
+    }
     setIsParsingFile(true);
     setUploadError(null);
     isBatchPausedRef.current = false;
@@ -1055,6 +1298,9 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     const PARALLEL_FILE_WORKERS = 1;
     let nextFileIdx = 0;
     setBatchUploadActive(true);
+    if (autoUploadToDrive && !isDriveConnected()) {
+      await ensureDriveConnectedForAutoUpload(true);
+    }
 
     const buildFallbackCompanionQuestions = (title: string, html: string, qHint = 0): CbtQuestion[] => {
       const qCount = Math.max(1, Math.min(200, inferTrueQuestionCountFromHtml(html, title, qHint) || 1));
@@ -1101,62 +1347,105 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           const isPdfLike = lowerName.endsWith('.pdf') || mime === 'application/pdf';
 
           if (isHtmlLike) {
-            const htmlText = await f.text();
-            if (!htmlText || htmlText.trim().length === 0) {
+            if (!f.size) {
               failedFiles.push({ name: f.name, reason: 'Empty file' });
             } else {
-              const cleanFallbackTitle = f.name.replace(/\.(html?|txt)$/i, '').replace(/[_-]+/g, ' ').trim() || f.name;
-              let parsed: ReturnType<typeof parseCbtHtmlFile> = null;
-              try {
-                parsed = parseCbtHtmlFile(htmlText, f.name);
-              } catch {
-                parsed = null;
+              const streamResult = await parseCbtHtmlFileStreaming(f);
+              const parsed = streamResult.parsed;
+              const scanSource = streamResult.skeletonHtml || streamResult.rawHtml;
+              if (!scanSource || scanSource.trim().length === 0) {
+                failedFiles.push({ name: f.name, reason: 'Empty file' });
+              } else {
+                const cleanFallbackTitle =
+                  f.name.replace(/\.(html?|txt)$/i, '').replace(/[_-]+/g, ' ').trim() || f.name;
+                const resolvedQuestions: CbtQuestion[] =
+                  parsed && parsed.questions.length > 0
+                    ? parsed.questions
+                    : buildFallbackCompanionQuestions(
+                        cleanFallbackTitle,
+                        scanSource,
+                        parsed?.metadata.totalQuestions || 0
+                      );
+                const totalQs = Math.max(
+                  resolvedQuestions.length,
+                  parsed?.metadata.totalQuestions || 0,
+                  1
+                );
+                const cMarks = parsed?.metadata.correctMarks || 4;
+                const batchMeta: CbtTestMeta = {
+                  ...(parsed?.metadata || {
+                    title: cleanFallbackTitle,
+                    subTitle: 'NEET CBT Interactive Test Series',
+                    chapter: 'Complete Syllabus',
+                    subject: 'Biology (जीव विज्ञान)',
+                    difficulty: 'Medium' as TestDifficulty,
+                    correctMarks: 4,
+                    negativeMarks: 1,
+                    durationMinutes: Math.max(60, totalQs),
+                    openCount: 0,
+                    playCount: 0,
+                    completionCount: 0,
+                  }),
+                  id: `test_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+                  folderId: chosenFolder.id,
+                  folderName: chosenFolder.name,
+                  bannerUrl: uploadBannerUrl || chosenFolder.bannerUrl || undefined,
+                  isPinned: pinUploadedTestsToTop,
+                  pinnedAt: pinUploadedTestsToTop ? Date.now() + idx : 0,
+                  totalQuestions: totalQs,
+                  maxMarks: totalQs * cMarks,
+                  hasPlayablePaper: true,
+                  createdAt: Date.now() + idx,
+                };
+                if (autoUploadToDrive && isDriveConnected()) {
+                  const driveFolderId = await resolveDriveFolderForPortalFolder(chosenFolder);
+                  const driveUploaded = await uploadFileToGoogleDrive(f, {
+                    fileName: `${batchMeta.id}_${f.name}`,
+                    mimeType: 'text/html',
+                    folderId: driveFolderId,
+                    makePublic: true,
+                    onProgress: (loaded, total) => {
+                      const ratio = total > 0 ? Math.min(1, loaded / total) : 1;
+                      updateProgressUI(idx, f.name, Math.round(fileSize * ratio));
+                    },
+                  });
+                  batchMeta.driveFileId = driveUploaded.id;
+                  batchMeta.driveFileName = driveUploaded.name;
+                  batchMeta.driveFileSize = driveUploaded.size || f.size;
+                  batchMeta.driveSyncedAt = Date.now();
+                  batchMeta.storageSource = 'google-drive';
+                  // Zero Server Disk Mode: Only store metadata on server, paper stays in Google Drive
+                  await onSaveTest(batchMeta, [], undefined, {
+                    awaitServerSync: true,
+                    explicitAdminCreate: true,
+                    skipLocalVault: true,
+                    skipLocalStateUpdate: true,
+                  });
+                  await persistDriveLinkOnServer(batchMeta.id, {
+                    driveFileId: driveUploaded.id,
+                    driveFileName: driveUploaded.name,
+                    driveFileSize: driveUploaded.size || f.size,
+                  });
+                } else {
+                  await onSaveTest(
+                    batchMeta,
+                    resolvedQuestions,
+                    streamResult.isLargeFile ? undefined : streamResult.rawHtml,
+                    {
+                      awaitServerSync: true,
+                      explicitAdminCreate: true,
+                      skipLocalVault: true,
+                      skipLocalStateUpdate: true,
+                      rawHtmlFile: streamResult.isLargeFile ? f : undefined,
+                      onProgress: (loaded, total) => {
+                        const ratio = total > 0 ? Math.min(1, loaded / total) : 1;
+                        updateProgressUI(idx, f.name, Math.round(fileSize * ratio));
+                      },
+                    }
+                  );
+                }
+                publishedCount++;
               }
-              const resolvedQuestions: CbtQuestion[] =
-                parsed && parsed.questions.length > 0
-                  ? parsed.questions
-                  : buildFallbackCompanionQuestions(cleanFallbackTitle, htmlText, parsed?.metadata.totalQuestions || 0);
-              const totalQs = Math.max(
-                resolvedQuestions.length,
-                parsed?.metadata.totalQuestions || 0,
-                1
-              );
-              const cMarks = parsed?.metadata.correctMarks || 4;
-              const batchMeta: CbtTestMeta = {
-                ...(parsed?.metadata || {
-                  title: cleanFallbackTitle,
-                  subTitle: 'NEET CBT Interactive Test Series',
-                  chapter: 'Complete Syllabus',
-                  subject: 'Biology (जीव विज्ञान)',
-                  difficulty: 'Medium' as TestDifficulty,
-                  correctMarks: 4,
-                  negativeMarks: 1,
-                  durationMinutes: Math.max(60, totalQs),
-                  openCount: 0,
-                  playCount: 0,
-                  completionCount: 0,
-                }),
-                id: `test_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-                folderId: chosenFolder.id,
-                folderName: chosenFolder.name,
-                bannerUrl: uploadBannerUrl || chosenFolder.bannerUrl || undefined,
-                isPinned: pinUploadedTestsToTop,
-                pinnedAt: pinUploadedTestsToTop ? Date.now() + idx : 0,
-                totalQuestions: totalQs,
-                maxMarks: totalQs * cMarks,
-                createdAt: Date.now() + idx,
-              };
-              await onSaveTest(batchMeta, resolvedQuestions, htmlText, {
-                awaitServerSync: true,
-                explicitAdminCreate: true,
-                skipLocalVault: true,
-                skipLocalStateUpdate: true,
-                onProgress: (loaded, total) => {
-                  const ratio = total > 0 ? Math.min(1, loaded / total) : 1;
-                  updateProgressUI(idx, f.name, Math.round(fileSize * ratio));
-                },
-              });
-              publishedCount++;
             }
           } else if (isJsonLike) {
             const jsonText = await f.text();
@@ -1221,20 +1510,77 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           } else if (isPdfLike) {
             const cleanPdfTitle = f.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
 
-            if (pdfUploadMode === 'normal_pdf') {
-              const pdfRes = await uploadNormalPdfFileToServer(f, {
-                fileName: f.name,
-                folderId: chosenFolder.id,
-                asStandaloneCard: true,
-                title: cleanPdfTitle,
-                subject: 'Normal PDF Document',
-                chapter: f.name,
-                isPinned: pinUploadedTestsToTop,
-              });
-              if (pdfRes && pdfRes.ok) {
+            if (pdfUploadMode === 'normal_pdf' || f.size > 6 * 1024 * 1024) {
+              if (autoUploadToDrive && isDriveConnected()) {
+                const driveFolderId = await resolveDriveFolderForPortalFolder(chosenFolder);
+                const newPdfTestId = `test_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+                const drivePdf = await uploadFileToGoogleDrive(f, {
+                  fileName: `${newPdfTestId}_${f.name}`,
+                  mimeType: 'application/pdf',
+                  folderId: driveFolderId,
+                  makePublic: true,
+                  onProgress: (loaded, total) => {
+                    const ratio = total > 0 ? Math.min(1, loaded / total) : 1;
+                    updateProgressUI(idx, f.name, Math.round(fileSize * ratio));
+                  },
+                });
+                const pdfDriveMeta: CbtTestMeta = {
+                  id: newPdfTestId,
+                  title: cleanPdfTitle,
+                  subTitle: 'PDF Document (Google Drive)',
+                  chapter: f.name,
+                  subject: 'Normal PDF Document',
+                  difficulty: 'Medium',
+                  folderId: chosenFolder.id,
+                  folderName: chosenFolder.name,
+                  bannerUrl: uploadBannerUrl || chosenFolder.bannerUrl || undefined,
+                  isPinned: pinUploadedTestsToTop,
+                  pinnedAt: pinUploadedTestsToTop ? Date.now() + idx : 0,
+                  totalQuestions: 0,
+                  maxMarks: 0,
+                  correctMarks: 4,
+                  negativeMarks: 1,
+                  durationMinutes: 180,
+                  openCount: 0,
+                  playCount: 0,
+                  completionCount: 0,
+                  isPdfOnly: true,
+                  attachmentPdfId: `pdf_${newPdfTestId}`,
+                  attachmentPdfName: f.name,
+                  drivePdfFileId: drivePdf.id,
+                  driveFileName: drivePdf.name,
+                  driveFileSize: drivePdf.size || f.size,
+                  driveSyncedAt: Date.now(),
+                  storageSource: 'google-drive',
+                  hasPlayablePaper: true,
+                  createdAt: Date.now() + idx,
+                };
+                await onSaveTest(pdfDriveMeta, [], undefined, {
+                  awaitServerSync: true,
+                  explicitAdminCreate: true,
+                  skipLocalVault: true,
+                  skipLocalStateUpdate: true,
+                });
                 publishedCount++;
               } else {
-                failedFiles.push({ name: f.name, reason: 'PDF upload failed' });
+                const pdfRes = await uploadNormalPdfFileToServer(f, {
+                  fileName: f.name,
+                  folderId: chosenFolder.id,
+                  asStandaloneCard: true,
+                  title: cleanPdfTitle,
+                  subject: 'Normal PDF Document',
+                  chapter: f.name,
+                  isPinned: pinUploadedTestsToTop,
+                  onProgress: (loaded, total) => {
+                    const ratio = total > 0 ? Math.min(1, loaded / total) : 1;
+                    updateProgressUI(idx, f.name, Math.round(fileSize * ratio));
+                  },
+                });
+                if (pdfRes && pdfRes.ok) {
+                  publishedCount++;
+                } else {
+                  failedFiles.push({ name: f.name, reason: 'PDF upload failed' });
+                }
               }
             } else {
               const arrayBuffer = await f.arrayBuffer();
@@ -1346,13 +1692,25 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     }
 
     if (publishedCount > 0) {
+      if (notifyOnPublish) {
+        void onSendNotification({
+          title:
+            publishedCount === 1
+              ? `🔥 New Test Live in ${chosenFolder.name}`
+              : `🔥 ${publishedCount} New Tests Live in ${chosenFolder.name}`,
+          message: `${publishedCount} new test paper${publishedCount > 1 ? 's are' : ' is'} now LIVE in "${chosenFolder.name}" on Vs Tests! Open the app to attempt now.`,
+          targetBatch: 'All Batches',
+        }).catch(() => {});
+      }
       await onRefreshPortal?.();
       showToast(
         wasCancelled
           ? `Upload stopped. Saved ${publishedCount} items (${formatDataSize(completedFilesBytes)}) into "${chosenFolder.name}".`
           : failedFiles.length > 0
             ? `Uploaded ${publishedCount} files (${failedFiles.length} failed — check banner below).`
-            : `Successfully uploaded & published ${publishedCount} items (${formatDataSize(completedFilesBytes)}) into "${chosenFolder.name}"!`,
+            : `Successfully uploaded & published ${publishedCount} items (${formatDataSize(completedFilesBytes)}) into "${chosenFolder.name}"${
+                notifyOnPublish ? ' (Notification sent)' : ' (Silent — Notification OFF)'
+              }!`,
         failedFiles.length > 0 ? 'info' : 'success'
       );
       if (failedFiles.length === 0) {
@@ -1376,24 +1734,26 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     await processSelectedFilesList(fileList);
   };
 
-  // Handle Re-uploading HTML file into an existing test card
+  // Handle Re-uploading HTML file into an existing test card (supports 20MB–100MB+ streaming)
   const handleReuploadFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !reuploadTargetTest) return;
     e.target.value = '';
+    setIsParsingFile(true);
     try {
-      const htmlText = await file.text();
-      if (!htmlText || !htmlText.trim()) {
+      if (!file.size) {
         showToast('Selected HTML file is empty.', 'error');
         return;
       }
-      let parsed: ReturnType<typeof parseCbtHtmlFile> = null;
-      try {
-        parsed = parseCbtHtmlFile(htmlText, file.name);
-      } catch {
-        parsed = null;
+      const streamResult = await parseCbtHtmlFileStreaming(file);
+      const parsed = streamResult.parsed;
+      const scanSource = streamResult.skeletonHtml || streamResult.rawHtml;
+      if (!scanSource || !scanSource.trim()) {
+        showToast('Selected HTML file is empty.', 'error');
+        return;
       }
-      const cleanName = file.name.replace(/\.html?$/i, '').replace(/[_-]+/g, ' ').trim() || reuploadTargetTest.title;
+      const cleanName =
+        file.name.replace(/\.html?$/i, '').replace(/[_-]+/g, ' ').trim() || reuploadTargetTest.title;
       const resolvedQuestions =
         parsed && parsed.questions.length > 0
           ? parsed.questions
@@ -1403,7 +1763,11 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   1,
                   Math.min(
                     200,
-                    inferTrueQuestionCountFromHtml(htmlText, cleanName, reuploadTargetTest.totalQuestions) || 1
+                    inferTrueQuestionCountFromHtml(
+                      scanSource,
+                      cleanName,
+                      reuploadTargetTest.totalQuestions
+                    ) || 1
                   )
                 ),
               },
@@ -1430,44 +1794,486 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         updatedAt: Date.now(),
         hasPlayablePaper: true,
       };
-      await onSaveTest(updatedMeta, resolvedQuestions, htmlText, {
-        awaitServerSync: true,
-        explicitAdminCreate: true,
-      });
+      const useDriveNow = autoUploadToDrive && (await ensureDriveConnectedForAutoUpload(false));
+      if (useDriveNow) {
+        const targetFolderObj = folders.find((f) => f.id === updatedMeta.folderId);
+        const driveFolderId = await resolveDriveFolderForPortalFolder(targetFolderObj);
+        setSinglePublishProgress({
+          loaded: 0,
+          total: file.size,
+          label: `Uploading "${reuploadTargetTest.title}" to Google Drive...`,
+        });
+        const driveUploaded = await uploadFileToGoogleDrive(file, {
+          fileName: `${updatedMeta.id}_${file.name}`,
+          mimeType: 'text/html',
+          folderId: driveFolderId,
+          existingFileId: reuploadTargetTest.driveFileId,
+          makePublic: true,
+          onProgress: (loaded, total) => {
+            setSinglePublishProgress({
+              loaded,
+              total: Math.max(1, total),
+              label: `Uploading "${reuploadTargetTest.title}" to Google Drive...`,
+            });
+          },
+        });
+        updatedMeta.driveFileId = driveUploaded.id;
+        updatedMeta.driveFileName = driveUploaded.name;
+        updatedMeta.driveFileSize = driveUploaded.size || file.size;
+        updatedMeta.driveSyncedAt = Date.now();
+        updatedMeta.storageSource = 'google-drive';
+        // Zero Server Disk Mode: Do not save rawHtmlFile on server disk
+        await onSaveTest(updatedMeta, [], undefined, {
+          awaitServerSync: true,
+          explicitAdminCreate: true,
+          skipLocalVault: true,
+        });
+        await persistDriveLinkOnServer(updatedMeta.id, {
+          driveFileId: driveUploaded.id,
+          driveFileName: driveUploaded.name,
+          driveFileSize: driveUploaded.size || file.size,
+        });
+      } else {
+        if (streamResult.isLargeFile) {
+          setSinglePublishProgress({
+            loaded: 0,
+            total: file.size,
+            label: `Re-uploading ${formatDataSize(file.size)} into "${reuploadTargetTest.title}"...`,
+          });
+        }
+        await onSaveTest(
+          updatedMeta,
+          resolvedQuestions,
+          streamResult.isLargeFile ? undefined : streamResult.rawHtml,
+          {
+            awaitServerSync: true,
+            explicitAdminCreate: true,
+            skipLocalVault: streamResult.isLargeFile,
+            rawHtmlFile: streamResult.isLargeFile ? file : undefined,
+            onProgress: (loaded, total) => {
+              setSinglePublishProgress({
+                loaded,
+                total: Math.max(1, total),
+                label: `Re-uploading "${reuploadTargetTest.title}" (${formatDataSize(file.size)})...`,
+              });
+            },
+          }
+        );
+      }
+      await onRefreshPortal?.();
       showToast(
-        `Synced ${totalQ} questions & exact HTML into "${reuploadTargetTest.title}"!`,
+        `Synced ${totalQ} questions & exact HTML (${formatDataSize(file.size)}) into "${reuploadTargetTest.title}"${
+          autoUploadToDrive && isDriveConnected() ? ' (Google Drive — 0 MB server disk)' : ''
+        }!`,
         'success'
       );
     } catch {
       showToast('Failed to re-upload HTML file.', 'error');
     } finally {
+      setSinglePublishProgress(null);
+      setIsParsingFile(false);
       setReuploadTargetTest(null);
+    }
+  };
+
+  // Helper: normalize title / filename tokens for smart auto-matching missing HTML tests
+  const tokenizeForTitleMatch = (text: string): string[] =>
+    text
+      .toLowerCase()
+      .replace(/\.(html?|pdf|gz)$/i, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((tok) => tok.length >= 2 && !['neet', 'cbt', 'test', '2026', '2027', 'english', 'hindi', 'series', 'all', 'india', 'paper'].includes(tok));
+
+  const extractTestNumberTokens = (text: string): string[] => {
+    const matches = text.toLowerCase().match(/(?:^|[^0-9])0*([1-9][0-9]?)(?:[^0-9]|$)/g) || [];
+    return Array.from(
+      new Set(
+        matches
+          .map((m) => m.replace(/[^0-9]/g, '').replace(/^0+/, ''))
+          .filter((n) => n.length > 0 && Number(n) <= 99)
+      )
+    );
+  };
+
+  const scoreNameMatch = (candidateName: string, targetTest: CbtTestMeta): number => {
+    const lowerCand = candidateName.toLowerCase();
+    if (lowerCand.includes(targetTest.id.toLowerCase())) return 1000;
+    const candTokens = new Set(tokenizeForTitleMatch(candidateName));
+    const titleTokens = tokenizeForTitleMatch(targetTest.title);
+    if (titleTokens.length === 0 || candTokens.size === 0) return 0;
+
+    // Require matching test number if target title contains a number (e.g. BTS-01 vs BTS-02)
+    const targetNums = extractTestNumberTokens(targetTest.title);
+    const candNums = extractTestNumberTokens(candidateName);
+    if (targetNums.length > 0 && candNums.length > 0) {
+      const hasNumOverlap = targetNums.some((n) => candNums.includes(n));
+      if (!hasNumOverlap) return 0;
+    }
+
+    let overlap = 0;
+    for (const tok of titleTokens) {
+      if (candTokens.has(tok)) overlap++;
+    }
+    return overlap / Math.max(1, Math.min(titleTokens.length, candTokens.size));
+  };
+
+  const missingHtmlTests = useMemo(
+    () => tests.filter((t) => !t.isBuiltIn && !t.isPdfOnly && t.hasPlayablePaper === false),
+    [tests]
+  );
+
+  // 1-Click Auto-Recover Missing HTML from Device Cache (IndexedDB / SW), Cloud Firestore, and Google Drive
+  const handleAutoRecoverMissingHtml = async () => {
+    if (missingRecoveryState?.running || missingHtmlTests.length === 0) return;
+    setMissingRecoveryState({
+      running: true,
+      current: 0,
+      total: missingHtmlTests.length,
+      recovered: 0,
+      label: 'Scanning device cache, Firestore & Google Drive...',
+    });
+
+    let recovered = 0;
+    const driveConnectedNow = await ensureDriveConnectedForAutoUpload(true);
+    let driveCandidates: Array<{ id: string; name: string; size: number }> = [];
+
+    if (driveConnectedNow) {
+      try {
+        const allDriveFiles = await listAllDriveTestFiles(500);
+        driveCandidates = allDriveFiles.filter(
+          (f) => f.mimeType === 'text/html' || /\.html?$/i.test(f.name)
+        );
+      } catch {
+        driveCandidates = [];
+      }
+    }
+
+    try {
+      for (let i = 0; i < missingHtmlTests.length; i++) {
+        const test = missingHtmlTests[i];
+        setMissingRecoveryState({
+          running: true,
+          current: i + 1,
+          total: missingHtmlTests.length,
+          recovered,
+          label: `Checking "${test.title}"...`,
+        });
+
+        try {
+          // 1. Check Google Drive match first (instant 0-byte server link!)
+          if (driveConnectedNow && driveCandidates.length > 0) {
+            let bestFile: { id: string; name: string; size: number } | null = null;
+            let bestScore = 0;
+            for (const df of driveCandidates) {
+              const sc = scoreNameMatch(df.name, test);
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestFile = df;
+              }
+            }
+            if (bestFile && bestScore >= 0.6) {
+              await setDriveFilePublicReader(bestFile.id);
+              const linkRes = await fetch(`/api/store/test/${encodeURIComponent(test.id)}/drive-link`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  driveFileId: bestFile.id,
+                  driveFileName: bestFile.name,
+                  driveFileSize: bestFile.size,
+                  storageSource: 'google-drive',
+                }),
+              });
+              if (linkRes.ok) {
+                recovered++;
+                continue;
+              }
+            }
+          }
+
+          // 2. Check local device IndexedDB Vault, Service Worker Cache, and Cloud Firestore
+          const safeId = test.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+          let foundHtml = '';
+          const vaultHtml = await getVaultTestHtml(safeId).catch(() => '');
+          if (vaultHtml && vaultHtml.trim().length > 250 && !isPoisonedOrErrorHtml(vaultHtml)) {
+            foundHtml = vaultHtml;
+          }
+          if (!foundHtml) {
+            const swHtml = await readCachedTestHtmlFromSwCache(test.id).catch(() => '');
+            if (swHtml && swHtml.trim().length > 250 && !isPoisonedOrErrorHtml(swHtml)) {
+              foundHtml = swHtml;
+            }
+          }
+          if (!foundHtml) {
+            const bundle = await loadTestBundleFromFirestore(test.id).catch(() => ({
+              questions: [],
+              rawHtml: '',
+            }));
+            if (
+              bundle.rawHtml &&
+              bundle.rawHtml.trim().length > 250 &&
+              !isPoisonedOrErrorHtml(bundle.rawHtml)
+            ) {
+              foundHtml = bundle.rawHtml;
+            }
+          }
+
+          if (foundHtml) {
+            const htmlBlob = new Blob([foundHtml], { type: 'text/html' });
+            const updatedMeta: CbtTestMeta = {
+              ...test,
+              hasPlayablePaper: true,
+              updatedAt: Date.now(),
+            };
+            if (autoUploadToDrive && driveConnectedNow) {
+              const targetFolderObj = folders.find((f) => f.id === test.folderId);
+              const driveFolderId = await resolveDriveFolderForPortalFolder(targetFolderObj);
+              const uploaded = await uploadFileToGoogleDrive(htmlBlob, {
+                fileName: `${test.id}_${test.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 60)}.html`,
+                mimeType: 'text/html',
+                folderId: driveFolderId,
+                makePublic: true,
+              });
+              updatedMeta.driveFileId = uploaded.id;
+              updatedMeta.driveFileName = uploaded.name;
+              updatedMeta.driveFileSize = uploaded.size || htmlBlob.size;
+              updatedMeta.driveSyncedAt = Date.now();
+              updatedMeta.storageSource = 'google-drive';
+              await onSaveTest(updatedMeta, undefined, undefined, {
+                awaitServerSync: true,
+                explicitAdminCreate: true,
+                skipLocalVault: true,
+                skipLocalStateUpdate: true,
+              });
+            } else {
+              await onSaveTest(updatedMeta, undefined, foundHtml, {
+                awaitServerSync: true,
+                explicitAdminCreate: true,
+                skipLocalVault: true,
+                skipLocalStateUpdate: true,
+              });
+            }
+            recovered++;
+          }
+        } catch {
+          // continue checking remaining tests
+        }
+      }
+    } finally {
+      setMissingRecoveryState(null);
+    }
+
+    await onRefreshPortal?.();
+    if (recovered > 0) {
+      showToast(
+        `Recovered ${recovered} missing HTML test paper${recovered > 1 ? 's' : ''} LIVE!`,
+        'success'
+      );
+    } else {
+      showToast(
+        'No cached copies found on this browser/Drive yet. Use "Bulk Match & Upload HTML Files" below to restore multiple HTML files at once!',
+        'info'
+      );
+    }
+  };
+
+  // Multi-file Bulk Match & Re-upload HTML files straight into their matching Missing-HTML cards (uses Google Drive when connected!)
+  const handleBulkMatchReuploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    if (autoUploadToDrive && !isDriveConnected()) {
+      await ensureDriveConnectedForAutoUpload(false);
+    }
+
+    setMissingRecoveryState({
+      running: true,
+      current: 0,
+      total: files.length,
+      recovered: 0,
+      label: `Matching & uploading ${files.length} HTML file(s)...`,
+    });
+
+    const remainingMissing = [...missingHtmlTests];
+    let matchedAndRestored = 0;
+    const unmatchedFiles: File[] = [];
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setMissingRecoveryState({
+          running: true,
+          current: i + 1,
+          total: files.length,
+          recovered: matchedAndRestored,
+          label: `Matching "${file.name}"...`,
+        });
+
+        let bestIdx = -1;
+        let bestScore = 0;
+        for (let m = 0; m < remainingMissing.length; m++) {
+          const sc = scoreNameMatch(file.name, remainingMissing[m]);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestIdx = m;
+          }
+        }
+
+        if (bestIdx === -1 || bestScore < 0.45) {
+          unmatchedFiles.push(file);
+          continue;
+        }
+
+        const targetTest = remainingMissing.splice(bestIdx, 1)[0];
+        try {
+          const streamResult = await parseCbtHtmlFileStreaming(file);
+          const parsed = streamResult.parsed;
+          const totalQ = Math.max(
+            parsed?.questions.length || 0,
+            parsed?.metadata.totalQuestions || 0,
+            targetTest.totalQuestions || 90
+          );
+          const updatedMeta: CbtTestMeta = {
+            ...targetTest,
+            totalQuestions: totalQ,
+            maxMarks: totalQ * (targetTest.correctMarks || 4),
+            hasPlayablePaper: true,
+            updatedAt: Date.now(),
+          };
+          if (autoUploadToDrive && isDriveConnected()) {
+            const targetFolderObj = folders.find((f) => f.id === targetTest.folderId);
+            const driveFolderId = await resolveDriveFolderForPortalFolder(targetFolderObj);
+            const uploaded = await uploadFileToGoogleDrive(file, {
+              fileName: `${targetTest.id}_${file.name}`,
+              mimeType: 'text/html',
+              folderId: driveFolderId,
+              existingFileId: targetTest.driveFileId,
+              makePublic: true,
+            });
+            updatedMeta.driveFileId = uploaded.id;
+            updatedMeta.driveFileName = uploaded.name;
+            updatedMeta.driveFileSize = uploaded.size || file.size;
+            updatedMeta.driveSyncedAt = Date.now();
+            updatedMeta.storageSource = 'google-drive';
+            await onSaveTest(updatedMeta, parsed?.questions || [], undefined, {
+              awaitServerSync: true,
+              explicitAdminCreate: true,
+              skipLocalVault: true,
+              skipLocalStateUpdate: true,
+            });
+            await persistDriveLinkOnServer(updatedMeta.id, {
+              driveFileId: uploaded.id,
+              driveFileName: uploaded.name,
+              driveFileSize: uploaded.size || file.size,
+            });
+          } else {
+            await onSaveTest(
+              updatedMeta,
+              parsed?.questions || [],
+              streamResult.isLargeFile ? undefined : streamResult.rawHtml,
+              {
+                awaitServerSync: true,
+                explicitAdminCreate: true,
+                skipLocalVault: true,
+                skipLocalStateUpdate: true,
+                rawHtmlFile: streamResult.isLargeFile ? file : undefined,
+              }
+            );
+          }
+          matchedAndRestored++;
+        } catch {
+          // continue
+        }
+      }
+    } finally {
+      setMissingRecoveryState(null);
+    }
+
+    if (unmatchedFiles.length > 0) {
+      await processSelectedFilesList(unmatchedFiles);
+    } else if (matchedAndRestored > 0) {
+      await onRefreshPortal?.();
+      showToast(
+        `Matched & restored ${matchedAndRestored} missing HTML test${matchedAndRestored > 1 ? 's' : ''} LIVE${
+          autoUploadToDrive && isDriveConnected() ? ' via Google Drive (0 MB server disk)' : ''
+        }!`,
+        'success'
+      );
+    }
+  };
+
+  const handleDeleteAllMissingHtmlCards = async () => {
+    if (missingHtmlTests.length === 0 || isDeletingMissingCards) return;
+    setIsDeletingMissingCards(true);
+    let deleted = 0;
+    try {
+      if (
+        missingHtmlTests.some((t) => Boolean(t.driveFileId || t.drivePdfFileId)) &&
+        !isDriveConnected()
+      ) {
+        await ensureDriveConnectedForAutoUpload(true);
+      }
+      for (const t of missingHtmlTests) {
+        await onDeleteTest(t.id);
+        deleted++;
+      }
+      setConfirmDeleteMissingCards(false);
+      await onRefreshPortal?.();
+      showToast(`Deleted ${deleted} empty missing-HTML test cards cleanly.`, 'success');
+    } catch {
+      showToast('Failed to delete some empty test cards.', 'error');
+    } finally {
+      setIsDeletingMissingCards(false);
     }
   };
 
   const processUploadedFile = async (file: File) => {
     setIsParsingFile(true);
     setUploadError(null);
+    setSinglePublishProgress(null);
 
     try {
       const lowerName = file.name.toLowerCase();
       const mime = (file.type || '').toLowerCase();
       const isHtmlFile = lowerName.endsWith('.html') || lowerName.endsWith('.htm') || mime === 'text/html';
 
-      // 1. If HTML file -> try fast client-side CBT HTML parser & ALWAYS succeed with exact raw HTML + companion fallback
+      // 1. If HTML file -> use zero-RAM streaming parser (handles 20MB–100MB+ files with <3MB browser RAM!)
       if (isHtmlFile) {
-        const htmlText = await file.text();
-        if (!htmlText || !htmlText.trim()) {
+        if (!file.size) {
           throw new Error('The selected HTML file is empty.');
         }
-        setDraftRawHtml(htmlText);
-        let parsed: ReturnType<typeof parseCbtHtmlFile> = null;
-        try {
-          parsed = parseCbtHtmlFile(htmlText, file.name);
-        } catch {
-          parsed = null;
+
+        const streamResult = await parseCbtHtmlFileStreaming(file, (scanned, total) => {
+          if (file.size > 3 * 1024 * 1024) {
+            setSinglePublishProgress({
+              loaded: scanned,
+              total,
+              label: `Scanning ${formatDataSize(file.size)} HTML safely...`,
+            });
+          }
+        });
+        setSinglePublishProgress(null);
+
+        const scanSource = streamResult.skeletonHtml || streamResult.rawHtml;
+        if (!scanSource || !scanSource.trim()) {
+          throw new Error('The selected HTML file is empty.');
         }
 
+        // CRITICAL ZERO-CRASH DESIGN: For files > 3MB (like 20MB HTML), NEVER hold the 20MB string in React state!
+        // Keep only the zero-RAM native File handle in draftHtmlFileRef.current and stream it in 1.5MB slices on Publish.
+        if (streamResult.isLargeFile) {
+          draftHtmlFileRef.current = file;
+          setDraftRawHtml('');
+        } else {
+          draftHtmlFileRef.current = null;
+          setDraftRawHtml(streamResult.rawHtml);
+        }
+        setDraftFileSizeBytes(file.size);
+        setDraftRepublishTargetId('');
+
+        const parsed = streamResult.parsed;
         const cleanTitle = file.name.replace(/\.html?$/i, '').replace(/[_-]+/g, ' ').trim() || file.name;
         const targetFolder =
           (uploadTargetFolderId ? folders.find((f) => f.id === uploadTargetFolderId) : undefined) ||
@@ -1477,7 +2283,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
         const fallbackQCount = Math.max(
           1,
-          Math.min(200, inferTrueQuestionCountFromHtml(htmlText, cleanTitle, parsed?.metadata.totalQuestions || 0) || 1)
+          Math.min(200, inferTrueQuestionCountFromHtml(scanSource, cleanTitle, parsed?.metadata.totalQuestions || 0) || 1)
         );
         const resolvedQuestions =
           parsed && parsed.questions.length > 0
@@ -1525,24 +2331,31 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           folderId: targetFolder?.id || parsed?.metadata.folderId || 'folder_prayas',
           folderName: targetFolder?.name || parsed?.metadata.folderName || 'PRAYAS Minor Test Series',
           bannerUrl: uploadBannerUrl || targetFolder?.bannerUrl || parsed?.metadata.bannerUrl,
+          hasPlayablePaper: true,
         };
         setDraftMeta(nextDraftMeta);
         setDraftQuestions(resolvedQuestions);
-        // Immediately pre-stage rawHtml & questions on the server in the background so Publish is instant!
-        prestageTestHtmlOnServer(nextDraftMeta, resolvedQuestions, htmlText);
+        // Only background pre-stage small (<= 3MB) HTML files; large 20MB+ files stream cleanly on Publish with progress bar
+        if (!streamResult.isLargeFile && streamResult.rawHtml) {
+          prestageTestHtmlOnServer(nextDraftMeta, resolvedQuestions, streamResult.rawHtml);
+        }
         showToast(
-          parsed && parsed.questions.length > 0
-            ? `Extracted ${totalQs} bilingual NEET questions + Exact HTML (${formatDataSize(file.size)}) from ${file.name}!`
-            : `Loaded Exact HTML interactive test (${totalQs} Qs · ${formatDataSize(file.size)}) from ${file.name}!`,
+          streamResult.isLargeFile
+            ? `Loaded large ${formatDataSize(file.size)} HTML test (${totalQs} Qs) in Zero-Crash Stream Mode! Click Publish or Republish below.`
+            : parsed && parsed.questions.length > 0
+              ? `Extracted ${totalQs} bilingual NEET questions + Exact HTML (${formatDataSize(file.size)}) from ${file.name}!`
+              : `Loaded Exact HTML interactive test (${totalQs} Qs · ${formatDataSize(file.size)}) from ${file.name}!`,
           'success'
         );
         setIsParsingFile(false);
         return;
       } else {
+        draftHtmlFileRef.current = null;
+        setDraftFileSizeBytes(file.size);
         setDraftRawHtml('');
       }
 
-      // 2. If PDF file in default Normal PDF mode -> keep 100% as exact original PDF (zero conversion!)
+      // 2. If PDF file in default Normal PDF mode (or large >8MB PDF where base64 OMR would OOM browser) -> keep 100% as exact original PDF!
       const isPdfFile = lowerName.endsWith('.pdf') || mime === 'application/pdf';
       const cleanTitle = file.name.replace(/\.(pdf|html?)$/i, '').replace(/[_-]+/g, ' ').trim();
       const targetFolder =
@@ -1551,11 +2364,11 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           ? folders.find((f) => f.id === selectedAdminFolderId)
           : folders[0]);
 
-      if (isPdfFile && pdfUploadMode === 'normal_pdf') {
+      if (isPdfFile && (pdfUploadMode === 'normal_pdf' || file.size > 6 * 1024 * 1024)) {
         if (draftPdf?.previewUrl) {
           URL.revokeObjectURL(draftPdf.previewUrl);
         }
-        const previewUrl = URL.createObjectURL(file);
+        const previewUrl = file.size <= 12 * 1024 * 1024 ? URL.createObjectURL(file) : '';
         setDraftMeta(null);
         setDraftQuestions([]);
         setDraftPdf({
@@ -1569,11 +2382,19 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           previewUrl,
         });
         showToast(
-          `Exact PDF "${file.name}" (${formatDataSize(file.size)}) ready! Confirm folder & publish as Same PDF.`,
+          file.size > 6 * 1024 * 1024 && pdfUploadMode !== 'normal_pdf'
+            ? `Large ${formatDataSize(file.size)} PDF switched to Zero-Crash Exact PDF Stream mode! Confirm folder & publish.`
+            : `Exact PDF "${file.name}" (${formatDataSize(file.size)}) ready! Confirm folder & publish as Same PDF.`,
           'success'
         );
         setIsParsingFile(false);
         return;
+      }
+
+      if (file.size > 10 * 1024 * 1024) {
+        throw new Error(
+          `Large ${formatDataSize(file.size)} file must be an .html or .pdf file for Zero-Crash Streaming Upload.`
+        );
       }
 
       const arrayBuffer = await file.arrayBuffer();
@@ -1702,13 +2523,41 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     }
   };
 
-  const handlePublishDraft = async () => {
+  const handlePublishDraft = async (overrideRepublishTargetId?: string) => {
     if (!draftMeta || draftQuestions.length === 0) return;
     setIsPublishing(true);
+    const activeRepublishId =
+      overrideRepublishTargetId !== undefined ? overrideRepublishTargetId : draftRepublishTargetId;
+    const existingTarget = activeRepublishId
+      ? tests.find((t) => t.id === activeRepublishId)
+      : undefined;
+    const streamFile = draftHtmlFileRef.current;
+
+    if (streamFile && streamFile.size > 0) {
+      setSinglePublishProgress({
+        loaded: 0,
+        total: streamFile.size,
+        label: existingTarget
+          ? `Republishing ${formatDataSize(streamFile.size)} live...`
+          : `Uploading ${formatDataSize(streamFile.size)} safely...`,
+      });
+    }
+
     try {
       const totalQs = Math.max(draftQuestions.length, draftMeta.totalQuestions || 0);
       const updatedMeta: CbtTestMeta = {
         ...draftMeta,
+        ...(existingTarget
+          ? {
+              id: existingTarget.id,
+              openCount: existingTarget.openCount || 0,
+              playCount: existingTarget.playCount || 0,
+              completionCount: existingTarget.completionCount || 0,
+              totalScoreSum: existingTarget.totalScoreSum || 0,
+              highScore: existingTarget.highScore || 0,
+              createdAt: existingTarget.createdAt || Date.now(),
+            }
+          : {}),
         difficulty: draftMeta.difficulty || 'Medium',
         folderId: draftMeta.folderId || folders[0]?.id || 'folder_prayas',
         folderName:
@@ -1725,11 +2574,66 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         maxMarks: totalQs * draftMeta.correctMarks,
         scheduledAt:
           draftMeta.scheduledAt && draftMeta.scheduledAt > 0 ? draftMeta.scheduledAt : 0,
+        hasPlayablePaper: true,
+        updatedAt: Date.now(),
       };
-      await onSaveTest(updatedMeta, draftQuestions, draftRawHtml || undefined, {
-        awaitServerSync: true,
-        explicitAdminCreate: true,
-      });
+      const shouldUploadToDrive =
+        autoUploadToDrive &&
+        Boolean(streamFile || (draftRawHtml && draftRawHtml.length > 200)) &&
+        (await ensureDriveConnectedForAutoUpload(false));
+      if (shouldUploadToDrive) {
+        const htmlBlob = streamFile || new Blob([draftRawHtml], { type: 'text/html' });
+        const targetFolderObj = folders.find((f) => f.id === updatedMeta.folderId) || folders[0];
+        const driveFolderId = await resolveDriveFolderForPortalFolder(targetFolderObj);
+        const driveUploaded = await uploadFileToGoogleDrive(htmlBlob, {
+          fileName: `${updatedMeta.id}_${updatedMeta.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 60)}.html`,
+          mimeType: 'text/html',
+          folderId: driveFolderId,
+          existingFileId: existingTarget?.driveFileId,
+          makePublic: true,
+          onProgress: (loaded, total) => {
+            setSinglePublishProgress({
+              loaded,
+              total: Math.max(1, total),
+              label: `Uploading "${updatedMeta.title}" to Google Drive...`,
+            });
+          },
+        });
+        updatedMeta.driveFileId = driveUploaded.id;
+        updatedMeta.driveFileName = driveUploaded.name;
+        updatedMeta.driveFileSize = driveUploaded.size || htmlBlob.size;
+        updatedMeta.driveSyncedAt = Date.now();
+        updatedMeta.storageSource = 'google-drive';
+        // Zero Server Disk Mode: Save only metadata on server, paper stays in Google Drive
+        await onSaveTest(updatedMeta, [], undefined, {
+          awaitServerSync: true,
+          explicitAdminCreate: true,
+          skipLocalVault: true,
+        });
+        await persistDriveLinkOnServer(updatedMeta.id, {
+          driveFileId: driveUploaded.id,
+          driveFileName: driveUploaded.name,
+          driveFileSize: driveUploaded.size || htmlBlob.size,
+        });
+      } else {
+        await onSaveTest(updatedMeta, draftQuestions, streamFile ? undefined : draftRawHtml || undefined, {
+          awaitServerSync: true,
+          explicitAdminCreate: true,
+          skipLocalVault: Boolean(streamFile),
+          rawHtmlFile: streamFile || undefined,
+          onProgress: (loaded, total) => {
+            setSinglePublishProgress({
+              loaded,
+              total: Math.max(1, total),
+              label: existingTarget
+                ? `Republishing "${updatedMeta.title}"...`
+                : `Publishing "${updatedMeta.title}"...`,
+            });
+          },
+        });
+      }
+
+      await onRefreshPortal?.();
 
       if (notifyOnPublish) {
         const isScheduledFuture =
@@ -1743,31 +2647,43 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             })
           : '';
         void onSendNotification({
-          title: isScheduledFuture
-            ? `📅 Test Scheduled: ${updatedMeta.title}`
-            : `🔥 New Test Live: ${updatedMeta.title}`,
-          message: isScheduledFuture
-            ? `${updatedMeta.subject} (${updatedMeta.totalQuestions} Qs · ${updatedMeta.maxMarks} Marks) is scheduled for ${schedStr}. Be ready on Vs Test!`
-            : `${updatedMeta.subject} (${updatedMeta.totalQuestions} Qs · ${updatedMeta.maxMarks} Marks) is now LIVE on Vs Test! Open the app to attempt now.`,
+          title: existingTarget
+            ? `🔄 Republished LIVE: ${updatedMeta.title}`
+            : isScheduledFuture
+              ? `📅 Test Scheduled: ${updatedMeta.title}`
+              : `🔥 New Test Live: ${updatedMeta.title}`,
+          message: existingTarget
+            ? `"${updatedMeta.title}" (${updatedMeta.totalQuestions} Qs · ${updatedMeta.maxMarks} Marks) has been republished & updated LIVE on Vs Test!`
+            : isScheduledFuture
+              ? `${updatedMeta.subject} (${updatedMeta.totalQuestions} Qs · ${updatedMeta.maxMarks} Marks) is scheduled for ${schedStr}. Be ready on Vs Test!`
+              : `${updatedMeta.subject} (${updatedMeta.totalQuestions} Qs · ${updatedMeta.maxMarks} Marks) is now LIVE on Vs Test! Open the app to attempt now.`,
           targetBatch: 'All Batches',
           testId: updatedMeta.id,
           testTitle: updatedMeta.title,
         }).catch(() => {});
       }
 
+      draftHtmlFileRef.current = null;
+      setDraftFileSizeBytes(0);
+      setDraftRepublishTargetId('');
       setDraftMeta(null);
       setDraftQuestions([]);
       setDraftRawHtml('');
       setActiveSubTab('manage');
       showToast(
-        updatedMeta.scheduledAt && updatedMeta.scheduledAt > Date.now()
-          ? `Scheduled "${updatedMeta.title}" & synced to all student phones!`
-          : `Published "${updatedMeta.title}" & synced to all student phones!`,
+        existingTarget
+          ? `🔄 Republished "${updatedMeta.title}" LIVE & synced to all student phones!`
+          : updatedMeta.scheduledAt && updatedMeta.scheduledAt > Date.now()
+            ? `Scheduled "${updatedMeta.title}" & synced to all student phones!`
+            : `Published "${updatedMeta.title}" & synced to all student phones!`,
         'success'
       );
-    } catch {
-      showToast('Error saving test to database', 'error');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error saving test to database';
+      setUploadError(msg);
+      showToast(msg, 'error');
     } finally {
+      setSinglePublishProgress(null);
       setIsPublishing(false);
     }
   };
@@ -1801,51 +2717,102 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
   const handlePublishDraftPdf = async () => {
     if (!draftPdf) return;
     setIsPublishing(true);
+    setSinglePublishProgress({
+      loaded: 0,
+      total: Math.max(1, draftPdf.file.size),
+      label: `Uploading PDF "${draftPdf.title || draftPdf.file.name}" (${formatDataSize(draftPdf.file.size)}) to Google Drive...`,
+    });
     try {
       const targetFolderObj = folders.find((f) => f.id === draftPdf.folderId) || folders[0];
-      const pdfRes = await uploadNormalPdfFileToServer(draftPdf.file, {
-        fileName: draftPdf.file.name,
-        folderId: targetFolderObj?.id || 'folder_prayas',
-        asStandaloneCard: true,
-        title: draftPdf.title.trim() || draftPdf.file.name,
-        subject: draftPdf.subject.trim() || 'Normal PDF Document',
-        chapter: draftPdf.chapter.trim() || draftPdf.file.name,
-        isPinned: draftPdf.isPinned,
-        scheduledAt: draftPdf.scheduledAt > 0 ? draftPdf.scheduledAt : 0,
-      });
-      if (!pdfRes || !pdfRes.ok) {
-        throw new Error('Could not upload Normal PDF to server.');
-      }
-      if (uploadBannerUrl && pdfRes.testCard) {
-        await onSaveTest(
-          { ...pdfRes.testCard, bannerUrl: uploadBannerUrl },
-          undefined,
-          undefined,
-          { awaitServerSync: true }
-        );
-      }
-      if (notifyOnPublish && pdfRes.testCard) {
-        await onSendNotification({
-          title: `📄 New PDF Uploaded: ${pdfRes.testCard.title}`,
-          message: `${pdfRes.testCard.title} (Exact PDF) is now available in "${targetFolderObj?.name || 'Vs Tests'}" folder!`,
-          targetBatch: 'All Batches',
-          testId: pdfRes.testCard.id,
-          testTitle: pdfRes.testCard.title,
+      const canUseDrive = await ensureDriveConnectedForAutoUpload(false);
+      if (canUseDrive) {
+        const driveFolderId = await resolveDriveFolderForPortalFolder(targetFolderObj);
+        const newPdfTestId = `drv_pdf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const uploadedPdf = await uploadFileToGoogleDrive(draftPdf.file, {
+          fileName: draftPdf.file.name,
+          mimeType: 'application/pdf',
+          folderId: driveFolderId,
+          makePublic: true,
+          onProgress: (loaded, total) => {
+            setSinglePublishProgress({
+              loaded,
+              total: Math.max(1, total),
+              label: `Uploading PDF "${draftPdf.title || draftPdf.file.name}" to Google Drive...`,
+            });
+          },
         });
+        const pdfDriveMeta: CbtTestMeta = {
+          id: newPdfTestId,
+          title: draftPdf.title.trim() || draftPdf.file.name.replace(/\.pdf$/i, ''),
+          subTitle: `${targetFolderObj?.name || 'Google Drive'} · PDF Document`,
+          chapter: draftPdf.chapter.trim() || draftPdf.file.name,
+          subject: draftPdf.subject.trim() || 'Normal PDF Document',
+          difficulty: 'Medium',
+          folderId: targetFolderObj?.id || 'folder_prayas',
+          folderName: targetFolderObj?.name || 'Google Drive Tests',
+          bannerUrl: uploadBannerUrl || targetFolderObj?.bannerUrl || undefined,
+          isPinned: draftPdf.isPinned,
+          pinnedAt: draftPdf.isPinned ? Date.now() : 0,
+          totalQuestions: 0,
+          maxMarks: 0,
+          correctMarks: 4,
+          negativeMarks: 1,
+          durationMinutes: 180,
+          openCount: 0,
+          playCount: 0,
+          completionCount: 0,
+          isPdfOnly: true,
+          attachmentPdfId: `pdf_${newPdfTestId}`,
+          attachmentPdfName: draftPdf.file.name,
+          drivePdfFileId: uploadedPdf.id,
+          driveFileName: uploadedPdf.name,
+          driveFileSize: uploadedPdf.size || draftPdf.file.size,
+          driveSyncedAt: Date.now(),
+          storageSource: 'google-drive',
+          hasPlayablePaper: true,
+          scheduledAt: draftPdf.scheduledAt > 0 ? draftPdf.scheduledAt : 0,
+          createdAt: Date.now(),
+        };
+        await onSaveTest(pdfDriveMeta, [], undefined, {
+          awaitServerSync: true,
+          explicitAdminCreate: true,
+          skipLocalVault: true,
+        });
+        await persistDriveLinkOnServer(pdfDriveMeta.id, {
+          drivePdfFileId: uploadedPdf.id,
+          driveFileName: uploadedPdf.name,
+          driveFileSize: uploadedPdf.size || draftPdf.file.size,
+        });
+        if (notifyOnPublish) {
+          await onSendNotification({
+            title: `📄 New PDF Uploaded: ${pdfDriveMeta.title}`,
+            message: `${pdfDriveMeta.title} (Exact PDF) is now available in "${targetFolderObj?.name || 'Vs Tests'}" folder!`,
+            targetBatch: 'All Batches',
+            testId: pdfDriveMeta.id,
+            testTitle: pdfDriveMeta.title,
+          });
+        }
+        if (draftPdf.previewUrl) {
+          URL.revokeObjectURL(draftPdf.previewUrl);
+        }
+        setDraftPdf(null);
+        await onRefreshPortal?.();
+        setActiveSubTab('manage');
+        showToast(
+          `Exact PDF "${pdfDriveMeta.title}" uploaded to Google Drive in "${targetFolderObj?.name || 'Folder'}" (0 B server disk)!`,
+          'success'
+        );
+        return;
       }
-      if (draftPdf.previewUrl) {
-        URL.revokeObjectURL(draftPdf.previewUrl);
-      }
-      setDraftPdf(null);
-      await onRefreshPortal?.();
-      setActiveSubTab('manage');
+
+      throw new Error('Please connect Google Drive first so PDFs are stored in your Google Drive folder with 0 B server disk usage.');
+    } catch (err) {
       showToast(
-        `Exact PDF "${pdfRes.testCard?.title || draftPdf.file.name}" published as Same PDF in "${targetFolderObj?.name || 'Folder'}"!`,
-        'success'
+        err instanceof Error ? err.message : 'Failed to upload PDF file. Please try again.',
+        'error'
       );
-    } catch {
-      showToast('Failed to upload PDF file. Please try again.', 'error');
     } finally {
+      setSinglePublishProgress(null);
       setIsPublishing(false);
     }
   };
@@ -1873,11 +2840,29 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
     if (!editingTest) return;
     setIsPublishing(true);
     try {
+      const originalTest = tests.find((t) => t.id === editingTest.id);
+      const matchedFolder = folders.find((f) => f.id === editingTest.folderId);
+      const driveIdToMove = editingTest.driveFileId || editingTest.drivePdfFileId;
+      if (
+        driveIdToMove &&
+        originalTest &&
+        originalTest.folderId !== editingTest.folderId &&
+        matchedFolder &&
+        isDriveConnected()
+      ) {
+        try {
+          const oldFolder = folders.find((f) => f.id === originalTest.folderId);
+          const newDriveFolderId = await resolveDriveFolderForPortalFolder(matchedFolder);
+          await moveDriveFile(driveIdToMove, newDriveFolderId, oldFolder?.driveFolderId);
+        } catch {
+          // continue metadata update even if Drive folder move is skipped
+        }
+      }
+
       if (editingTest.isPdfOnly) {
-        const matchedFolder = folders.find((f) => f.id === editingTest.folderId);
         const finalPdfMeta: CbtTestMeta = {
           ...editingTest,
-          folderName: matchedFolder?.name || editingTest.folderName || 'PRAYAS Minor Test Series',
+          folderName: matchedFolder?.name || editingTest.folderName || 'Google Drive Tests',
           totalQuestions: 0,
           maxMarks: 0,
           isPdfOnly: true,
@@ -1897,10 +2882,9 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         Number(editingTest.totalQuestions) || 0,
         1
       );
-      const matchedFolder = folders.find((f) => f.id === editingTest.folderId);
       const finalMeta: CbtTestMeta = {
         ...editingTest,
-        folderName: matchedFolder?.name || editingTest.folderName || 'PRAYAS Minor Test Series',
+        folderName: matchedFolder?.name || editingTest.folderName || 'Google Drive Tests',
         totalQuestions: resolvedQuestionsCount,
         maxMarks: resolvedQuestionsCount * (editingTest.correctMarks || 4),
       };
@@ -1954,11 +2938,55 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
   return (
     <div className="space-y-6 text-black dark:text-white">
+      {singlePublishProgress && activeSubTab !== 'upload' && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[75] w-[min(92vw,480px)] ice-glass-strong rounded-2xl p-4 shadow-2xl border-2 border-sky-400/70">
+          <div className="flex items-center justify-between gap-2 text-xs font-extrabold text-sky-900 dark:text-sky-200 mb-2">
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <Loader2 className="w-4 h-4 animate-spin text-sky-600 shrink-0" />
+              <span className="truncate">{singlePublishProgress.label}</span>
+            </span>
+            <span className="shrink-0 font-mono-tabular">
+              {formatDataSize(singlePublishProgress.loaded)} / {formatDataSize(singlePublishProgress.total)} (
+              {Math.min(
+                100,
+                Math.round(
+                  (singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) * 100
+                )
+              )}
+              %)
+            </span>
+          </div>
+          <div className="w-full h-2.5 rounded-full bg-sky-100 dark:bg-slate-800 overflow-hidden">
+            <div
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.max(
+                    4,
+                    Math.round(
+                      (singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) * 100
+                    )
+                  )
+                )}%`,
+              }}
+              className="h-full rounded-full bg-gradient-to-r from-sky-500 via-cyan-500 to-emerald-500 transition-all duration-150"
+            />
+          </div>
+        </div>
+      )}
       <input
         ref={reuploadInputRef}
         type="file"
         accept=".html,.htm"
         onChange={handleReuploadFileChange}
+        className="hidden"
+      />
+      <input
+        ref={bulkMatchReuploadInputRef}
+        type="file"
+        accept=".html,.htm,text/html"
+        multiple
+        onChange={(e) => void handleBulkMatchReuploadFiles(e)}
         className="hidden"
       />
       <input
@@ -2064,6 +3092,22 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
             <button
               type="button"
+              onClick={() => setActiveSubTab('drive')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition ${
+                activeSubTab === 'drive'
+                  ? 'ice-glow-btn'
+                  : 'text-black dark:text-white hover:bg-white/75 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Cloud className="w-4 h-4 text-sky-500" />
+              Google Drive
+              {driveConnected && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveSubTab('notifications')}
               className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition ${
                 activeSubTab === 'notifications'
@@ -2105,7 +3149,21 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isRepostingAllLive}
+              onClick={() => void handleRepostAllTestsLive()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-60 text-white shadow-md text-xs font-extrabold transition cursor-pointer"
+              title="Unlock any scheduled tests, refresh all papers, and publish all tests LIVE to all students"
+            >
+              {isRepostingAllLive ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              <span>{isRepostingAllLive ? 'Going Live...' : 'Repost & Live All'}</span>
+            </button>
             {onBackToStudentPortal && (
               <button
                 type="button"
@@ -2127,6 +3185,107 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           </div>
         </div>
       </div>
+
+      {/* 1-Click Master Google Drive Folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) Import & Auto-Sync Bar */}
+      {activeSubTab !== 'drive' && (
+        <div className="ice-glass-strong rounded-2xl p-3.5 sm:p-4 border-2 border-emerald-300/90 dark:border-emerald-700/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+              <Cloud className="w-5 h-5" />
+            </div>
+            <div className="text-xs sm:text-sm">
+              <div className="font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                <span>
+                  Google Drive Master Folder Linked (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-extrabold">
+                  {tests.length} Tests Live · {folders.length} Folders
+                </span>
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 text-xs mt-0.5">
+                Import all folders, HTML/PDF tests &amp; syllabus PDFs directly from your Google Drive folder in 1 click. All new tests uploaded here also save into their matching Drive subfolder automatically.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <a
+              href="https://drive.google.com/drive/folders/1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-extrabold shadow-sm transition"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-sky-600" />
+              Open Drive Folder
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSubTab('drive');
+                setDriveRootSyncTrigger((c) => c + 1);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white text-xs font-black shadow-md transition cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {driveConnected
+                ? 'Import & Activate All Tests + Syllabus from Drive'
+                : 'Connect Drive & Import All Folders, Tests + Syllabus'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Global Missing HTML Quick-Fix Bar (visible on Analytics / Upload / Drive tabs too!) */}
+      {missingHtmlTests.length > 0 && activeSubTab !== 'manage' && (
+        <div className="ice-glass-strong rounded-2xl p-3.5 sm:p-4 border-2 border-amber-300/90 dark:border-amber-700/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="text-xs sm:text-sm">
+              <div className="font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                <span>
+                  ⚠️ {missingHtmlTests.length} Test{missingHtmlTests.length > 1 ? 's' : ''} Missing HTML
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-extrabold">
+                  {Math.max(0, tests.length - missingHtmlTests.length)} Playable
+                </span>
+              </div>
+              <div className="text-slate-600 dark:text-slate-300 text-xs mt-0.5">
+                {missingRecoveryState?.running
+                  ? `${missingRecoveryState.label} (${missingRecoveryState.current}/${missingRecoveryState.total}, ${missingRecoveryState.recovered} recovered)`
+                  : '1 click me Google Drive / Cache se auto-recover karein ya apni .html files bulk upload karke Google Drive par fix karein.'}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={Boolean(missingRecoveryState?.running)}
+              onClick={() => void handleAutoRecoverMissingHtml()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Auto-Recover (Drive / Cache)
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(missingRecoveryState?.running)}
+              onClick={() => bulkMatchReuploadInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Bulk Upload HTML → Drive
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('manage')}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700 text-xs font-extrabold transition cursor-pointer"
+            >
+              Manage ({missingHtmlTests.length})
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* =====================================================================
           TAB 1: ANALYTICS TAB (Simple Chart of Test Opens & Plays by Students)
@@ -2510,6 +3669,93 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
          ===================================================================== */}
       {activeSubTab === 'upload' && (
         <div className="space-y-6">
+          {/* Google Drive Storage Quick Status Bar */}
+          <div className="ice-glass rounded-2xl p-3.5 sm:p-4 border border-sky-200/80 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                <Cloud className="w-5 h-5" />
+              </div>
+              <div className="text-xs sm:text-sm">
+                <div className="font-extrabold text-slate-900 dark:text-white">
+                  {driveConnected
+                    ? `Google Drive Connected (${driveConnectedEmail || 'Active'})`
+                    : 'Use Google Drive Storage to avoid app storage limits'}
+                </div>
+                <div className="text-slate-600 dark:text-slate-400 text-xs">
+                  {driveConnected && autoUploadToDrive
+                    ? 'New HTML & PDF uploads will save straight to your Google Drive folder (0 MB server disk used).'
+                    : 'Connect your Google Drive to store unlimited large test papers in your own Drive.'}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoUploadToDrive}
+                  onChange={(e) => setAutoUploadToDrive(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-sky-600"
+                />
+                Auto-Save to Drive
+              </label>
+              {!driveConnected && (
+                <button
+                  type="button"
+                  onClick={() => void ensureDriveConnectedForAutoUpload(true)}
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold transition cursor-pointer shadow-sm"
+                >
+                  Sign in with Google Drive
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('drive')}
+                className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold transition cursor-pointer"
+              >
+                {driveConnected ? 'Manage Drive' : 'Drive Panel'}
+              </button>
+            </div>
+          </div>
+
+          {/* Student Upload Notification ON/OFF Switch (Applies to Single, Bulk, PDF & Drive Auto-Publish) */}
+          <div className="ice-glass rounded-2xl p-3.5 sm:p-4 border border-slate-200/80 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  notifyOnPublish
+                    ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {notifyOnPublish ? <Bell className="w-5 h-5" /> : <BellOff className="w-5 h-5" />}
+              </div>
+              <div className="text-xs sm:text-sm">
+                <div className="font-extrabold text-slate-900 dark:text-white">
+                  Upload Notification to Students (टेस्ट अपलोड नोटिफिकेशन)
+                </div>
+                <div className="text-slate-600 dark:text-slate-400 text-xs">
+                  {notifyOnPublish
+                    ? 'ON · Test upload/publish hote hi sabhi students ko notification jayega.'
+                    : 'OFF · Silent upload mode — students ko koi notification nahi bheja jayega.'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setNotifyOnPublish(!notifyOnPublish)}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold transition cursor-pointer shadow-sm ${
+                  notifyOnPublish
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    : 'bg-amber-100 hover:bg-amber-200 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
+                }`}
+              >
+                {notifyOnPublish ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
+                {notifyOnPublish ? 'Notification: ON' : 'Notification: OFF'}
+              </button>
+            </div>
+          </div>
+
           {/* 10,000 MB (10 GB) High-Speed Engine Telemetry Banner */}
           <div className="ice-glass-strong rounded-3xl p-4 sm:p-5 border border-sky-300/80 dark:border-slate-700">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -2556,11 +3802,70 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   />
                 </div>
                 <span className="text-[11px] text-black/70 dark:text-white/75 mt-1">
-                  {tests.length} Tests Active · 10,000 MB Persistent Vault Unlocked
+                  {tests.length} Tests Active · 20MB–100MB+ Zero-Crash Stream Ready
                 </span>
               </div>
             </div>
           </div>
+
+          {/* Republish & Go Live Control Panel (Always Visible in Publish Tab!) */}
+          {tests.length > 0 && (
+            <div className="ice-glass-strong rounded-3xl p-4 sm:p-5 border-2 border-emerald-300/80 dark:border-emerald-700/70">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Republish &amp; Live Controls (टेस्ट रीपब्लिश / लाइव करें)
+                  </div>
+                  <p className="text-xs text-black/75 dark:text-white/80 mt-0.5">
+                    Instantly republish any existing test live (unlocks schedule, refreshes paper cache &amp; notifies students) or republish all {tests.length} tests at once.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={quickRepublishTestId || tests[0]?.id || ''}
+                    onChange={(e) => setQuickRepublishTestId(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-emerald-300 dark:border-slate-600 text-xs font-bold text-black dark:text-white max-w-[260px] truncate"
+                  >
+                    {tests.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title} ({t.totalQuestions} Qs)
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={Boolean(republishingTestId)}
+                    onClick={() => {
+                      const target = tests.find((t) => t.id === (quickRepublishTestId || tests[0]?.id));
+                      if (target) void handleRepublishSingleTest(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                  >
+                    {republishingTestId ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{republishingTestId ? 'Republishing...' : 'Republish Selected Test'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRepostingAllLive}
+                    onClick={() => void handleRepostAllTestsLive()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-emerald-600 hover:from-sky-500 hover:to-emerald-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                  >
+                    {isRepostingAllLive ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isRepostingAllLive ? 'Republishing All...' : `Republish All (${tests.length}) Live`}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div
             onDragOver={(e) => {
@@ -2807,6 +4112,48 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 Supports Drag &amp; Drop · .HTML · .HTM · .PDF · .JSON · .TXT · Exact Original HTML UI Preserved
               </p>
 
+              {/* Live Large-File Scan Progress Bar (while reading 20MB–100MB+ HTML safely in 1MB slices) */}
+              {!draftMeta && singlePublishProgress && (
+                <div className="mt-4 p-4 rounded-2xl bg-sky-50/95 dark:bg-slate-900/95 border-2 border-sky-400 text-left space-y-2 shadow-sm">
+                  <div className="flex items-center justify-between text-xs font-extrabold text-sky-950 dark:text-sky-200">
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-600" />
+                      {singlePublishProgress.label}
+                    </span>
+                    <span className="font-mono-tabular">
+                      {formatDataSize(singlePublishProgress.loaded)} /{' '}
+                      {formatDataSize(singlePublishProgress.total)} (
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) *
+                            100
+                        )
+                      )}
+                      %)
+                    </span>
+                  </div>
+                  <div className="w-full h-3 rounded-full bg-sky-200/80 dark:bg-slate-800 overflow-hidden p-0.5">
+                    <div
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            4,
+                            Math.round(
+                              (singlePublishProgress.loaded /
+                                Math.max(1, singlePublishProgress.total)) *
+                                100
+                            )
+                          )
+                        )}%`,
+                      }}
+                      className="h-full rounded-full bg-gradient-to-r from-sky-500 via-cyan-500 to-emerald-500 transition-all duration-150"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Live 10,000 MB Batch Transfer Console (Progress Bar, MB/GB Counter, Speed, ETA, Pause/Resume/Cancel) */}
               {batchUploadProgress && (
                 <div className="mt-4 p-5 rounded-2xl bg-sky-50/95 dark:bg-slate-900/95 border-2 border-sky-400 dark:border-sky-500 text-left space-y-3 shadow-md">
@@ -2915,7 +4262,14 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onPreviewNormalPdf?.(draftPdf.previewUrl, draftPdf.title || draftPdf.file.name)}
+                    onClick={() => {
+                      let url = draftPdf.previewUrl;
+                      if (!url) {
+                        url = URL.createObjectURL(draftPdf.file);
+                        setDraftPdf((prev) => (prev ? { ...prev, previewUrl: url } : prev));
+                      }
+                      onPreviewNormalPdf?.(url, draftPdf.title || draftPdf.file.name);
+                    }}
                     className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-extrabold"
                   >
                     <Eye className="w-4 h-4" /> Preview Exact PDF
@@ -3022,37 +4376,61 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
           {/* Draft Preview & Customization Panel before Publishing */}
           {draftMeta && (
-            <div className="ice-glass-strong rounded-3xl p-6 md:p-8 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-sky-200 pb-4">
+            <div className="ice-glass-strong rounded-3xl p-6 md:p-8 space-y-6 border-2 border-sky-400/70">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-sky-200 dark:border-slate-700 pb-4">
                 <div>
-                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-700">
-                    Verified & Normalized · {draftQuestions.length} Questions Ready
-                  </span>
-                  <h4 className="text-xl font-extrabold text-slate-900 mt-0.5">
-                    Configure Test Details & Publish
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      Verified &amp; Normalized · {draftQuestions.length} Questions Ready
+                    </span>
+                    {draftFileSizeBytes > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-sky-100 text-sky-900 border border-sky-300 text-[11px] font-extrabold font-mono-tabular">
+                        {formatDataSize(draftFileSizeBytes)}
+                        {draftFileSizeBytes > 3 * 1024 * 1024 ? ' · Zero-Crash Stream' : ''}
+                      </span>
+                    )}
+                  </div>
+                  <h4 className="text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">
+                    Configure Test Details &amp; Publish / Republish
                   </h4>
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
+                    disabled={isPublishing}
                     onClick={() => {
+                      draftHtmlFileRef.current = null;
+                      setDraftFileSizeBytes(0);
+                      setDraftRepublishTargetId('');
                       setDraftMeta(null);
                       setDraftQuestions([]);
+                      setDraftRawHtml('');
                     }}
-                    className="px-4 py-2.5 rounded-xl ice-glass text-slate-700 text-xs sm:text-sm font-semibold"
+                    className="px-4 py-2.5 rounded-xl ice-glass text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-semibold"
                   >
                     Discard
                   </button>
                   <button
                     type="button"
                     disabled={isPublishing}
-                    onClick={handlePublishDraft}
-                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl ice-glow-btn text-xs sm:text-sm font-bold"
+                    onClick={() => void handlePublishDraft()}
+                    className={`inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold shadow-md transition disabled:opacity-50 ${
+                      draftRepublishTargetId
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        : 'ice-glow-btn'
+                    }`}
                   >
                     {isPublishing ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> Saving...
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        {singlePublishProgress
+                          ? `${Math.min(100, Math.round((singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) * 100))}%`
+                          : 'Saving...'}
+                      </>
+                    ) : draftRepublishTargetId ? (
+                      <>
+                        <RefreshCw className="w-4 h-4" /> Republish &amp; Replace Live
                       </>
                     ) : (
                       <>
@@ -3062,6 +4440,111 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Publish Mode Selector: Publish New Test vs Republish / Replace Existing Test */}
+              {tests.length > 0 && (
+                <div className="p-4 rounded-2xl bg-emerald-50/80 dark:bg-slate-900/90 border border-emerald-300/80 dark:border-emerald-700/70 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Publish Action (नया पब्लिश या पुराना टेस्ट रीपब्लिश करें)
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDraftRepublishTargetId('')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border transition ${
+                          !draftRepublishTargetId
+                            ? 'bg-sky-600 text-white border-sky-500 shadow-sm'
+                            : 'bg-white dark:bg-slate-800 text-black dark:text-white border-sky-200 dark:border-slate-700'
+                        }`}
+                      >
+                        ✨ Publish as New Test
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDraftRepublishTargetId(draftRepublishTargetId || tests[0]?.id || '')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border transition ${
+                          draftRepublishTargetId
+                            ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm'
+                            : 'bg-white dark:bg-slate-800 text-black dark:text-white border-emerald-200 dark:border-slate-700'
+                        }`}
+                      >
+                        🔄 Republish / Replace Existing Test
+                      </button>
+                    </div>
+                  </div>
+                  {draftRepublishTargetId && (
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <label className="text-xs font-bold text-black dark:text-white shrink-0">
+                        Select Test to Republish:
+                      </label>
+                      <select
+                        value={draftRepublishTargetId}
+                        onChange={(e) => {
+                          const targetId = e.target.value;
+                          setDraftRepublishTargetId(targetId);
+                          const match = tests.find((t) => t.id === targetId);
+                          if (match && draftMeta) {
+                            setDraftMeta({
+                              ...draftMeta,
+                              title: match.title,
+                              folderId: match.folderId || draftMeta.folderId,
+                              folderName: match.folderName || draftMeta.folderName,
+                            });
+                          }
+                        }}
+                        className="flex-1 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-emerald-300 dark:border-slate-600 text-xs sm:text-sm font-bold text-black dark:text-white"
+                      >
+                        {tests.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            🔄 {t.title} ({t.totalQuestions} Qs)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Live Streaming Progress Bar for 20MB+ Single Test Publish */}
+              {singlePublishProgress && (
+                <div className="p-4 rounded-2xl bg-sky-50/95 dark:bg-slate-900 border-2 border-sky-400 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-extrabold text-sky-950 dark:text-sky-200">
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-600" />
+                      {singlePublishProgress.label}
+                    </span>
+                    <span className="font-mono-tabular">
+                      {formatDataSize(singlePublishProgress.loaded)} / {formatDataSize(singlePublishProgress.total)} (
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) * 100
+                        )
+                      )}
+                      %)
+                    </span>
+                  </div>
+                  <div className="w-full h-3 rounded-full bg-sky-200/80 dark:bg-slate-800 overflow-hidden p-0.5">
+                    <div
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            4,
+                            Math.round(
+                              (singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) *
+                                100
+                            )
+                          )
+                        )}%`,
+                      }}
+                      className="h-full rounded-full bg-gradient-to-r from-sky-500 via-cyan-500 to-emerald-500 transition-all duration-150"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Metadata Form */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -3308,6 +4791,52 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* Bottom Sticky/Visible Publish & Republish Action Bar */}
+              <div className="pt-4 border-t border-sky-200 dark:border-slate-700 flex flex-wrap items-center justify-end gap-3">
+                <button
+                  type="button"
+                  disabled={isPublishing}
+                  onClick={() => {
+                    draftHtmlFileRef.current = null;
+                    setDraftFileSizeBytes(0);
+                    setDraftRepublishTargetId('');
+                    setDraftMeta(null);
+                    setDraftQuestions([]);
+                    setDraftRawHtml('');
+                  }}
+                  className="px-4 py-2.5 rounded-xl ice-glass text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-semibold"
+                >
+                  Discard Draft
+                </button>
+                <button
+                  type="button"
+                  disabled={isPublishing}
+                  onClick={() => void handlePublishDraft()}
+                  className={`inline-flex items-center gap-2 px-6 py-3 rounded-xl text-xs sm:text-sm font-extrabold shadow-md transition disabled:opacity-50 ${
+                    draftRepublishTargetId
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'ice-glow-btn'
+                  }`}
+                >
+                  {isPublishing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      {singlePublishProgress
+                        ? `Uploading ${Math.min(100, Math.round((singlePublishProgress.loaded / Math.max(1, singlePublishProgress.total)) * 100))}%...`
+                        : 'Publishing...'}
+                    </>
+                  ) : draftRepublishTargetId ? (
+                    <>
+                      <RefreshCw className="w-4 h-4" /> Republish &amp; Replace Test Live
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" /> Publish Test Live Now
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -3337,17 +4866,35 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   e.preventDefault();
                   const cleanName = newFolderName.trim();
                   if (!cleanName) return;
+                  let driveFolderId: string | undefined;
+                  let driveFolderWebUrl: string | undefined;
+                  if (isDriveConnected()) {
+                    try {
+                      const ensured = await ensureSubfolderInVsStorage(cleanName, undefined, true);
+                      driveFolderId = ensured.id;
+                      driveFolderWebUrl = ensured.webViewLink;
+                    } catch {
+                      // non-fatal
+                    }
+                  }
                   const newFolder: TestFolder = {
                     id: `folder_${Date.now().toString(36)}`,
                     name: cleanName,
-                    description: newFolderDesc.trim() || 'NEET 2027 Test Series Folder',
+                    description: newFolderDesc.trim() || 'NEET Test Series Folder',
+                    ...(driveFolderId ? { driveFolderId } : {}),
+                    ...(driveFolderWebUrl ? { driveFolderWebUrl } : {}),
                     createdAt: Date.now(),
                   };
                   await onSaveFolder(newFolder);
                   setNewFolderName('');
                   setNewFolderDesc('');
                   setSelectedAdminFolderId(newFolder.id);
-                  showToast(`Created folder "${cleanName}"!`, 'success');
+                  showToast(
+                    driveFolderId
+                      ? `Created folder "${cleanName}" & synced inside Google Drive!`
+                      : `Created folder "${cleanName}"!`,
+                    'success'
+                  );
                 }}
                 className="flex flex-wrap items-center gap-2"
               >
@@ -3661,6 +5208,124 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             )}
           </div>
 
+          {/* Missing HTML Recovery & Bulk Restore Center */}
+          {missingHtmlTests.length > 0 && (
+            <div className="ice-glass-strong rounded-3xl p-4 sm:p-5 border-2 border-amber-300/90 dark:border-amber-700/80 space-y-3.5 shadow-md">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <AlertCircle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                      <span>Missing HTML Recovery Center</span>
+                      <span className="px-2 py-0.5 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-xs font-extrabold">
+                        {missingHtmlTests.length} Tests Missing HTML
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                      In tests ka HTML file server storage 250 MB limit ke karan remove hua tha. Niche ek click se apne device/Drive se auto-recover karein, ya saare HTML files ek saath select karke auto-match upload karein{' '}
+                      {driveConnected ? '(Google Drive connected — 0 MB server space use hoga!)' : '(pehle Google Drive connect kar lein taaki storage full na ho)'}.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={Boolean(missingRecoveryState?.running)}
+                    onClick={() => void handleAutoRecoverMissingHtml()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                  >
+                    {missingRecoveryState?.running ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    Auto-Recover (Cache / Drive)
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(missingRecoveryState?.running)}
+                    onClick={() => bulkMatchReuploadInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Bulk Match &amp; Upload HTML
+                  </button>
+
+                  {!driveConnected && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubTab('drive')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      Connect Drive
+                    </button>
+                  )}
+
+                  {!confirmDeleteMissingCards ? (
+                    <button
+                      type="button"
+                      disabled={Boolean(missingRecoveryState?.running) || isDeletingMissingCards}
+                      onClick={() => setConfirmDeleteMissingCards(true)}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold transition cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Clean Empty Cards
+                    </button>
+                  ) : (
+                    <div className="inline-flex items-center gap-1.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 rounded-xl px-2.5 py-1">
+                      <span className="text-[11px] font-extrabold text-rose-800 dark:text-rose-200">
+                        Delete {missingHtmlTests.length} empty cards?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isDeletingMissingCards}
+                        onClick={() => void handleDeleteAllMissingHtmlCards()}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold cursor-pointer"
+                      >
+                        {isDeletingMissingCards ? 'Deleting...' : 'Confirm'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteMissingCards(false)}
+                        className="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {missingRecoveryState?.running && (
+                <div className="rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-sky-900 dark:text-sky-200">
+                    <span className="truncate">{missingRecoveryState.label}</span>
+                    <span className="shrink-0 ml-2">
+                      {missingRecoveryState.current}/{missingRecoveryState.total} · Recovered:{' '}
+                      {missingRecoveryState.recovered}
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-sky-200/70 dark:bg-sky-900 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-500 to-sky-600 transition-all"
+                      style={{
+                        width: `${Math.round(
+                          (missingRecoveryState.current / Math.max(1, missingRecoveryState.total)) *
+                            100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-lg font-extrabold text-black dark:text-white">
               {selectedAdminFolderId === 'ALL'
@@ -3860,16 +5525,32 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                             Move to Folder (फ़ोल्डर बदलें)
                           </label>
                           <select
-                            value={test.folderId || folders[0]?.id || 'folder_prayas'}
+                            value={test.folderId || folders[0]?.id || ''}
                             onChange={async (e) => {
-                              const targetFolder = folders.find((f) => f.id === e.target.value);
+                              const newFolderId = e.target.value;
+                              const targetFolder = folders.find((f) => f.id === newFolderId);
+                              const oldFolder = folders.find((f) => f.id === test.folderId);
+                              const driveIdToMove = test.driveFileId || test.drivePdfFileId;
+                              if (driveIdToMove && targetFolder && isDriveConnected()) {
+                                try {
+                                  const newDriveFolderId =
+                                    await resolveDriveFolderForPortalFolder(targetFolder);
+                                  await moveDriveFile(
+                                    driveIdToMove,
+                                    newDriveFolderId,
+                                    oldFolder?.driveFolderId
+                                  );
+                                } catch {
+                                  // continue updating portal folder metadata
+                                }
+                              }
                               await onSaveTest({
                                 ...test,
-                                folderId: e.target.value,
-                                folderName: targetFolder?.name || 'PRAYAS Minor Test Series',
+                                folderId: newFolderId,
+                                folderName: targetFolder?.name || 'Google Drive Tests',
                               });
                               showToast(
-                                `Moved "${test.title}" to folder "${targetFolder?.name || 'Folder'}"!`,
+                                `Moved "${test.title}" to folder "${targetFolder?.name || 'Folder'}" (synced in Google Drive)!`,
                                 'success'
                               );
                             }}
@@ -3991,6 +5672,21 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-sky-200/80 dark:border-slate-700">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={republishingTestId === test.id}
+                          onClick={() => void handleRepublishSingleTest(test)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm transition cursor-pointer"
+                          title="Republish this test LIVE right now & refresh cache on all student phones"
+                        >
+                          {republishingTestId === test.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          )}
+                          <span>{republishingTestId === test.id ? 'Republishing...' : 'Republish'}</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => openEditModal(test)}
@@ -4221,6 +5917,12 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
+                              if (
+                                (test.driveFileId || test.drivePdfFileId) &&
+                                !isDriveConnected()
+                              ) {
+                                await ensureDriveConnectedForAutoUpload(true);
+                              }
                               await onDeleteTest(test.id);
                               setConfirmDeleteId(null);
                             }}
@@ -5136,6 +6838,30 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           )}
         </div>
       )}
+
+      {/* =====================================================================
+          TAB: GOOGLE DRIVE CLOUD STORAGE (UNLIMITED TEST STORAGE)
+         ===================================================================== */}
+      <div className={activeSubTab === 'drive' ? 'block' : 'hidden'}>
+        <GoogleDriveStoragePanel
+          tests={tests}
+          folders={folders}
+          autoUploadToDrive={autoUploadToDrive}
+          onToggleAutoUploadToDrive={setAutoUploadToDrive}
+          notifyOnPublish={notifyOnPublish}
+          onToggleNotifyOnPublish={setNotifyOnPublish}
+          onSendNotification={onSendNotification}
+          onDriveConnectionChange={(connected, email) => {
+            setDriveConnected(connected);
+            setDriveConnectedEmail(email || '');
+          }}
+          onSaveFolder={onSaveFolder}
+          onSaveTest={onSaveTest}
+          onRefreshPortal={onRefreshPortal}
+          autoRunRootSyncCounter={driveRootSyncTrigger}
+          showToast={showToast}
+        />
+      </div>
 
       {/* =====================================================================
           TAB 5: WEBSITE LOGO, DOMAIN & PUBLIC SHARE LINK CONFIGURATOR

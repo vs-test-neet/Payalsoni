@@ -333,6 +333,38 @@ export async function getVaultDeletedTestIds(): Promise<Set<string>> {
   });
 }
 
+export async function unmarkTestDeletedInVault(testId: string): Promise<void> {
+  const db = await openVaultDb();
+  if (!db || !testId) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_DELETED, 'readwrite');
+      tx.objectStore(STORE_DELETED).delete(testId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function clearAllDeletedTestsInVault(): Promise<void> {
+  const db = await openVaultDb();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_DELETED, 'readwrite');
+      tx.objectStore(STORE_DELETED).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function purgeVaultTestPayloads(testIds: string[]): Promise<void> {
   const db = await openVaultDb();
   if (!db || !Array.isArray(testIds) || testIds.length === 0) return;
@@ -354,3 +386,78 @@ export async function purgeVaultTestPayloads(testIds: string[]): Promise<void> {
     }
   });
 }
+
+/**
+ * Permanently erases all tests (metadata, questions, and raw HTML) stored in IndexedDB Vault
+ * whose createdAt <= cutoffMs (or all entries if cutoffMs <= 0), and records their IDs as deleted
+ * so they can never be recovered or auto-synced back.
+ */
+export async function purgeAllVaultTestsBefore(cutoffMs: number): Promise<void> {
+  const db = await openVaultDb();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(
+        [STORE_META, STORE_QUESTIONS, STORE_HTML, STORE_DELETED],
+        'readwrite'
+      );
+      const metaStore = tx.objectStore(STORE_META);
+      const qStore = tx.objectStore(STORE_QUESTIONS);
+      const hStore = tx.objectStore(STORE_HTML);
+      const delStore = tx.objectStore(STORE_DELETED);
+
+      const metaReq = metaStore.getAll();
+      metaReq.onsuccess = () => {
+        const list = Array.isArray(metaReq.result) ? (metaReq.result as CbtTestMeta[]) : [];
+        const keptIds = new Set<string>();
+        const now = Date.now();
+        for (const item of list) {
+          if (!item || !item.id) continue;
+          const created = Number(item.createdAt || 0);
+          if (cutoffMs <= 0 || created <= cutoffMs) {
+            metaStore.delete(item.id);
+            qStore.delete(item.id);
+            hStore.delete(item.id);
+            delStore.put({ id: item.id, deletedAt: now });
+          } else {
+            keptIds.add(item.id);
+          }
+        }
+        // Also purge any orphan questions/HTML entries that aren't in keptIds
+        if (typeof qStore.getAllKeys === 'function') {
+          const qKeysReq = qStore.getAllKeys();
+          qKeysReq.onsuccess = () => {
+            const keys = Array.isArray(qKeysReq.result) ? qKeysReq.result : [];
+            for (const k of keys) {
+              const id = String(k || '');
+              if (id && !keptIds.has(id)) {
+                qStore.delete(id);
+                delStore.put({ id, deletedAt: now });
+              }
+            }
+          };
+        }
+        if (typeof hStore.getAllKeys === 'function') {
+          const hKeysReq = hStore.getAllKeys();
+          hKeysReq.onsuccess = () => {
+            const keys = Array.isArray(hKeysReq.result) ? hKeysReq.result : [];
+            for (const k of keys) {
+              const id = String(k || '');
+              if (id && !keptIds.has(id)) {
+                hStore.delete(id);
+                delStore.put({ id, deletedAt: now });
+              }
+            }
+          };
+        }
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+

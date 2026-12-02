@@ -18,6 +18,7 @@ import {
   increment,
   disableNetwork,
   enableNetwork,
+  setLogLevel,
   query,
   where,
   limit,
@@ -40,26 +41,56 @@ import {
   parseCbtHtmlFile,
 } from './utils/htmlTestParser';
 import {
+  clearAllDeletedTestsInVault,
   compactQuestionForStorage,
   getAllVaultTests,
   getVaultDeletedTestIds,
   getVaultTestHtml,
   getVaultTestQuestions,
   markTestDeletedInVault,
+  purgeAllVaultTestsBefore,
   purgeVaultTestPayloads,
   saveTestToVault,
+  unmarkTestDeletedInVault,
 } from './utils/permanentTestVault';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const configuredFirestoreDbId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-neeticeglasscbts-86989c8c-974a-441c-92b3-0712a15ed764';
+export const db = getFirestore(app, configuredFirestoreDbId);
 export const googleProvider = new GoogleAuthProvider();
 
-const FIRESTORE_QUOTA_COOLDOWN_KEY = 'vs_firestore_quota_cooldown_until_v1';
-const FIRESTORE_QUOTA_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+const FIRESTORE_QUOTA_COOLDOWN_KEY = 'vs_firestore_quota_cooldown_until_v2';
 const STUDENT_FS_WRITE_THROTTLE_KEY = 'vs_firestore_student_sync_ts_v1';
 let firestoreNetworkDisabledForQuota = false;
 let loggedQuotaPauseWarningThisSession = false;
+
+/**
+ * Google Cloud Firestore daily free-tier quotas reset at Midnight Pacific Time (America/Los_Angeles).
+ * Computing the exact next Pacific midnight + 5 min prevents futile retries on the same exhausted day.
+ */
+function computeNextPacificMidnightResetMs(): number {
+  const now = Date.now();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(new Date(now));
+    const h = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
+    const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+    const s = Number(parts.find((p) => p.type === 'second')?.value || 0);
+    const elapsedSecToday = h * 3600 + m * 60 + s;
+    const remainingSec = Math.max(3600, 86400 - elapsedSecToday + 300);
+    return now + remainingSec * 1000;
+  } catch {
+    return now + 12 * 60 * 60 * 1000;
+  }
+}
 
 function readPersistedQuotaCooldown(): number {
   try {
@@ -74,6 +105,11 @@ function readPersistedQuotaCooldown(): number {
 let firestoreQuotaCooldownUntil = readPersistedQuotaCooldown();
 
 function pauseFirestoreNetworkForQuota() {
+  try {
+    setLogLevel('silent');
+  } catch {
+    // ignore
+  }
   if (firestoreNetworkDisabledForQuota) return;
   firestoreNetworkDisabledForQuota = true;
   void disableNetwork(db).catch(() => {});
@@ -101,7 +137,7 @@ try {
     if (isQuotaOrBackoff) {
       firestoreQuotaCooldownUntil = Math.max(
         firestoreQuotaCooldownUntil,
-        Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS
+        computeNextPacificMidnightResetMs()
       );
       try {
         localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
@@ -112,7 +148,7 @@ try {
       if (!loggedQuotaPauseWarningThisSession) {
         loggedQuotaPauseWarningThisSession = true;
         console.warn(
-          'Firestore free daily quota reached; pausing Firestore network sync and continuing seamlessly via local/Express store.'
+          'Firestore free daily quota reached; pausing Firestore network sync until next Pacific midnight reset and continuing via Express/local store.'
         );
       }
       return;
@@ -155,15 +191,15 @@ async function runFirestoreWriteGuarded<T>(
 
 async function testFirestoreConnection() {
   if (firestoreQuotaCooldownUntil > Date.now()) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (noteFirestoreQuotaIfNeeded(error)) {
-      console.warn('Firestore daily free quota currently exhausted; pausing Firestore network sync temporarily.');
       return;
     }
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      pauseFirestoreNetworkForQuota();
     }
   }
 }
@@ -236,7 +272,10 @@ export function isFirestoreQuotaExceededError(err: unknown): boolean {
 
 function noteFirestoreQuotaIfNeeded(err: unknown): boolean {
   if (!isFirestoreQuotaExceededError(err)) return false;
-  firestoreQuotaCooldownUntil = Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS;
+  firestoreQuotaCooldownUntil = Math.max(
+    firestoreQuotaCooldownUntil,
+    computeNextPacificMidnightResetMs()
+  );
   try {
     localStorage.setItem(FIRESTORE_QUOTA_COOLDOWN_KEY, String(firestoreQuotaCooldownUntil));
   } catch {
@@ -273,6 +312,11 @@ async function resumeFirestoreNetworkForRetry(forceClearCooldown = false): Promi
   }
   if (firestoreNetworkDisabledForQuota && Date.now() >= firestoreQuotaCooldownUntil) {
     firestoreNetworkDisabledForQuota = false;
+    try {
+      setLogLevel('error');
+    } catch {
+      // ignore
+    }
     try {
       await enableNetwork(db);
     } catch {
@@ -335,6 +379,9 @@ function buildFirestoreFolderDoc(folder: TestFolder): Record<string, unknown> {
   }
   if (folder.attachmentPdfId) docObj.attachmentPdfId = String(folder.attachmentPdfId);
   if (folder.attachmentPdfName) docObj.attachmentPdfName = String(folder.attachmentPdfName);
+  if (folder.drivePdfFileId) docObj.drivePdfFileId = String(folder.drivePdfFileId);
+  if (folder.driveFolderId) docObj.driveFolderId = String(folder.driveFolderId);
+  if (folder.driveFolderWebUrl) docObj.driveFolderWebUrl = String(folder.driveFolderWebUrl);
   return docObj;
 }
 
@@ -386,6 +433,13 @@ function buildFirestoreTestDoc(meta: CbtTestMeta, includeBanner = true): Record<
   if (meta.isBuiltIn !== undefined) docObj.isBuiltIn = Boolean(meta.isBuiltIn);
   if (meta.assetUrl) docObj.assetUrl = String(meta.assetUrl);
   if (meta.lastPlayedAt) docObj.lastPlayedAt = Number(meta.lastPlayedAt);
+  if (meta.driveFileId) docObj.driveFileId = String(meta.driveFileId);
+  if (meta.driveFileName) docObj.driveFileName = String(meta.driveFileName);
+  if (meta.driveFileSize) docObj.driveFileSize = Number(meta.driveFileSize);
+  if (meta.drivePdfFileId) docObj.drivePdfFileId = String(meta.drivePdfFileId);
+  if (meta.driveSyncedAt) docObj.driveSyncedAt = Number(meta.driveSyncedAt);
+  if (meta.storageSource) docObj.storageSource = String(meta.storageSource);
+  if (meta.hasPlayablePaper !== undefined) docObj.hasPlayablePaper = Boolean(meta.hasPlayablePaper);
   return docObj;
 }
 
@@ -417,6 +471,22 @@ export function markTestDeletedLocally(testId: string) {
   void markTestDeletedInVault(safeId).catch(() => {});
 }
 
+export async function clearAllLocalTestAndFolderTombstones(): Promise<void> {
+  sessionDeletedTestIds.clear();
+  lastKnownServerVersion = 0;
+  if (cachedFirestoreOverlay) {
+    cachedFirestoreOverlay.deletedFolderIds = [];
+    cachedFirestoreOverlay.deletedTestIds = [];
+  }
+  try {
+    localStorage.removeItem('vs_neet_deleted_test_ids_v1');
+    localStorage.removeItem('vs_neet_deleted_folder_ids_v1');
+  } catch {
+    // ignore storage errors
+  }
+  await clearAllDeletedTestsInVault().catch(() => {});
+}
+
 let cachedStaticBootstrap: Record<string, any> | null = null;
 let lastFirestoreOverlayAt = 0;
 let cachedFirestoreOverlay: {
@@ -440,8 +510,8 @@ async function fetchFirestoreOverlay(force = false) {
   if (isFirestoreInQuotaCooldown()) {
     return cachedFirestoreOverlay;
   }
-  const ttlMs = isStaticStoreHost ? 180_000 : 300_000;
-  const minForceIntervalMs = 30_000;
+  const ttlMs = isStaticStoreHost ? 20_000 : 300_000;
+  const minForceIntervalMs = 5_000;
   const elapsed = Date.now() - lastFirestoreOverlayAt;
   if (
     cachedFirestoreOverlay &&
@@ -588,7 +658,9 @@ async function fetchFirestoreOverlay(force = false) {
  */
 export async function fetchPortalBootstrap(forceFull = false): Promise<{
   unchanged?: boolean;
+  offline?: boolean;
   version?: number;
+  hardPurgeTestsBefore?: number;
   portalLogoUrl?: string;
   globalAttachmentPdf?: GlobalAttachmentPdf | null;
   tests: CbtTestMeta[];
@@ -606,7 +678,7 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
     const versionParam = !forceFull && lastKnownServerVersion > 0 ? `&sinceVersion=${lastKnownServerVersion}` : '';
     let data: Record<string, any> | null = null;
 
-    if (!isStaticStoreHost) {
+    if (!isStaticStoreHost || forceFull) {
       try {
         const res = await fetch(`/api/store/bootstrap?t=${Date.now()}${versionParam}`, {
           cache: 'no-store',
@@ -617,22 +689,27 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
         });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const isExpressHeader = res.headers.get('x-vs-express-store') === '1';
+        const isOfflineFallback = res.headers.get('x-vs-offline-fallback') === '1';
         if (res.ok && ct.includes('json')) {
           const parsed = await res.json();
           if (isExpressHeader) {
             isStaticStoreHost = false;
             data = parsed;
-          } else {
-            // Rewritten to static /static-store/bootstrap.json on Vercel
+          } else if (isOfflineFallback || parsed?.offline === true) {
+            // Transient offline SW fallback — do NOT permanently lock isStaticStoreHost = true!
+            data = parsed;
+          } else if (Array.isArray(parsed?.tests)) {
+            // Genuine static /static-store/bootstrap.json rewrite on static CDN (e.g. Vercel)
             isStaticStoreHost = true;
             cachedStaticBootstrap = parsed;
             data = parsed;
           }
-        } else {
+        } else if (res.status === 404) {
+          // Only probe static-store when API endpoint truly does not exist (404), not on transient 5xx restart
           isStaticStoreHost = true;
         }
       } catch {
-        isStaticStoreHost = true;
+        // Network error / server restarting / offline — do NOT permanently lock isStaticStoreHost = true!
       }
     }
 
@@ -640,20 +717,45 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
       if (isStaticStoreHost && cachedStaticBootstrap && !forceFull) {
         data = cachedStaticBootstrap;
       } else {
-        const staticRes = await fetch(`/static-store/bootstrap.json?t=${Date.now()}`, {
-          cache: 'no-store',
-        });
-        if (!staticRes.ok) return null;
-        data = await staticRes.json();
-        cachedStaticBootstrap = data;
-        isStaticStoreHost = true;
+        try {
+          const staticRes = await fetch(`/static-store/bootstrap.json?t=${Date.now()}`, {
+            cache: 'no-store',
+          });
+          const staticCt = (staticRes.headers.get('content-type') || '').toLowerCase();
+          if (!staticRes.ok || !staticCt.includes('json')) return null;
+          data = await staticRes.json();
+          if (isStaticStoreHost) {
+            cachedStaticBootstrap = data;
+          }
+        } catch {
+          return null;
+        }
       }
+    }
+
+    if (data && data.offline === true) {
+      return {
+        unchanged: true,
+        offline: true,
+        version: lastKnownServerVersion,
+        tests: [],
+        deletedTestIds: [],
+        deletedFolderIds: [],
+        deletedStudentIds: [],
+        deletedAttemptIds: [],
+        tickedStudentMap: {},
+        folders: [],
+        students: [],
+        attempts: [],
+        notifications: [],
+      };
     }
 
     if (data && data.unchanged && !isStaticStoreHost && !forceFull) {
       // Express SSE already delivers real-time mutations; stay on the ultra-fast 28-byte unchanged path
       return {
         unchanged: true,
+        offline: false,
         version: Number(data.version) || lastKnownServerVersion,
         tests: [],
         deletedTestIds: [],
@@ -703,10 +805,19 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
       }
     }
 
+    const hardPurgeTestsBefore = Number(data?.hardPurgeTestsBefore) || 0;
+
     // Merge Tests: Base + Live Firestore (Firestore edits/new tests win, while preserving static banners if >700KB)
+    // Enforce hardPurgeTestsBefore so permanently purged tests can NEVER resurrect from Firestore or stale caches!
     const activeFsTestMap = new Map<string, CbtTestMeta>();
+    const purgedFsIds: string[] = [];
     for (const ft of fsOverlay?.tests || []) {
-      if (ft && ft.id) activeFsTestMap.set(ft.id, ft);
+      if (!ft || !ft.id) continue;
+      if (hardPurgeTestsBefore > 0 && Number(ft.createdAt || 0) <= hardPurgeTestsBefore) {
+        purgedFsIds.push(ft.id);
+        continue;
+      }
+      activeFsTestMap.set(ft.id, ft);
     }
     const deletedTestSet = new Set<string>([
       ...baseDeletedTests.filter((id) => {
@@ -714,6 +825,7 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
         return !activeFt;
       }),
       ...(fsOverlay?.deletedTestIds || []),
+      ...purgedFsIds,
     ]);
 
     const testMap = new Map<string, CbtTestMeta>();
@@ -722,6 +834,7 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
         t &&
         t.id &&
         !deletedTestSet.has(t.id) &&
+        !(hardPurgeTestsBefore > 0 && Number(t.createdAt || 0) <= hardPurgeTestsBefore) &&
         !(t.folderId && deletedFolderSet.has(t.folderId))
       ) {
         testMap.set(t.id, t);
@@ -732,6 +845,7 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
         !ft ||
         !ft.id ||
         deletedTestSet.has(ft.id) ||
+        (hardPurgeTestsBefore > 0 && Number(ft.createdAt || 0) <= hardPurgeTestsBefore) ||
         (ft.folderId && deletedFolderSet.has(ft.folderId))
       ) {
         continue;
@@ -772,6 +886,77 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
       }
     }
 
+    // One-time permanent client purge when server issues a new hardPurgeTestsBefore cutoff
+    if (hardPurgeTestsBefore > 0 && typeof window !== 'undefined') {
+      try {
+        const APPLIED_KEY = 'vs_hard_purge_tests_applied_v1';
+        const lastApplied = Number(localStorage.getItem(APPLIED_KEY) || '0');
+        if (lastApplied < hardPurgeTestsBefore) {
+          ramTestBundleCache.clear();
+          await purgeAllVaultTestsBefore(hardPurgeTestsBefore).catch(() => {});
+
+          // Wipe all cached test papers, questions, and in-progress states from localStorage
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k) continue;
+            if (
+              k.startsWith(LOCAL_QUESTIONS_PREFIX) ||
+              k.startsWith(LOCAL_HTML_PREFIX) ||
+              k.startsWith('vs_neet_inprogress_') ||
+              k.startsWith('vs_iso_')
+            ) {
+              keysToRemove.push(k);
+            }
+          }
+          for (const k of keysToRemove) {
+            localStorage.removeItem(k);
+          }
+
+          // Keep only tests strictly newer than hardPurgeTestsBefore in localStorage meta cache
+          const survivingTests = Array.from(testMap.values());
+          localStorage.setItem(LOCAL_TESTS_KEY, JSON.stringify(survivingTests));
+          localStorage.setItem(APPLIED_KEY, String(hardPurgeTestsBefore));
+
+          // Wipe offline paper caches in Cache Storage so deleted HTML papers cannot load offline
+          if ('caches' in window) {
+            void caches
+              .keys()
+              .then((names) =>
+                Promise.all(
+                  names
+                    .filter((n) => n.startsWith('vs-test-papers-offline'))
+                    .map((n) => caches.delete(n).catch(() => false))
+                )
+              )
+              .catch(() => {});
+          }
+
+          // Best-effort purge of old tests in Cloud Firestore so static CDN / cross-device loads stay clean
+          if (!isFirestoreInQuotaCooldown()) {
+            void (async () => {
+              try {
+                const snap = await getDocs(collection(db, 'tests'));
+                const oldDocs = snap.docs.filter((d) => {
+                  if (d.id.startsWith('__del__')) return false;
+                  const item = d.data() as Record<string, unknown>;
+                  const created = Number(item?.createdAt || 0);
+                  return deletedTestSet.has(d.id) || created <= hardPurgeTestsBefore;
+                });
+                for (const d of oldDocs) {
+                  await deleteDoc(d.ref).catch(() => {});
+                }
+              } catch (fsErr) {
+                noteFirestoreQuotaIfNeeded(fsErr);
+              }
+            })();
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+
     const deletedStudentSet = new Set<string>([
       ...baseDeletedStudents,
       ...(fsOverlay?.deletedStudentIds || []),
@@ -803,7 +988,9 @@ export async function fetchPortalBootstrap(forceFull = false): Promise<{
 
     return {
       unchanged: false,
-      version: Number(data?.version) || Date.now(),
+      offline: false,
+      version: Math.max(Number(data?.version) || 0, isStaticStoreHost ? lastFirestoreOverlayAt : 0) || Date.now(),
+      hardPurgeTestsBefore,
       portalLogoUrl: typeof data?.portalLogoUrl === 'string' ? data.portalLogoUrl : '',
       globalAttachmentPdf:
         data?.globalAttachmentPdf && typeof data.globalAttachmentPdf === 'object'
@@ -1005,6 +1192,9 @@ export async function saveFolderToFirestore(folder: TestFolder): Promise<void> {
       : {}),
     ...(folder.attachmentPdfId ? { attachmentPdfId: String(folder.attachmentPdfId) } : {}),
     ...(folder.attachmentPdfName ? { attachmentPdfName: String(folder.attachmentPdfName) } : {}),
+    ...(folder.drivePdfFileId ? { drivePdfFileId: String(folder.drivePdfFileId) } : {}),
+    ...(folder.driveFolderId ? { driveFolderId: String(folder.driveFolderId) } : {}),
+    ...(folder.driveFolderWebUrl ? { driveFolderWebUrl: String(folder.driveFolderWebUrl) } : {}),
     createdAt: Number(folder.createdAt) || Date.now(),
   };
 
@@ -1071,7 +1261,7 @@ export async function saveFolderToFirestore(folder: TestFolder): Promise<void> {
     }
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  if (!expressSaved && !isFirestoreInQuotaCooldown()) {
     try {
       await runFirestoreWriteGuarded(() =>
         Promise.all([
@@ -1082,10 +1272,8 @@ export async function saveFolderToFirestore(folder: TestFolder): Promise<void> {
     } catch (err) {
       if (noteFirestoreQuotaIfNeeded(err)) {
         console.warn('Firestore quota exhausted during folder save; saved via Express/local store.');
-      } else if (!expressSaved) {
-        handleFirestoreError(err, OperationType.WRITE, `folders/${safeId}`);
       } else {
-        console.warn('Background Firestore folder sync warning:', err);
+        handleFirestoreError(err, OperationType.WRITE, `folders/${safeId}`);
       }
     }
   }
@@ -1127,7 +1315,7 @@ export async function deleteFolderFromFirestore(folderId: string): Promise<void>
     }
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  if (!expressDeleted && !isFirestoreInQuotaCooldown()) {
     try {
       await runFirestoreWriteGuarded(async () => {
         await setDoc(doc(db, 'folders', `__del__${safeId}`), {
@@ -1144,10 +1332,8 @@ export async function deleteFolderFromFirestore(folderId: string): Promise<void>
     } catch (err) {
       if (noteFirestoreQuotaIfNeeded(err)) {
         console.warn('Firestore quota exhausted during folder delete; deleted via Express/local store.');
-      } else if (!expressDeleted) {
-        handleFirestoreError(err, OperationType.DELETE, `folders/${safeId}`);
       } else {
-        console.warn('Background Firestore folder delete warning:', err);
+        handleFirestoreError(err, OperationType.DELETE, `folders/${safeId}`);
       }
     }
   }
@@ -1227,6 +1413,48 @@ async function uploadQuestionsInChunksToServer(
 }
 
 /**
+ * Zero-RAM sequential raw binary HTML stream uploader for 20MB–100MB+ HTML papers.
+ * Slices native File/Blob handles in 1.5MB binary chunks (application/octet-stream) without JSON escaping
+ * or duplicating 20MB strings in browser memory, with automatic 3x retry per chunk.
+ */
+async function uploadHtmlRawStreamToServer(
+  safeId: string,
+  source: File | Blob | string,
+  explicitAdminCreate = true,
+  onChunkBytes?: (bytes: number) => void
+): Promise<void> {
+  const blob: Blob =
+    typeof source === 'string' ? new Blob([source], { type: 'text/html; charset=utf-8' }) : source;
+  if (!blob || blob.size === 0) return;
+
+  const CHUNK_BYTES = 768 * 1024; // 768 KB raw binary slice (ultra-safe for mobile Chrome RAM & Cloud Run proxies)
+  const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_BYTES));
+
+  for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+    const start = cIdx * CHUNK_BYTES;
+    const end = Math.min(blob.size, start + CHUNK_BYTES);
+    const sliceBlob = blob.slice(start, end, 'application/octet-stream');
+    const qs = `chunkIndex=${cIdx}&totalChunks=${totalChunks}&explicitAdminCreate=${explicitAdminCreate ? '1' : '0'}`;
+    const res = await fetchWithRetry(
+      `/api/store/test/${encodeURIComponent(safeId)}/html-raw-chunk?${qs}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: sliceBlob,
+      },
+      3
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`HTML stream chunk ${cIdx + 1}/${totalChunks} failed (HTTP ${res.status}): ${errText}`);
+    }
+    onChunkBytes?.(sliceBlob.size);
+    // Yield briefly after every chunk so UI progress paints smoothly and mobile GC reclaims each slice buffer
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+/**
  * Upload raw HTML content in safe 1.2MB chunks (2x concurrent workers + 3x retry)
  * for large HTML test papers without exhausting mobile browser RAM.
  */
@@ -1236,35 +1464,7 @@ async function uploadHtmlInChunksToServer(
   onChunkBytes?: (bytes: number) => void
 ): Promise<void> {
   if (!rawHtml || !rawHtml.trim()) return;
-  const CHUNK_CHARS = 1200000;
-  const totalChunks = Math.max(1, Math.ceil(rawHtml.length / CHUNK_CHARS));
-  const PARALLEL_WORKERS = Math.min(2, totalChunks);
-  let nextIdx = 0;
-
-  const worker = async () => {
-    while (nextIdx < totalChunks) {
-      const cIdx = nextIdx++;
-      const htmlChunk = rawHtml.slice(cIdx * CHUNK_CHARS, (cIdx + 1) * CHUNK_CHARS);
-      const bodyStr = JSON.stringify({
-        chunkIndex: cIdx,
-        totalChunks,
-        htmlChunk,
-        explicitAdminCreate: true,
-      });
-      const res = await fetchWithRetry(`/api/store/test/${encodeURIComponent(safeId)}/html-chunk`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: bodyStr,
-      });
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`HTML chunk ${cIdx + 1}/${totalChunks} failed (HTTP ${res.status}): ${errText}`);
-      }
-      onChunkBytes?.(htmlChunk.length);
-    }
-  };
-
-  await Promise.all(Array.from({ length: PARALLEL_WORKERS }, () => worker()));
+  await uploadHtmlRawStreamToServer(safeId, rawHtml, true, onChunkBytes);
 }
 
 /**
@@ -1411,13 +1611,15 @@ export interface SaveTestOptions {
   explicitAdminCreate?: boolean;
   skipLocalVault?: boolean;
   skipLocalStateUpdate?: boolean;
+  /** Optional native File/Blob handle for large (3MB–100MB+) HTML tests — streams directly in 1.5MB slices with zero RAM spikes */
+  rawHtmlFile?: File | Blob;
   onProgress?: (transferredBytes: number, totalBytes: number) => void;
 }
 
 /**
  * Save a test, its normalized questions, and optional raw HTML content to:
- * 1. Express Server RAM + Disk Store (`/api/store/test-fast` single-frame binary stream)
- * 2. Browser IndexedDB Permanent Vault (non-blocking background write for single files)
+ * 1. Express Server RAM + Disk Store (`/api/store/test-fast` or zero-RAM `/html-raw-chunk` stream for >5MB files)
+ * 2. Browser IndexedDB Permanent Vault (skipping >4MB rawHtml clones when Express is active to prevent mobile OOM crashes)
  * 3. Browser localStorage (fast metadata index)
  */
 export async function saveTestToFirestore(
@@ -1430,11 +1632,23 @@ export async function saveTestToFirestore(
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 100);
 
+  if (options?.explicitAdminCreate) {
+    sessionDeletedTestIds.delete(safeId);
+    void unmarkTestDeletedInVault(safeId).catch(() => {});
+  }
+
   if (sessionDeletedTestIds.has(safeId) && !options?.explicitAdminCreate) {
     return;
   }
 
-  const hasFullHtml = Boolean(rawHtml && rawHtml.trim().length > 500);
+  const rawHtmlFile = options?.rawHtmlFile;
+  const hasFullHtml = Boolean(
+    (rawHtml && rawHtml.trim().length > 500) || (rawHtmlFile && rawHtmlFile.size > 500)
+  );
+  const isLargeHtmlPayload = Boolean(
+    (rawHtmlFile && rawHtmlFile.size > 2 * 1024 * 1024) ||
+      (rawHtml && rawHtml.length > 2 * 1024 * 1024)
+  );
 
   const normalizedQuestions =
     questions && questions.length > 0
@@ -1500,6 +1714,17 @@ export async function saveTestToFirestore(
     ...(meta.isBuiltIn !== undefined ? { isBuiltIn: Boolean(meta.isBuiltIn) } : {}),
     ...(meta.assetUrl ? { assetUrl: String(meta.assetUrl) } : {}),
     ...(meta.lastPlayedAt ? { lastPlayedAt: Number(meta.lastPlayedAt) } : {}),
+    ...(meta.driveFileId ? { driveFileId: String(meta.driveFileId).trim() } : {}),
+    ...(meta.driveFileName ? { driveFileName: String(meta.driveFileName) } : {}),
+    ...(meta.driveFileSize ? { driveFileSize: Number(meta.driveFileSize) } : {}),
+    ...(meta.drivePdfFileId ? { drivePdfFileId: String(meta.drivePdfFileId).trim() } : {}),
+    ...(meta.driveSyncedAt ? { driveSyncedAt: Number(meta.driveSyncedAt) } : {}),
+    ...(meta.storageSource ? { storageSource: meta.storageSource } : {}),
+    ...(meta.driveFileId || meta.drivePdfFileId || hasFullHtml
+      ? { hasPlayablePaper: true }
+      : meta.hasPlayablePaper !== undefined
+        ? { hasPlayablePaper: Boolean(meta.hasPlayablePaper) }
+        : {}),
   };
 
   healedTestIdsInSession.add(safeId);
@@ -1533,11 +1758,14 @@ export async function saveTestToFirestore(
       ? cleanMeta.bannerUrl || undefined
       : existingLocalBanner;
 
-    // 1. Save into IndexedDB Permanent Vault and await so local Vault is 100% up-to-date before syncPortalStore runs
+    // 1. Save into IndexedDB Permanent Vault.
+    // CRITICAL OOM GUARD: Never clone >4MB rawHtml strings into IndexedDB on Express hosts —
+    // mobile browsers crash with OOM during 20MB IDB structured cloning; Express disk + SW Cache handles large papers cleanly!
+    const vaultRawHtml = !isStaticStoreHost && isLargeHtmlPayload ? undefined : rawHtml;
     await saveTestToVault(
       { ...cleanMeta, bannerUrl: resolvedLocalBanner },
       compactedQuestions.length > 0 ? compactedQuestions : undefined,
-      rawHtml
+      vaultRawHtml
     ).catch(() => {});
 
     // 2. Save metadata index into localStorage immediately with quota protection
@@ -1736,7 +1964,17 @@ export async function saveTestToFirestore(
       }
     }
 
-    if (compactedQuestions.length === 0 && (!rawHtml || !rawHtml.trim())) {
+    const htmlStr = rawHtml || '';
+    const hasStreamableFile = Boolean(rawHtmlFile && rawHtmlFile.size > 0);
+    const estHtmlBytes = hasStreamableFile ? rawHtmlFile!.size : htmlStr.length;
+
+    const isDriveOnlySave = Boolean(
+      (cleanMeta.driveFileId || cleanMeta.drivePdfFileId) && !hasStreamableFile && !htmlStr.trim()
+    );
+    if (
+      isDriveOnlySave ||
+      (compactedQuestions.length === 0 && !hasStreamableFile && !htmlStr.trim())
+    ) {
       const res = await fetchWithRetry('/api/store/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1750,24 +1988,32 @@ export async function saveTestToFirestore(
       return;
     }
 
-    const htmlStr = rawHtml || '';
-    const blob = buildFastBinaryTestBlob(
-      cleanMeta,
-      compactedQuestions,
-      htmlStr,
-      Boolean(options?.explicitAdminCreate),
-      false
-    );
-    if (blob.size <= 16 * 1024 * 1024) {
-      const fastOk = await sendFastBinaryTestBlob(blob, options?.onProgress);
-      if (fastOk) return;
+    // Fast single-frame binary path ONLY for small HTML papers (<= 2MB) without a separate File stream
+    if (!hasStreamableFile && estHtmlBytes <= 2 * 1024 * 1024) {
+      const blob = buildFastBinaryTestBlob(
+        cleanMeta,
+        compactedQuestions,
+        htmlStr,
+        Boolean(options?.explicitAdminCreate),
+        false
+      );
+      if (blob.size <= 3 * 1024 * 1024) {
+        const fastOk = await sendFastBinaryTestBlob(blob, options?.onProgress);
+        if (fastOk) return;
+      }
     }
 
+    // Zero-RAM streaming path for 5MB–100MB+ HTML papers:
+    // Step 1: Commit metadata + compacted questions first (<100KB JSON)
     const metaInitRes = await fetchWithRetry('/api/store/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        meta: cleanMeta,
+        meta: {
+          ...cleanMeta,
+          htmlChunkCount: hasFullHtml ? 1 : cleanMeta.htmlChunkCount,
+          hasPlayablePaper: hasFullHtml ? true : cleanMeta.hasPlayablePaper,
+        },
         explicitAdminCreate: Boolean(options?.explicitAdminCreate),
       }),
     });
@@ -1779,7 +2025,6 @@ export async function saveTestToFirestore(
           ? compactedQuestions.length * 450
           : compactedQuestions.length * 18000
         : 0;
-    const estHtmlBytes = htmlStr.length;
     const totalEstBytes = Math.max(1, estQuestionsBytes + estHtmlBytes);
     let transferredSoFar = 0;
 
@@ -1788,20 +2033,27 @@ export async function saveTestToFirestore(
       options?.onProgress?.(transferredSoFar, totalEstBytes);
     };
 
-    await Promise.all([
-      compactedQuestions.length > 0
-        ? uploadQuestionsInChunksToServer(
-            safeId,
-            cleanMeta,
-            compactedQuestions,
-            hasFullHtml,
-            handleChunkBytes
-          )
-        : Promise.resolve(),
-      htmlStr.trim().length > 0
-        ? uploadHtmlInChunksToServer(safeId, htmlStr, handleChunkBytes)
-        : Promise.resolve(),
-    ]);
+    if (compactedQuestions.length > 0) {
+      await uploadQuestionsInChunksToServer(
+        safeId,
+        cleanMeta,
+        compactedQuestions,
+        hasFullHtml,
+        handleChunkBytes
+      );
+    }
+
+    if (hasStreamableFile) {
+      await uploadHtmlRawStreamToServer(
+        safeId,
+        rawHtmlFile!,
+        Boolean(options?.explicitAdminCreate),
+        handleChunkBytes
+      );
+    } else if (htmlStr.trim().length > 0) {
+      await uploadHtmlInChunksToServer(safeId, htmlStr, handleChunkBytes);
+    }
+
     options?.onProgress?.(totalEstBytes, totalEstBytes);
   };
 
@@ -1809,16 +2061,9 @@ export async function saveTestToFirestore(
     if (isStaticStoreHost) {
       await saveToCloudFirestore();
     } else {
-      await Promise.all([
-        executeExpressSync(),
-        saveToCloudFirestore().catch((err) => {
-          if (noteFirestoreQuotaIfNeeded(err)) {
-            console.warn('Firestore quota exhausted during test mirror; Express save succeeded.');
-          } else {
-            console.warn('Background Firestore mirror warning:', err);
-          }
-        }),
-      ]);
+      // Express server is authoritative persistent storage here; skip redundant Firestore mirror writes
+      // to keep Firestore free daily write quota clean and prevent resource-exhausted backoff errors.
+      await executeExpressSync();
     }
   } catch (e) {
     if (noteFirestoreQuotaIfNeeded(e)) {
@@ -1836,12 +2081,40 @@ export async function saveTestToFirestore(
 }
 
 /**
+ * 1-Click Republish a single test LIVE on the server (unlocks schedule, refreshes paper cache, notifies students).
+ */
+export async function republishSingleTestLive(
+  testId: string,
+  notify = true
+): Promise<{ ok: boolean; test?: CbtTestMeta; error?: string }> {
+  const safeId = String(testId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  if (!safeId) return { ok: false, error: 'Missing test ID' };
+  try {
+    const res = await fetch(`/api/store/test/${encodeURIComponent(safeId)}/republish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notify }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.ok) {
+      lastKnownServerVersion = 0;
+      return { ok: true, test: data.test };
+    }
+    return { ok: false, error: data?.error || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Republish failed' };
+  }
+}
+
+/**
  * Load all permanently saved tests from IndexedDB + localStorage and automatically re-sync
  * any missing or truncated tests to the server once per session so uploaded tests are NEVER lost!
  */
 export async function reconcilePermanentTestsWithServer(
   serverTests: CbtTestMeta[],
-  serverDeletedIds: string[]
+  serverDeletedIds: string[],
+  hardPurgeTestsBefore = 0,
+  isAuthoritativeOnlineBoot = true
 ): Promise<CbtTestMeta[]> {
   const localDeletedSet = await getVaultDeletedTestIds();
   const combinedDeleted = new Set<string>([...serverDeletedIds, ...Array.from(localDeletedSet)]);
@@ -1862,15 +2135,18 @@ export async function reconcilePermanentTestsWithServer(
   } catch {
     // ignore
   }
+  const localMetaMap = new Map<string, CbtTestMeta>();
+  for (const lm of localMetaList) {
+    if (lm && lm.id) localMetaMap.set(lm.id, lm);
+  }
 
   const serverIds = new Set(serverTests.map((t) => t.id));
   if (serverIds.size > 0) {
     try {
       const CLIENT_BUNDLE_REV_KEY = 'vs_client_store_rev';
-      const TARGET_CLIENT_BUNDLE_REV = '20261122_v10';
+      const TARGET_CLIENT_BUNDLE_REV = '20261130_v13';
       if (localStorage.getItem(CLIENT_BUNDLE_REV_KEY) !== TARGET_CLIENT_BUNDLE_REV) {
         ramTestBundleCache.clear();
-        // Only purge cached payloads for tests that actually have a real server paper so any Admin-local HTML in Vault is never wiped!
         const playableServerIds = serverTests
           .filter((t) => t.hasPlayablePaper !== false)
           .map((t) => t.id);
@@ -1891,41 +2167,65 @@ export async function reconcilePermanentTestsWithServer(
   }
   const mergedMap = new Map<string, CbtTestMeta>();
 
-  // Step 1: Seed from localStorage + IndexedDB Vault first
-  for (const t of [...localMetaList, ...vaultTests]) {
-    if (!t || !t.id || !t.title || combinedDeleted.has(t.id)) continue;
-    const prev = mergedMap.get(t.id);
-    const effectiveIsPdfOnly = Boolean(t.isPdfOnly ?? prev?.isPdfOnly);
-    const healedTotalQ = effectiveIsPdfOnly
-      ? 0
-      : inferTrueQuestionCountFromHtml(
-          '',
-          t.title,
-          Math.max(Number(prev?.totalQuestions || 0), Number(t.totalQuestions || 0))
-        );
-    const correctMarks = Number(t.correctMarks || prev?.correctMarks || 4);
-    const healedMaxMarks = effectiveIsPdfOnly
-      ? 0
-      : Math.max(
-          Number(prev?.maxMarks || 0),
-          Number(t.maxMarks || 0),
-          healedTotalQ * correctMarks
-        );
+  // Only merge stale local/Vault tests when genuinely offline; when online, server catalog is 100% authoritative so every phone matches published state!
+  if (!isAuthoritativeOnlineBoot) {
+    for (const t of [...localMetaList, ...vaultTests]) {
+      if (
+        !t ||
+        !t.id ||
+        !t.title ||
+        combinedDeleted.has(t.id) ||
+        (hardPurgeTestsBefore > 0 && Number(t.createdAt || 0) <= hardPurgeTestsBefore)
+      ) {
+        continue;
+      }
+      const prev = mergedMap.get(t.id);
+      const effectiveIsPdfOnly = Boolean(t.isPdfOnly ?? prev?.isPdfOnly);
+      const healedTotalQ = effectiveIsPdfOnly
+        ? 0
+        : inferTrueQuestionCountFromHtml(
+            '',
+            t.title,
+            Math.max(Number(prev?.totalQuestions || 0), Number(t.totalQuestions || 0))
+          );
+      const correctMarks = Number(t.correctMarks || prev?.correctMarks || 4);
+      const healedMaxMarks = effectiveIsPdfOnly
+        ? 0
+        : Math.max(
+            Number(prev?.maxMarks || 0),
+            Number(t.maxMarks || 0),
+            healedTotalQ * correctMarks
+          );
 
-    mergedMap.set(t.id, {
-      ...(prev || {}),
-      ...t,
-      bannerUrl: t.bannerUrl !== undefined ? (t.bannerUrl || undefined) : prev?.bannerUrl,
-      isPdfOnly: effectiveIsPdfOnly,
-      totalQuestions: healedTotalQ,
-      maxMarks: healedMaxMarks,
-    });
+      mergedMap.set(t.id, {
+        ...(prev || {}),
+        ...t,
+        bannerUrl: t.bannerUrl !== undefined ? (t.bannerUrl || undefined) : prev?.bannerUrl,
+        isPdfOnly: effectiveIsPdfOnly,
+        totalQuestions: healedTotalQ,
+        maxMarks: healedMaxMarks,
+      });
+    }
   }
 
-  // Step 2: Overlay authoritative Server Tests on top so Server updates (Banner, Rename, Folder, Pin, Schedule) ALWAYS win!
+  // Step 2: Apply authoritative Server Tests (or overlay on offline cache) so published/server state ALWAYS matches 1:1!
+  const serverDeletedSet = new Set<string>(serverDeletedIds);
   for (const t of serverTests) {
-    if (!t || !t.id || !t.title || combinedDeleted.has(t.id)) continue;
-    const prev = mergedMap.get(t.id);
+    if (
+      !t ||
+      !t.id ||
+      !t.title ||
+      serverDeletedSet.has(t.id) ||
+      (hardPurgeTestsBefore > 0 && Number(t.createdAt || 0) <= hardPurgeTestsBefore)
+    ) {
+      continue;
+    }
+    if (localDeletedSet.has(t.id)) {
+      localDeletedSet.delete(t.id);
+      sessionDeletedTestIds.delete(t.id);
+      void unmarkTestDeletedInVault(t.id).catch(() => {});
+    }
+    const prev = mergedMap.get(t.id) || vaultMap.get(t.id) || localMetaMap.get(t.id);
     const effectiveIsPdfOnly = Boolean(t.isPdfOnly ?? prev?.isPdfOnly);
     const healedTotalQ = effectiveIsPdfOnly
       ? 0
@@ -1961,8 +2261,18 @@ export async function reconcilePermanentTestsWithServer(
           attachmentPdfName:
             t.attachmentPdfName !== undefined ? t.attachmentPdfName : prev.attachmentPdfName,
           isPdfOnly: effectiveIsPdfOnly,
+          driveFileId: t.driveFileId || prev.driveFileId,
+          driveFileName: t.driveFileName || prev.driveFileName,
+          driveFileSize: t.driveFileSize || prev.driveFileSize,
+          drivePdfFileId: t.drivePdfFileId || prev.drivePdfFileId,
+          driveSyncedAt: t.driveSyncedAt || prev.driveSyncedAt,
+          storageSource: t.storageSource || prev.storageSource,
           hasPlayablePaper:
-            t.hasPlayablePaper !== undefined ? t.hasPlayablePaper : prev.hasPlayablePaper,
+            t.driveFileId || t.drivePdfFileId
+              ? true
+              : t.hasPlayablePaper !== undefined
+                ? t.hasPlayablePaper
+                : prev.hasPlayablePaper,
           updatedAt: Math.max(Number(prev.updatedAt || 0), Number(t.updatedAt || 0)) || undefined,
           totalQuestions: healedTotalQ,
           maxMarks: healedMaxMarks,
@@ -1998,8 +2308,8 @@ export async function reconcilePermanentTestsWithServer(
     }
   }
 
-  // Lightweight self-healing ONLY for tests that exist in local IndexedDB Vault but are completely missing from the server.
-  // Never fetch or re-upload tests that are already present on the server (`serverIds.has(id)`), preventing mobile OOM crashes!
+  // Lightweight self-healing ONLY for tests created strictly AFTER hardPurgeTestsBefore that exist in local Vault.
+  // Never re-upload tests deleted or purged before hardPurgeTestsBefore!
   const missingFromServer: CbtTestMeta[] = [];
   for (const [id, testMeta] of mergedMap.entries()) {
     if (
@@ -2008,14 +2318,15 @@ export async function reconcilePermanentTestsWithServer(
       !testMeta.isPdfOnly &&
       !combinedDeleted.has(id) &&
       !sessionDeletedTestIds.has(id) &&
-      !healedTestIdsInSession.has(id)
+      !healedTestIdsInSession.has(id) &&
+      (hardPurgeTestsBefore <= 0 || Number(testMeta.createdAt || 0) > hardPurgeTestsBefore)
     ) {
       healedTestIdsInSession.add(id);
       missingFromServer.push(testMeta);
     }
   }
 
-  if (missingFromServer.length > 0 && serverTests.length === 0) {
+  if (!isAuthoritativeOnlineBoot && missingFromServer.length > 0 && serverTests.length === 0 && hardPurgeTestsBefore <= 0) {
     window.setTimeout(() => {
       void (async () => {
         // Heal at most 1 genuinely missing local test when server store is empty to keep mobile memory usage near zero
@@ -2150,24 +2461,42 @@ export async function loadTestBundleFromFirestore(
   testId: string
 ): Promise<{ questions: CbtQuestion[]; rawHtml: string }> {
   const safeId = testId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  const sanitizePaperHtml = (html: string | null | undefined): string => {
+    if (!html || typeof html !== 'string') return '';
+    const t = html.trim();
+    if (
+      !t ||
+      t.includes('Your application failed to start') ||
+      t.includes('There was an error during the build process') ||
+      t.includes('VS_CBT_HTML_NOT_FOUND') ||
+      t.includes('<div id="root"></div>') ||
+      (t.length < 8000 && t.includes('Cannot GET /'))
+    ) {
+      return '';
+    }
+    return html;
+  };
 
   // 1. 0ms RAM Cache Check
   const cachedRam = ramTestBundleCache.get(safeId);
+  const safeRamHtml = sanitizePaperHtml(cachedRam?.rawHtml);
   if (
     cachedRam &&
-    (cachedRam.rawHtml.trim().length > 200 || areQuestionsPlayable(cachedRam.questions))
+    (safeRamHtml.trim().length > 200 || areQuestionsPlayable(cachedRam.questions))
   ) {
-    return cachedRam;
+    return { questions: cachedRam.questions, rawHtml: safeRamHtml };
   }
 
   // 2. ~5ms Local IndexedDB Permanent Vault Check
   let vaultQs: CbtQuestion[] = [];
   let vaultHtml = '';
   try {
-    [vaultQs, vaultHtml] = await Promise.all([
+    const [rawVaultQs, rawVaultHtml] = await Promise.all([
       getVaultTestQuestions(safeId),
       getVaultTestHtml(safeId),
     ]);
+    vaultQs = rawVaultQs;
+    vaultHtml = sanitizePaperHtml(rawVaultHtml);
   } catch {
     vaultQs = [];
     vaultHtml = '';
@@ -2212,7 +2541,7 @@ export async function loadTestBundleFromFirestore(
         serverMeta = payload.meta as CbtTestMeta;
       }
       if (typeof payload.rawHtml === 'string' && payload.rawHtml.trim().length > 0) {
-        serverHtml = payload.rawHtml;
+        serverHtml = sanitizePaperHtml(payload.rawHtml);
       }
       if (Array.isArray(payload.questions) && payload.questions.length > 0) {
         serverQs = payload.questions.map((item: unknown, idx: number) =>
@@ -2225,9 +2554,7 @@ export async function loadTestBundleFromFirestore(
           const paperCt = (paperRes.headers.get('content-type') || '').toLowerCase();
           if (paperRes.ok && paperCt.includes('html')) {
             const htmlText = await paperRes.text();
-            if (htmlText && !htmlText.includes('<div id="root"></div>')) {
-              serverHtml = htmlText;
-            }
+            serverHtml = sanitizePaperHtml(htmlText);
           }
         } catch {
           // ignore
@@ -2254,17 +2581,18 @@ export async function loadTestBundleFromFirestore(
 
   // 4. Live Cloud Firestore Fallback (loads Admin-added tests saved on Vercel or across devices!)
   const cloudBundle = await loadTestBundleFromCloudFirestore(safeId);
-  if (cloudBundle.rawHtml.trim().length > 0 || cloudBundle.questions.length > 0) {
+  const safeCloudHtml = sanitizePaperHtml(cloudBundle.rawHtml);
+  if (safeCloudHtml.trim().length > 0 || cloudBundle.questions.length > 0) {
     let resolvedCloudQs = cloudBundle.questions;
-    if (resolvedCloudQs.length === 0 && cloudBundle.rawHtml.trim().length > 100) {
-      const parsedCloud = parseCbtHtmlFile(cloudBundle.rawHtml, cloudBundle.meta?.title || safeId);
+    if (resolvedCloudQs.length === 0 && safeCloudHtml.trim().length > 100) {
+      const parsedCloud = parseCbtHtmlFile(safeCloudHtml, cloudBundle.meta?.title || safeId);
       if (parsedCloud?.questions?.length) resolvedCloudQs = parsedCloud.questions;
     }
-    setRamBundleCache(safeId, resolvedCloudQs, cloudBundle.rawHtml);
+    setRamBundleCache(safeId, resolvedCloudQs, safeCloudHtml);
     if (cloudBundle.meta) {
-      void saveTestToVault(cloudBundle.meta, resolvedCloudQs, cloudBundle.rawHtml).catch(() => {});
+      void saveTestToVault(cloudBundle.meta, resolvedCloudQs, safeCloudHtml).catch(() => {});
     }
-    return { questions: resolvedCloudQs, rawHtml: cloudBundle.rawHtml };
+    return { questions: resolvedCloudQs, rawHtml: safeCloudHtml };
   }
 
   // 5. Browser localStorage fallback
@@ -2280,7 +2608,12 @@ export async function loadTestBundleFromFirestore(
     }
     const rawH = localStorage.getItem(`${LOCAL_HTML_PREFIX}${safeId}`);
     if (rawH && rawH.trim().length > 0) {
-      localHtml = rawH;
+      const cleanLocal = sanitizePaperHtml(rawH);
+      if (cleanLocal) {
+        localHtml = cleanLocal;
+      } else {
+        localStorage.removeItem(`${LOCAL_HTML_PREFIX}${safeId}`);
+      }
     }
   } catch {
     // ignore
@@ -2305,25 +2638,10 @@ export async function loadTestHtmlFromFirestore(testId: string): Promise<string>
 const prefetchedPaperIds = new Set<string>();
 
 /**
- * Lightweight browser cache warm-up so clicking a test opens in 0ms.
+ * Automatic background prefetching is disabled: test papers download ONLY when a student explicitly clicks Download or opens a test.
  */
-export function prefetchTestPaper(testId: string, versionTag?: number | string): void {
-  const safeId = (testId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
-  if (!safeId || prefetchedPaperIds.has(safeId)) return;
-  prefetchedPaperIds.add(safeId);
-  const v = versionTag || 1;
-  const paperUrl = isStaticStoreHost
-    ? `/static-store/paper/${encodeURIComponent(safeId)}.html?v=${v}`
-    : `/api/store/test/${encodeURIComponent(safeId)}/paper.html?v=${v}`;
-  const metaUrl = isStaticStoreHost
-    ? `/static-store/test/${encodeURIComponent(safeId)}.json`
-    : `/api/store/test/${encodeURIComponent(safeId)}?skipHtml=1`;
-  try {
-    void fetch(paperUrl, { cache: 'force-cache', priority: 'low' } as RequestInit).catch(() => {});
-    void fetch(metaUrl, { cache: 'force-cache', priority: 'low' } as RequestInit).catch(() => {});
-  } catch {
-    // ignore
-  }
+export function prefetchTestPaper(_testId: string, _versionTag?: number | string): void {
+  // Intentionally disabled per explicit-download-only mode.
 }
 
 /**
@@ -2466,7 +2784,7 @@ export async function deleteTestFromFirestore(testId: string): Promise<void> {
     }
   }
 
-  if (isFirestoreInQuotaCooldown()) {
+  if (expressDeleted || isFirestoreInQuotaCooldown()) {
     return;
   }
 
@@ -2569,6 +2887,7 @@ export async function uploadNormalPdfFileToServer(
     chapter?: string;
     isPinned?: boolean;
     scheduledAt?: number;
+    onProgress?: (loaded: number, total: number) => void;
   }
 ): Promise<NormalPdfUploadResponse | null> {
   try {
@@ -2586,12 +2905,54 @@ export async function uploadNormalPdfFileToServer(
       qs.set('scheduledAt', String(params.scheduledAt));
     }
 
+    // Zero-RAM chunked binary upload for PDFs > 2MB (handles 10MB–500MB PDFs without mobile crash or proxy limits!)
+    if (file.size > 2 * 1024 * 1024) {
+      const CHUNK_BYTES = 768 * 1024; // 768 KB slices
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+      const uploadId = `pdfup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      let uploadedBytes = 0;
+      let finalData: NormalPdfUploadResponse | null = null;
+
+      for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+        const start = cIdx * CHUNK_BYTES;
+        const end = Math.min(file.size, start + CHUNK_BYTES);
+        const sliceBlob = file.slice(start, end, 'application/octet-stream');
+        const chunkQs = new URLSearchParams(qs);
+        chunkQs.set('uploadId', uploadId);
+        chunkQs.set('chunkIndex', String(cIdx));
+        chunkQs.set('totalChunks', String(totalChunks));
+
+        const res = await fetchWithRetry(
+          `/api/store/pdf-raw-chunk?${chunkQs.toString()}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: sliceBlob,
+          },
+          3
+        );
+        if (!res.ok) return null;
+        uploadedBytes += sliceBlob.size;
+        params.onProgress?.(uploadedBytes, file.size);
+        if (cIdx === totalChunks - 1) {
+          finalData = (await res.json()) as NormalPdfUploadResponse;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      if (finalData?.testCard) {
+        await persistPdfCardLocally(finalData.testCard);
+      }
+      return finalData;
+    }
+
     const res = await fetchWithRetry(`/api/store/pdf-raw?${qs.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/pdf' },
       body: file,
     });
     if (!res.ok) return null;
+    params.onProgress?.(file.size, file.size);
     const data = (await res.json()) as NormalPdfUploadResponse;
     if (data.testCard) {
       await persistPdfCardLocally(data.testCard);
@@ -2743,17 +3104,19 @@ export async function deleteAttemptFromFirestore(attemptId: string): Promise<voi
     );
   }
 
+  let expressDeleted = false;
   if (!isStaticStoreHost) {
     try {
-      await fetch(`/api/store/attempt/${encodeURIComponent(attemptId)}`, {
+      const res = await fetch(`/api/store/attempt/${encodeURIComponent(attemptId)}`, {
         method: 'DELETE',
       });
+      expressDeleted = res.ok;
     } catch {
       // ignore
     }
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  if (!expressDeleted && !isFirestoreInQuotaCooldown()) {
     try {
       await runFirestoreWriteGuarded(() => deleteDoc(doc(db, 'attempts', safeAttId)));
     } catch (err) {
@@ -2800,19 +3163,21 @@ export async function recordTestCompletion(
     ];
   }
 
+  let expressSaved = false;
   if (!isStaticStoreHost) {
     try {
-      await fetch('/api/store/attempt', {
+      const res = await fetch('/api/store/attempt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ attempt: cleanAttempt }),
       });
+      expressSaved = res.ok;
     } catch {
       // ignore
     }
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  if (!expressSaved && !isFirestoreInQuotaCooldown()) {
     try {
       await runFirestoreWriteGuarded(async () => {
         await setDoc(doc(db, 'attempts', attemptId), stripUndefined(cleanAttempt));
@@ -2966,21 +3331,23 @@ export async function saveStudentToFirestore(
     ];
   }
 
+  let expressSaved = false;
   if (!isStaticStoreHost) {
     try {
-      await fetch('/api/store/student', {
+      const res = await fetch('/api/store/student', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ student: payload, isNewRegistration }),
       });
+      expressSaved = res.ok;
     } catch {
       // ignore
     }
   }
 
-  // Dual-write student accounts to Cloud Firestore (throttled for routine repeat logins when Express already saved
-  // to preserve daily free write quota while still syncing every new registration immediately).
-  if (!isFirestoreInQuotaCooldown()) {
+  // Only write student accounts to Cloud Firestore when Express server did not persist (e.g. static Vercel host)
+  // so the free-tier Firestore daily write quota is never exhausted or triggered on Express deployments.
+  if (!expressSaved && !isFirestoreInQuotaCooldown()) {
     let shouldMirrorStudentToFirestore = isNewRegistration || isStaticStoreHost;
     if (!shouldMirrorStudentToFirestore) {
       try {
@@ -3063,17 +3430,19 @@ export async function deleteStudentFromFirestore(studentId: string): Promise<voi
     // ignore
   }
 
+  let expressDeleted = false;
   if (!isStaticStoreHost) {
     try {
-      await fetch(`/api/store/student/${encodeURIComponent(studentId)}`, {
+      const res = await fetch(`/api/store/student/${encodeURIComponent(studentId)}`, {
         method: 'DELETE',
       });
+      expressDeleted = res.ok;
     } catch {
       // ignore
     }
   }
 
-  if (!isFirestoreInQuotaCooldown()) {
+  if (!expressDeleted && !isFirestoreInQuotaCooldown()) {
     try {
       await runFirestoreWriteGuarded(() => deleteDoc(doc(db, 'students', safeId)));
     } catch (err) {

@@ -1,5 +1,4 @@
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
@@ -8,6 +7,19 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from '@firebase/app';
+import {
+  getFirestore as getClientFirestore,
+  collection as fsCollection,
+  doc as fsDoc,
+  getDoc as fsGetDoc,
+  getDocs as fsGetDocs,
+  setDoc as fsSetDoc,
+  deleteDoc as fsDeleteDoc,
+  onSnapshot as fsOnSnapshot,
+  query as fsQuery,
+  where as fsWhere,
+} from '@firebase/firestore';
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -26,6 +38,7 @@ const DELETED_TOMBSTONES_FILE = path.join(DATA_DIR, 'deleted_ids.json');
 
 interface StoreSchema {
   version: number;
+  hardPurgeTestsBefore?: number;
   portalLogoUrl?: string;
   globalAttachmentPdf?: { id: string; name: string; updatedAt: number } | null;
   tests: Record<string, unknown>[];
@@ -55,6 +68,7 @@ const DEFAULT_VS_LOGO_URL =
 
 let memoryStore: StoreSchema = {
   version: 1,
+  hardPurgeTestsBefore: 0,
   portalLogoUrl: DEFAULT_VS_LOGO_URL,
   globalAttachmentPdf: null,
   tests: [],
@@ -90,6 +104,101 @@ interface PendingChunkState<T> {
 // Out-of-order safe chunk assembly buffers for parallel 5GB multi-chunk uploads
 const pendingQuestionChunks = new Map<string, PendingChunkState<unknown[]>>();
 const pendingHtmlChunks = new Map<string, PendingChunkState<string>>();
+// Zero-RAM disk-backed raw binary HTML chunk tracker (stores only chunk indices in RAM; bytes live in data/tests/*.part_*)
+const pendingRawHtmlParts = new Map<
+  string,
+  { total: number; received: Set<number>; updatedAt: number }
+>();
+
+function getExternalHtmlGzPath(safeId: string): string {
+  return path.join(TESTS_DIR, `${safeId}.html.gz`);
+}
+
+function hasExternalHtmlGz(safeId: string): boolean {
+  try {
+    const p = getExternalHtmlGzPath(safeId);
+    return fs.existsSync(p) && fs.statSync(p).size > 20;
+  } catch {
+    return false;
+  }
+}
+
+async function readExternalHtmlString(safeId: string): Promise<string> {
+  const p = getExternalHtmlGzPath(safeId);
+  if (!fs.existsSync(p)) return '';
+  const gzBuf = await fs.promises.readFile(p);
+  const rawBuf = await gunzipAsync(gzBuf);
+  return rawBuf.toString('utf-8');
+}
+
+async function writeExternalHtmlGzFromString(safeId: string, htmlStr: string): Promise<void> {
+  ensureDataDirs();
+  const target = getExternalHtmlGzPath(safeId);
+  const tmpFile = `${target}.tmp_${process.pid}_${Date.now()}_${++diskTmpCounter}`;
+  const gzBuf = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 1 });
+  await fs.promises.writeFile(tmpFile, gzBuf);
+  await fs.promises.rename(tmpFile, target);
+}
+
+async function cleanupTestPartFiles(safeId: string): Promise<void> {
+  try {
+    const prefix = `${safeId}.part_`;
+    const entries = await fs.promises.readdir(TESTS_DIR);
+    for (const name of entries) {
+      if (name.startsWith(prefix)) {
+        await fs.promises.unlink(path.join(TESTS_DIR, name)).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function assemblePartFilesToExternalHtmlGz(safeId: string, totalChunks: number): Promise<void> {
+  ensureDataDirs();
+  const target = getExternalHtmlGzPath(safeId);
+  const tmpFile = `${target}.tmp_${process.pid}_${Date.now()}_${++diskTmpCounter}`;
+  await new Promise<void>((resolve, reject) => {
+    const gzipStream = zlib.createGzip({ level: 1 });
+    const outStream = fs.createWriteStream(tmpFile);
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      gzipStream.destroy();
+      outStream.destroy();
+      void fs.promises.unlink(tmpFile).catch(() => {});
+      reject(err);
+    };
+    gzipStream.on('error', fail);
+    outStream.on('error', fail);
+    outStream.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+    gzipStream.pipe(outStream);
+
+    (async () => {
+      try {
+        for (let i = 0; i < totalChunks; i++) {
+          const partPath = path.join(TESTS_DIR, `${safeId}.part_${i}`);
+          await new Promise<void>((resPart, rejPart) => {
+            const rs = fs.createReadStream(partPath);
+            rs.on('error', rejPart);
+            rs.on('end', () => resPart());
+            rs.pipe(gzipStream, { end: false });
+          });
+          await fs.promises.unlink(partPath).catch(() => {});
+        }
+        gzipStream.end();
+      } catch (err) {
+        fail(err);
+      }
+    })();
+  });
+  await fs.promises.rename(tmpFile, target);
+}
 
 // Pre-staged draft test bundles uploaded in the background while Admin previews Draft form
 const stagedDraftPayloads = new Map<
@@ -127,11 +236,276 @@ const DUPLICATE_TEST_FILE_ALIASES: Record<string, string> = {
   test_mwc4heg5: 'test_mwdrmtnf_0_v02j',
 };
 
+const ROOT_DRIVE_FOLDER_ID_SERVER = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
+const SAFE_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{8,120}$/;
+let activeDriveAccessTokenInRam = '';
+const verifiedPublicDriveIds = new Set<string>();
+const failedDriveFetchIds = new Map<string, number>();
+
+function isGoogleAuthOrAccessDeniedHtml(snippet: string): boolean {
+  const lower = snippet.toLowerCase();
+  return (
+    lower.includes('accounts.google.com/v3/signin') ||
+    lower.includes('accounts.google.com/servicelogin') ||
+    lower.includes('accounts.google.com/signin') ||
+    lower.includes('<title>sign in - google accounts</title>') ||
+    lower.includes('<title>google drive - access denied</title>') ||
+    lower.includes('you need access') ||
+    lower.includes('ask the owner for access')
+  );
+}
+
+const inFlightDriveFetches = new Map<string, Promise<Buffer | null>>();
+const driveFileGzCache = new Map<string, { gz: Buffer; rawLen: number; cachedAt: number }>();
+
+async function fetchGoogleDriveFileBuffer(
+  driveFileId: string,
+  authHeader?: string
+): Promise<Buffer | null> {
+  const cleanId = String(driveFileId || '').trim();
+  if (!SAFE_DRIVE_ID_RE.test(cleanId)) return null;
+
+  const cachedEntry = driveFileGzCache.get(cleanId);
+  if (cachedEntry && Date.now() - cachedEntry.cachedAt < 30 * 60 * 1000) {
+    try {
+      return await gunzipAsync(cachedEntry.gz);
+    } catch {
+      driveFileGzCache.delete(cleanId);
+    }
+  }
+
+  const existingInFlight = inFlightDriveFetches.get(cleanId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const fetchPromise = (async (): Promise<Buffer | null> => {
+    const candidateRequests: Array<{ url: string; headers?: Record<string, string> }> = [];
+  const effectiveAuth =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader
+      : activeDriveAccessTokenInRam
+        ? `Bearer ${activeDriveAccessTokenInRam}`
+        : undefined;
+  if (effectiveAuth) {
+    candidateRequests.push({
+      url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true`,
+      headers: { Authorization: effectiveAuth },
+    });
+  }
+  candidateRequests.push(
+    {
+      url: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t`,
+    },
+    {
+      url: `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(cleanId)}`,
+    },
+    {
+      url: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(cleanId)}`,
+    }
+  );
+
+  for (const reqCfg of candidateRequests) {
+    try {
+      const resp = await fetch(reqCfg.url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+          ...(reqCfg.headers || {}),
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(22000),
+      });
+      if (!resp.ok) continue;
+      const arrBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrBuf);
+      if (buf.byteLength < 64) continue;
+      // Reject Google login / access-denied interstitials (never serve as a test paper)
+      const headSnippet = buf.subarray(0, 6144).toString('utf-8');
+      if (isGoogleAuthOrAccessDeniedHtml(headSnippet)) {
+        continue;
+      }
+      // Handle Google Drive large-file virus-scan confirmation form (>25MB / >100MB files) automatically
+      if (
+        headSnippet.includes('drive-download-warning') ||
+        headSnippet.includes('id="download-form"') ||
+        headSnippet.includes('Google Drive can&#39;t scan this file for viruses')
+      ) {
+        const fullFormHtml = buf.toString('utf-8');
+        const params = new URLSearchParams();
+        const inputRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
+        let match: RegExpExecArray | null;
+        while ((match = inputRegex.exec(fullFormHtml)) !== null) {
+          const tag = match[0];
+          const nameM = tag.match(/name=["']([^"']+)["']/i);
+          const valM = tag.match(/value=["']([^"']*)["']/i);
+          if (nameM && nameM[1]) {
+            params.set(nameM[1], valM ? valM[1] : '');
+          }
+        }
+        if (!params.has('id')) params.set('id', cleanId);
+        if (!params.has('export')) params.set('export', 'download');
+        if (!params.has('confirm')) params.set('confirm', 't');
+        const actionMatch = fullFormHtml.match(/<form[^>]+action=["']([^"']+)["']/i);
+        const baseAction =
+          actionMatch && actionMatch[1] && actionMatch[1].startsWith('https://')
+            ? actionMatch[1].replace(/&amp;/g, '&')
+            : 'https://drive.usercontent.google.com/download';
+        const confirmUrl = `${baseAction}${baseAction.includes('?') ? '&' : '?'}${params.toString()}`;
+        const rawSetCookies =
+          typeof (resp.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+            ? (resp.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+            : resp.headers.get('set-cookie')
+              ? [resp.headers.get('set-cookie')!]
+              : [];
+        const cookieHeader = rawSetCookies
+          .map((c) => String(c || '').split(';')[0].trim())
+          .filter(Boolean)
+          .join('; ');
+        const confirmResp = await fetch(confirmUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(25000),
+        });
+        if (confirmResp.ok) {
+          const confirmBuf = Buffer.from(await confirmResp.arrayBuffer());
+          if (confirmBuf.byteLength >= 64) {
+            const confirmHead = confirmBuf.subarray(0, 4096).toString('utf-8');
+            if (!isGoogleAuthOrAccessDeniedHtml(confirmHead)) {
+              const outConfirmBuf =
+                confirmBuf[0] === 0x1f && confirmBuf[1] === 0x8b
+                  ? await gunzipAsync(confirmBuf)
+                  : confirmBuf;
+              if (outConfirmBuf.byteLength <= 25 * 1024 * 1024) {
+                try {
+                  const gz = await gzipAsync(outConfirmBuf, { level: 1 });
+                  if (driveFileGzCache.size >= 16) {
+                    const oldest = driveFileGzCache.keys().next().value;
+                    if (oldest) driveFileGzCache.delete(oldest);
+                  }
+                  driveFileGzCache.set(cleanId, {
+                    gz,
+                    rawLen: outConfirmBuf.byteLength,
+                    cachedAt: Date.now(),
+                  });
+                } catch {
+                  // ignore cache compression error
+                }
+              }
+              return outConfirmBuf;
+            }
+          }
+        }
+        continue;
+      }
+      const outBuf =
+        buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? await gunzipAsync(buf) : buf;
+      if (outBuf.byteLength <= 25 * 1024 * 1024) {
+        try {
+          const gz = await gzipAsync(outBuf, { level: 1 });
+          if (driveFileGzCache.size >= 16) {
+            const oldest = driveFileGzCache.keys().next().value;
+            if (oldest) driveFileGzCache.delete(oldest);
+          }
+          driveFileGzCache.set(cleanId, {
+            gz,
+            rawLen: outBuf.byteLength,
+            cachedAt: Date.now(),
+          });
+        } catch {
+          // ignore cache compression error
+        }
+      }
+      return outBuf;
+    } catch {
+      // try next fallback URL
+    }
+  }
+  return null;
+  })();
+
+  inFlightDriveFetches.set(cleanId, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    inFlightDriveFetches.delete(cleanId);
+  }
+}
+
+let isPublicReaderBatchRunning = false;
+async function ensureDrivePublicReaderBatchServer(headers: Record<string, string>) {
+  if (isPublicReaderBatchRunning) return;
+  isPublicReaderBatchRunning = true;
+  try {
+    const candidateIds = new Set<string>();
+    candidateIds.add(ROOT_DRIVE_FOLDER_ID_SERVER);
+    for (const f of memoryStore.folders) {
+      if (typeof f.driveFolderId === 'string' && SAFE_DRIVE_ID_RE.test(f.driveFolderId.trim())) {
+        candidateIds.add(f.driveFolderId.trim());
+      }
+      if (typeof f.drivePdfFileId === 'string' && SAFE_DRIVE_ID_RE.test(f.drivePdfFileId.trim())) {
+        candidateIds.add(f.drivePdfFileId.trim());
+      }
+    }
+    for (const t of memoryStore.tests) {
+      if (typeof t.driveFileId === 'string' && SAFE_DRIVE_ID_RE.test(t.driveFileId.trim())) {
+        candidateIds.add(t.driveFileId.trim());
+      }
+      if (typeof t.drivePdfFileId === 'string' && SAFE_DRIVE_ID_RE.test(t.drivePdfFileId.trim())) {
+        candidateIds.add(t.drivePdfFileId.trim());
+      }
+    }
+
+    const pending = Array.from(candidateIds).filter((id) => !verifiedPublicDriveIds.has(id));
+    if (pending.length === 0) return;
+
+    for (let i = 0; i < pending.length; i += 4) {
+      const batch = pending.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (id) => {
+          try {
+            const res = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}/permissions?supportsAllDrives=true`,
+              {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+                signal: AbortSignal.timeout(10000),
+              }
+            );
+            if (res.ok || res.status === 409) {
+              verifiedPublicDriveIds.add(id);
+              failedDriveFetchIds.delete(id);
+            }
+          } catch {
+            // ignore transient network errors
+          }
+        })
+      );
+      if (i + 4 < pending.length) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
+  } finally {
+    isPublicReaderBatchRunning = false;
+  }
+}
+
 function hasPlayableLocalPaper(testObj: Record<string, unknown>): boolean {
   if (!testObj || !testObj.id) return false;
   if (testObj.isPdfOnly) return true;
+  if (typeof testObj.driveFileId === 'string' && SAFE_DRIVE_ID_RE.test(testObj.driveFileId.trim())) {
+    return true;
+  }
+  if (typeof testObj.drivePdfFileId === 'string' && SAFE_DRIVE_ID_RE.test(testObj.drivePdfFileId.trim())) {
+    return true;
+  }
   const rawId = String(testObj.id).replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (rawId === 'prayas_06') return true;
   if (typeof testObj.assetUrl === 'string' && testObj.assetUrl.startsWith('/assets/')) {
     const rel = testObj.assetUrl.slice(1);
     if (
@@ -142,6 +516,7 @@ function hasPlayableLocalPaper(testObj: Record<string, unknown>): boolean {
     }
   }
   const safeId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+  if (hasExternalHtmlGz(safeId)) return true;
   for (const ext of ['bin', 'json']) {
     const p = path.join(TESTS_DIR, `${safeId}.${ext}`);
     try {
@@ -306,25 +681,14 @@ let diskTmpCounter = 0;
 let activeDiskPackCount = 0;
 const diskPackWaiters: Array<() => void> = [];
 
-async function writeTestJsonToDisk(safeId: string, jsonStr: string): Promise<void> {
-  if (activeDiskPackCount >= 2) {
-    await new Promise<void>((resolve) => diskPackWaiters.push(resolve));
-  }
-  activeDiskPackCount++;
-  try {
-    const binFile = path.join(TESTS_DIR, `${safeId}.bin`);
-    const tmpBinFile = `${binFile}.tmp_${process.pid}_${Date.now()}_${++diskTmpCounter}`;
-    const jsonFile = path.join(TESTS_DIR, `${safeId}.json`);
-    const packed = await packJsonToBinaryAsync(jsonStr);
-    await fs.promises.writeFile(tmpBinFile, packed);
-    await fs.promises.rename(tmpBinFile, binFile);
-    if (fs.existsSync(jsonFile)) {
-      await fs.promises.unlink(jsonFile).catch(() => {});
+async function writeTestJsonToDisk(safeId: string, _jsonStr: string): Promise<void> {
+  // Zero Server Disk Policy: Never write .bin or .json test payloads to server disk;
+  // all test papers live in Google Drive (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) while server disk remains 0 B.
+  for (const ext of ['bin', 'json', 'html.gz']) {
+    const p = path.join(TESTS_DIR, `${safeId}.${ext}`);
+    if (fs.existsSync(p)) {
+      await fs.promises.unlink(p).catch(() => {});
     }
-  } finally {
-    activeDiskPackCount--;
-    const next = diskPackWaiters.shift();
-    if (next) next();
   }
 }
 
@@ -376,6 +740,7 @@ function parseStoreJsonSafe(raw: string): StoreSchema | null {
 
     return {
       version: Number(parsed.version) || Date.now(),
+      hardPurgeTestsBefore: Number(parsed.hardPurgeTestsBefore) || 0,
       portalLogoUrl:
         typeof parsed.portalLogoUrl === 'string' && parsed.portalLogoUrl.trim().length > 0
           ? parsed.portalLogoUrl.trim()
@@ -413,10 +778,21 @@ function parseStoreJsonSafe(raw: string): StoreSchema | null {
           ? (parsed.tickedStudentMap as Record<string, boolean>)
           : {},
       folders: Array.isArray(parsed.folders)
-        ? parsed.folders.filter(
-            (f: Record<string, unknown>) =>
-              f && typeof f.id === 'string' && !deletedFolderSet.has(f.id) && typeof f.name === 'string'
-          )
+        ? parsed.folders
+            .filter(
+              (f: Record<string, unknown>) =>
+                f && typeof f.id === 'string' && !deletedFolderSet.has(f.id) && typeof f.name === 'string'
+            )
+            .map((f: Record<string, unknown>) => {
+              const rawDesc = typeof f.description === 'string' ? f.description.trim() : '';
+              return {
+                ...f,
+                description:
+                  !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
+                    ? 'NEET & Paramedical Bilingual Test Series'
+                    : rawDesc,
+              };
+            })
         : [],
       students: Array.isArray(parsed.students)
         ? parsed.students.filter((s: Record<string, unknown>) => s && typeof s.id === 'string')
@@ -441,6 +817,7 @@ function persistTombstonesSync() {
       JSON.stringify({
         deletedTestIds: Array.from(new Set(memoryStore.deletedTestIds)),
         deletedFolderIds: Array.from(new Set(memoryStore.deletedFolderIds)),
+        hardPurgeTestsBefore: Number(memoryStore.hardPurgeTestsBefore) || 0,
       }),
       'utf-8'
     );
@@ -486,90 +863,72 @@ function initializeMemoryStore() {
           new Set([...memoryStore.deletedFolderIds, ...tomb.deletedFolderIds.map(String)])
         );
       }
+      const tombPurge = Number(tomb.hardPurgeTestsBefore) || 0;
+      if (tombPurge > Number(memoryStore.hardPurgeTestsBefore || 0)) {
+        memoryStore.hardPurgeTestsBefore = tombPurge;
+      }
     }
   } catch {
     // ignore
   }
+  if (Number(memoryStore.hardPurgeTestsBefore || 0) > 0) {
+    const cutoff = Number(memoryStore.hardPurgeTestsBefore);
+    memoryStore.tests = memoryStore.tests.filter((t) => Number(t?.createdAt || 0) > cutoff);
+  }
 
-  // Never auto-delete or auto-modify any test, folder, name, or banner — only Admin actions modify store state.
+  // Zero Server Disk Policy: Keep data/tests and data/pdfs completely empty (0 B) and propagate folder-level Drive Syllabus PDFs
   setImmediate(() => {
     try {
       let updatedStore = false;
 
-      // Recover any non-deleted .bin test files in data/tests/ that were saved before a server restart
-    const deletedSet = new Set(memoryStore.deletedTestIds.map(String));
-    const deletedFolderSet = new Set(memoryStore.deletedFolderIds.map(String));
-    const existingTestIdSet = new Set(memoryStore.tests.map((t) => String(t.id)));
-    const aliasValues = new Set(Object.values(DUPLICATE_TEST_FILE_ALIASES));
-    const diskFiles = fs.existsSync(TESTS_DIR) ? fs.readdirSync(TESTS_DIR) : [];
-    for (const fileName of diskFiles) {
-      if (!fileName.endsWith('.bin')) continue;
-      const safeId = fileName.slice(0, -4);
-      if (
-        !safeId ||
-        deletedSet.has(safeId) ||
-        existingTestIdSet.has(safeId) ||
-        safeId in DUPLICATE_TEST_FILE_ALIASES ||
-        aliasValues.has(safeId)
-      ) {
-        continue;
-      }
-      try {
-        const packed = fs.readFileSync(path.join(TESTS_DIR, fileName));
-        const unpacked = unpackBinaryToJsonBuffer(packed);
-        const parsed = JSON.parse(unpacked.toString('utf-8'));
-        const meta = parsed?.meta;
-        if (meta && typeof meta === 'object' && typeof meta.title === 'string' && meta.title.trim()) {
-          const fId = typeof meta.folderId === 'string' ? meta.folderId.trim() : '';
-          const fName = typeof meta.folderName === 'string' ? meta.folderName.trim() : '';
-          if (fId && deletedFolderSet.has(fId)) continue;
-          const recoveredMeta: Record<string, unknown> = {
-            ...meta,
-            id: safeId,
-          };
-          memoryStore.tests.unshift(recoveredMeta);
-          existingTestIdSet.add(safeId);
-          if (
-            fId &&
-            fName &&
-            !deletedFolderSet.has(fId) &&
-            !memoryStore.folders.some((f) => String(f.id) === fId)
-          ) {
-            memoryStore.folders.push({
-              id: fId,
-              name: fName,
-              description: 'NEET & Paramedical Bilingual Test Series',
-              createdAt: Number(meta.createdAt) || Date.now(),
-            });
+      if (fs.existsSync(TESTS_DIR)) {
+        for (const f of fs.readdirSync(TESTS_DIR)) {
+          try {
+            fs.unlinkSync(path.join(TESTS_DIR, f));
+          } catch {
+            // ignore
           }
-          updatedStore = true;
         }
-      } catch {
-        // ignore unreadable file
       }
-    }
+      if (fs.existsSync(PDFS_DIR)) {
+        for (const f of fs.readdirSync(PDFS_DIR)) {
+          try {
+            fs.unlinkSync(path.join(PDFS_DIR, f));
+          } catch {
+            // ignore
+          }
+        }
+      }
 
-    // Only propagate explicit folder-level Syllabus PDFs down to tests inside that folder (never copy one test's PDF onto sibling tests)
-    const folderPdfMap = new Map<string, { id: string; name: string }>();
-    for (const f of memoryStore.folders) {
-      const fId = String(f.id || '');
-      const pdfId = typeof f.attachmentPdfId === 'string' ? f.attachmentPdfId : '';
-      if (fId && pdfId && fs.existsSync(path.join(PDFS_DIR, `${pdfId}.pdf`))) {
-        folderPdfMap.set(fId, {
-          id: pdfId,
-          name: String(f.attachmentPdfName || `${f.name || 'Folder'} Syllabus.pdf`),
-        });
-      }
-    }
-    for (const [fId, pdfInfo] of folderPdfMap.entries()) {
-      for (const t of memoryStore.tests) {
-        if (String(t.folderId || '') === fId && !t.attachmentPdfId) {
-          t.attachmentPdfId = pdfInfo.id;
-          t.attachmentPdfName = pdfInfo.name;
-          updatedStore = true;
+      // Propagate folder-level Syllabus PDFs (including Google Drive Syllabus PDFs) down to tests inside that folder
+      const folderPdfMap = new Map<string, { id: string; name: string; drivePdfFileId?: string }>();
+      for (const f of memoryStore.folders) {
+        const fId = String(f.id || '');
+        const pdfId = typeof f.attachmentPdfId === 'string' ? f.attachmentPdfId : '';
+        const drivePdfFileId = typeof f.drivePdfFileId === 'string' ? f.drivePdfFileId : '';
+        if (fId && (pdfId || drivePdfFileId)) {
+          folderPdfMap.set(fId, {
+            id: pdfId || `pdf_folder_${fId}`,
+            name: String(f.attachmentPdfName || `${f.name || 'Folder'} Syllabus.pdf`),
+            ...(drivePdfFileId ? { drivePdfFileId } : {}),
+          });
         }
       }
-    }
+      for (const [fId, pdfInfo] of folderPdfMap.entries()) {
+        for (const t of memoryStore.tests) {
+          if (String(t.folderId || '') === fId && !t.isPdfOnly) {
+            if (!t.attachmentPdfId) {
+              t.attachmentPdfId = pdfInfo.id;
+              t.attachmentPdfName = pdfInfo.name;
+              updatedStore = true;
+            }
+            if (pdfInfo.drivePdfFileId && !t.drivePdfFileId) {
+              t.drivePdfFileId = pdfInfo.drivePdfFileId;
+              updatedStore = true;
+            }
+          }
+        }
+      }
 
       if (updatedStore) {
         void flushStoreToDiskNow();
@@ -606,10 +965,20 @@ async function flushStoreToDiskNow(): Promise<void> {
 
         const publicStaticDir = path.join(__dirname, 'public', 'static-store');
         await fs.promises.mkdir(publicStaticDir, { recursive: true });
+        const bootBuf = getBootstrapBuffer();
         await fs.promises.writeFile(
           path.join(publicStaticDir, 'bootstrap.json'),
-          getBootstrapBuffer()
+          bootBuf
         );
+        const distDir = path.join(__dirname, 'dist');
+        if (fs.existsSync(distDir)) {
+          const distStaticDir = path.join(distDir, 'static-store');
+          await fs.promises.mkdir(distStaticDir, { recursive: true });
+          await fs.promises.writeFile(
+            path.join(distStaticDir, 'bootstrap.json'),
+            bootBuf
+          );
+        }
       } catch (e) {
         console.error('Error flushing portal_store.json:', e);
       }
@@ -624,7 +993,7 @@ async function flushStoreToDiskNow(): Promise<void> {
 }
 
 function markStoreUpdated(immediateDiskFlush = false): Promise<void> {
-  memoryStore.version = Date.now() + Math.floor(Math.random() * 1000);
+  memoryStore.version = Math.max(Date.now(), Number(memoryStore.version || 0) + 1);
   cachedBootstrapBuffer = null;
 
   if (immediateDiskFlush) {
@@ -654,6 +1023,7 @@ function getBootstrapBuffer(): Buffer {
   }));
   const payload = {
     version: memoryStore.version,
+    hardPurgeTestsBefore: Number(memoryStore.hardPurgeTestsBefore) || 0,
     portalLogoUrl: memoryStore.portalLogoUrl || DEFAULT_VS_LOGO_URL,
     globalAttachmentPdf: memoryStore.globalAttachmentPdf || null,
     tests: enrichedTests,
@@ -676,7 +1046,7 @@ initializeMemoryStore();
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -700,11 +1070,455 @@ async function startServer() {
   }, 120000);
 
   // =========================================================================
+  // CLOUD FIRESTORE TWO-WAY CATALOG MIRROR (Dev <-> Published App <-> Phones)
+  // =========================================================================
+  let fsDb: ReturnType<typeof getClientFirestore> | null = null;
+  try {
+    const fbCfgPath = path.join(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf-8')) as {
+        projectId?: string;
+        apiKey?: string;
+        firestoreDatabaseId?: string;
+      };
+      if (fbCfg?.projectId && fbCfg?.apiKey) {
+        const fbApp =
+          getFirebaseApps().length > 0 ? getFirebaseApps()[0] : initFirebaseApp(fbCfg);
+        fsDb = getClientFirestore(
+          fbApp,
+          fbCfg.firestoreDatabaseId || 'ai-studio-neeticeglasscbts-86989c8c-974a-441c-92b3-0712a15ed764'
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('Firestore mirror init notice:', err instanceof Error ? err.message : err);
+  }
+
+  let fsBridgeInitialized = false;
+  let fsBridgeRunning = false;
+  let fsCooldownUntil = 0;
+  let fsPushTimer: NodeJS.Timeout | null = null;
+  const lastSyncedFolderSig = new Map<string, string>();
+  const lastSyncedTestSig = new Map<string, string>();
+
+  const isFsQuotaError = (err: unknown): boolean => {
+    const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+    return msg.includes('resource-exhausted') || msg.includes('quota');
+  };
+
+  const buildSafeFsFolder = (f: Record<string, unknown>): Record<string, unknown> => {
+    const safeId = String(f.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    const out: Record<string, unknown> = {
+      id: safeId,
+      name: String(f.name || 'General Folder').trim().slice(0, 190) || 'General Folder',
+      description: String(f.description || '').trim().slice(0, 480),
+      createdAt: Number(f.createdAt) || Date.now(),
+      updatedAt: Number(f.updatedAt) || Number(f.createdAt) || Date.now(),
+    };
+    if (f.subject) out.subject = String(f.subject).trim().slice(0, 120);
+    if (typeof f.bannerUrl === 'string' && f.bannerUrl.length <= 650000) {
+      out.bannerUrl = f.bannerUrl;
+    }
+    if (f.attachmentPdfId) out.attachmentPdfId = String(f.attachmentPdfId);
+    if (f.attachmentPdfName) out.attachmentPdfName = String(f.attachmentPdfName);
+    if (f.drivePdfFileId) out.drivePdfFileId = String(f.drivePdfFileId);
+    if (f.driveFolderId) out.driveFolderId = String(f.driveFolderId);
+    if (f.driveFolderWebUrl) out.driveFolderWebUrl = String(f.driveFolderWebUrl);
+    return out;
+  };
+
+  const buildSafeFsTest = (t: Record<string, unknown>): Record<string, unknown> => {
+    const safeId = String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    const totalQ = Math.max(0, Math.min(1000, Math.round(Number(t.totalQuestions) || 0)));
+    const maxM = Math.max(0, Math.min(10000, Math.round(Number(t.maxMarks) || 0)));
+    const dur = Math.max(0, Math.min(1000, Math.round(Number(t.durationMinutes) || 90)));
+    const diff =
+      t.difficulty === 'Easy' || t.difficulty === 'Medium' || t.difficulty === 'Hard'
+        ? t.difficulty
+        : 'Medium';
+    const out: Record<string, unknown> = {
+      id: safeId,
+      title: String(t.title || 'NEET CBT Test').trim().slice(0, 450) || 'NEET CBT Test',
+      subTitle: String(t.subTitle || '').slice(0, 450),
+      chapter: String(t.chapter || 'Complete Syllabus').slice(0, 800),
+      subject: String(t.subject || 'NEET Full Syllabus').slice(0, 250),
+      difficulty: diff,
+      folderId: String(t.folderId || '').slice(0, 120),
+      folderName: String(t.folderName || '').slice(0, 180),
+      totalQuestions: totalQ,
+      maxMarks: maxM,
+      correctMarks: Math.max(0, Number(t.correctMarks ?? 4) || 0),
+      negativeMarks: Math.max(0, Number(t.negativeMarks ?? 1) || 0),
+      durationMinutes: dur,
+      openCount: Math.max(0, Number(t.openCount) || 0),
+      playCount: Math.max(0, Number(t.playCount) || 0),
+      completionCount: Math.max(0, Number(t.completionCount) || 0),
+      totalScoreSum: Math.max(0, Number(t.totalScoreSum) || 0),
+      highScore: Math.max(0, Number(t.highScore) || 0),
+      chunkCount: Math.max(0, Number(t.chunkCount) || 0),
+      htmlChunkCount: Math.max(0, Number(t.htmlChunkCount) || 0),
+      scheduledAt: t.scheduledAt && Number(t.scheduledAt) > 0 ? Number(t.scheduledAt) : 0,
+      createdAt: Number(t.createdAt) || Date.now(),
+      updatedAt: Number(t.updatedAt) || Number(t.driveSyncedAt) || Number(t.createdAt) || Date.now(),
+    };
+    if (typeof t.bannerUrl === 'string' && t.bannerUrl.length <= 650000) {
+      out.bannerUrl = t.bannerUrl;
+    }
+    if (t.isPinned !== undefined) out.isPinned = Boolean(t.isPinned);
+    if (t.pinnedAt !== undefined) out.pinnedAt = Number(t.pinnedAt) || 0;
+    if (t.attachmentPdfId) out.attachmentPdfId = String(t.attachmentPdfId);
+    if (t.attachmentPdfName) out.attachmentPdfName = String(t.attachmentPdfName);
+    if (t.isPdfOnly !== undefined) out.isPdfOnly = Boolean(t.isPdfOnly);
+    if (t.isBuiltIn !== undefined) out.isBuiltIn = Boolean(t.isBuiltIn);
+    if (t.assetUrl) out.assetUrl = String(t.assetUrl);
+    if (t.driveFileId) out.driveFileId = String(t.driveFileId);
+    if (t.driveFileName) out.driveFileName = String(t.driveFileName);
+    if (t.driveFileSize) out.driveFileSize = Number(t.driveFileSize);
+    if (t.drivePdfFileId) out.drivePdfFileId = String(t.drivePdfFileId);
+    if (t.driveSyncedAt) out.driveSyncedAt = Number(t.driveSyncedAt);
+    if (t.storageSource) out.storageSource = String(t.storageSource);
+    out.hasPlayablePaper = Boolean(t.hasPlayablePaper || t.driveFileId || t.drivePdfFileId || t.isPdfOnly);
+    return out;
+  };
+
+  const folderSig = (d: Record<string, unknown>) =>
+    JSON.stringify([
+      d.name,
+      d.description,
+      d.subject,
+      d.driveFolderId,
+      d.drivePdfFileId,
+      d.attachmentPdfId,
+      d.attachmentPdfName,
+      typeof d.bannerUrl === 'string' ? d.bannerUrl.length : 0,
+    ]);
+
+  const testSig = (d: Record<string, unknown>) =>
+    JSON.stringify([
+      d.title,
+      d.subTitle,
+      d.chapter,
+      d.subject,
+      d.folderId,
+      d.folderName,
+      d.totalQuestions,
+      d.maxMarks,
+      d.durationMinutes,
+      d.scheduledAt,
+      d.isPinned,
+      d.pinnedAt,
+      d.driveFileId,
+      d.driveFileName,
+      d.drivePdfFileId,
+      d.attachmentPdfId,
+      d.attachmentPdfName,
+      d.isPdfOnly,
+      d.hasPlayablePaper,
+      typeof d.bannerUrl === 'string' ? d.bannerUrl.length : 0,
+    ]);
+
+  const runFirestoreCatalogSync = async (mode: 'init' | 'push' | 'pull') => {
+    if (!fsDb || fsBridgeRunning || Date.now() < fsCooldownUntil) return;
+    fsBridgeRunning = true;
+    try {
+      if (mode === 'init' || mode === 'pull') {
+        const [fSnap, tSnap] = await Promise.all([
+          fsGetDocs(fsCollection(fsDb, 'folders')),
+          fsGetDocs(fsCollection(fsDb, 'tests')),
+        ]);
+
+        const remoteFolders = new Map<string, Record<string, unknown>>();
+        const remoteFolderDels = new Map<string, number>();
+        fSnap.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          if (data?.isDeletedTombstone || docSnap.id.startsWith('__del__')) {
+            const tid = String(data?.targetFolderId || docSnap.id.replace(/^__del__/, ''));
+            if (tid) remoteFolderDels.set(tid, Number(data?.deletedAt || data?.createdAt || 0));
+          } else {
+            remoteFolders.set(docSnap.id, { ...data, id: String(data?.id || docSnap.id) });
+          }
+        });
+
+        const remoteTests = new Map<string, Record<string, unknown>>();
+        const remoteTestDels = new Map<string, number>();
+        tSnap.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          if (data?.isDeletedTombstone || docSnap.id.startsWith('__del__')) {
+            const tid = String(data?.targetTestId || docSnap.id.replace(/^__del__/, ''));
+            if (tid) remoteTestDels.set(tid, Number(data?.deletedAt || data?.createdAt || 0));
+          } else {
+            remoteTests.set(docSnap.id, { ...data, id: String(data?.id || docSnap.id) });
+          }
+        });
+
+        if (mode === 'init' && !fsBridgeInitialized) {
+          fsBridgeInitialized = true;
+          // If Express booted completely empty while Firestore already has active folders/tests, hydrate Express!
+          if (memoryStore.folders.length === 0 && memoryStore.tests.length === 0 && (remoteFolders.size > 0 || remoteTests.size > 0)) {
+            for (const [id, rf] of remoteFolders.entries()) {
+              const delTs = remoteFolderDels.get(id) || 0;
+              if (delTs <= Number(rf.updatedAt || rf.createdAt || 0)) {
+                memoryStore.folders.push(rf);
+                lastSyncedFolderSig.set(id, folderSig(buildSafeFsFolder(rf)));
+              }
+            }
+            for (const [id, rt] of remoteTests.entries()) {
+              const delTs = remoteTestDels.get(id) || 0;
+              if (delTs <= Number(rt.updatedAt || rt.createdAt || 0)) {
+                memoryStore.tests.push(rt);
+                lastSyncedTestSig.set(id, testSig(buildSafeFsTest(rt)));
+              }
+            }
+            if (memoryStore.folders.length > 0 || memoryStore.tests.length > 0) {
+              await markStoreUpdated(true);
+              broadcastStoreUpdate('folder_saved', { source: 'firestore_hydrate', skipFsPush: true });
+            }
+            return;
+          }
+
+          // Express has authoritative state — align Firestore with Express diff (replaces stale non-Drive folders cleanly)
+          const localFolderIds = new Set<string>();
+          for (const lf of memoryStore.folders) {
+            const safe = buildSafeFsFolder(lf);
+            const id = String(safe.id);
+            localFolderIds.add(id);
+            const rf = remoteFolders.get(id);
+            const rDelTs = remoteFolderDels.get(id) || 0;
+            const localTs = Number(safe.updatedAt || safe.createdAt || 0);
+            const remoteTs = Number(rf?.updatedAt || rf?.createdAt || 0);
+            if (rf && remoteTs > localTs + 5000 && remoteTs > rDelTs) {
+              Object.assign(lf, rf);
+              lastSyncedFolderSig.set(id, folderSig(safe));
+            } else if (!rf || folderSig(safe) !== folderSig(rf) || rDelTs > 0) {
+              await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${id}`)).catch(() => {});
+              await fsSetDoc(fsDoc(fsDb, 'folders', id), safe, { merge: true });
+            }
+            lastSyncedFolderSig.set(id, folderSig(safe));
+          }
+          // Remove stale/orphaned folders & stale tombstones from Firestore
+          for (const [rid] of remoteFolders.entries()) {
+            if (!localFolderIds.has(rid)) {
+              await fsDeleteDoc(fsDoc(fsDb, 'folders', rid)).catch(() => {});
+            }
+          }
+          for (const [delId] of remoteFolderDels.entries()) {
+            if (localFolderIds.has(delId)) {
+              await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${delId}`)).catch(() => {});
+            }
+          }
+
+          const localTestIds = new Set<string>();
+          for (const lt of memoryStore.tests) {
+            const safe = buildSafeFsTest(lt);
+            const id = String(safe.id);
+            localTestIds.add(id);
+            const rt = remoteTests.get(id);
+            const rDelTs = remoteTestDels.get(id) || 0;
+            const localTs = Number(safe.updatedAt || safe.createdAt || 0);
+            const remoteTs = Number(rt?.updatedAt || rt?.createdAt || 0);
+            if (rt && remoteTs > localTs + 5000 && remoteTs > rDelTs) {
+              Object.assign(lt, rt);
+            } else if (!rt || testSig(safe) !== testSig(rt) || rDelTs > 0) {
+              await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${id}`)).catch(() => {});
+              await fsSetDoc(fsDoc(fsDb, 'tests', id), safe, { merge: true });
+            }
+            lastSyncedTestSig.set(id, testSig(safe));
+          }
+          for (const [rid] of remoteTests.entries()) {
+            if (!localTestIds.has(rid)) {
+              await fsDeleteDoc(fsDoc(fsDb, 'tests', rid)).catch(() => {});
+            }
+          }
+          for (const [delId] of remoteTestDels.entries()) {
+            if (localTestIds.has(delId)) {
+              await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${delId}`)).catch(() => {});
+            }
+          }
+          return;
+        }
+
+        // Periodic pull: absorb strictly newer changes or deletions coming from another server instance
+        let pulledChange = false;
+        for (const [id, rf] of remoteFolders.entries()) {
+          const rDelTs = remoteFolderDels.get(id) || 0;
+          const rTs = Number(rf.updatedAt || rf.createdAt || 0);
+          if (rDelTs > rTs) continue;
+          const localIdx = memoryStore.folders.findIndex((f) => String(f.id) === id);
+          const localTs = localIdx >= 0 ? Number(memoryStore.folders[localIdx].updatedAt || memoryStore.folders[localIdx].createdAt || 0) : 0;
+          if (localIdx < 0) {
+            if (!memoryStore.deletedFolderIds.includes(id)) {
+              memoryStore.folders.push(rf);
+              lastSyncedFolderSig.set(id, folderSig(buildSafeFsFolder(rf)));
+              pulledChange = true;
+            }
+          } else if (rTs > localTs + 3000) {
+            memoryStore.folders[localIdx] = { ...memoryStore.folders[localIdx], ...rf };
+            lastSyncedFolderSig.set(id, folderSig(buildSafeFsFolder(memoryStore.folders[localIdx])));
+            pulledChange = true;
+          }
+        }
+        for (const [delId, delTs] of remoteFolderDels.entries()) {
+          const localIdx = memoryStore.folders.findIndex((f) => String(f.id) === delId);
+          if (localIdx >= 0) {
+            const localTs = Number(memoryStore.folders[localIdx].updatedAt || memoryStore.folders[localIdx].createdAt || 0);
+            if (delTs > localTs + 2000) {
+              memoryStore.folders.splice(localIdx, 1);
+              if (!memoryStore.deletedFolderIds.includes(delId)) memoryStore.deletedFolderIds.push(delId);
+              lastSyncedFolderSig.delete(delId);
+              pulledChange = true;
+            }
+          }
+        }
+
+        for (const [id, rt] of remoteTests.entries()) {
+          const rDelTs = remoteTestDels.get(id) || 0;
+          const rTs = Number(rt.updatedAt || rt.createdAt || 0);
+          if (rDelTs > rTs) continue;
+          const localIdx = memoryStore.tests.findIndex((t) => String(t.id) === id);
+          const localTs = localIdx >= 0 ? Number(memoryStore.tests[localIdx].updatedAt || memoryStore.tests[localIdx].createdAt || 0) : 0;
+          if (localIdx < 0) {
+            if (!memoryStore.deletedTestIds.includes(id)) {
+              memoryStore.tests.push(rt);
+              lastSyncedTestSig.set(id, testSig(buildSafeFsTest(rt)));
+              pulledChange = true;
+            }
+          } else if (rTs > localTs + 3000) {
+            memoryStore.tests[localIdx] = { ...memoryStore.tests[localIdx], ...rt };
+            lastSyncedTestSig.set(id, testSig(buildSafeFsTest(memoryStore.tests[localIdx])));
+            pulledChange = true;
+          }
+        }
+        for (const [delId, delTs] of remoteTestDels.entries()) {
+          const localIdx = memoryStore.tests.findIndex((t) => String(t.id) === delId);
+          if (localIdx >= 0) {
+            const localTs = Number(memoryStore.tests[localIdx].updatedAt || memoryStore.tests[localIdx].createdAt || 0);
+            if (delTs > localTs + 2000) {
+              memoryStore.tests.splice(localIdx, 1);
+              if (!memoryStore.deletedTestIds.includes(delId)) memoryStore.deletedTestIds.push(delId);
+              lastSyncedTestSig.delete(delId);
+              pulledChange = true;
+            }
+          }
+        }
+
+        if (pulledChange) {
+          persistTombstonesSync();
+          await markStoreUpdated(true);
+          broadcastStoreUpdate('folder_saved', { source: 'firestore_pull', skipFsPush: true });
+        }
+        return;
+      }
+
+      // Push diff to Firestore (ONLY changed or deleted docs)
+      const currentFolderIds = new Set<string>();
+      for (const lf of memoryStore.folders) {
+        const safe = buildSafeFsFolder(lf);
+        const id = String(safe.id);
+        currentFolderIds.add(id);
+        const sig = folderSig(safe);
+        if (lastSyncedFolderSig.get(id) !== sig) {
+          await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${id}`)).catch(() => {});
+          await fsSetDoc(fsDoc(fsDb, 'folders', id), safe, { merge: true });
+          lastSyncedFolderSig.set(id, sig);
+        }
+      }
+      for (const prevId of Array.from(lastSyncedFolderSig.keys())) {
+        if (!currentFolderIds.has(prevId)) {
+          await fsSetDoc(fsDoc(fsDb, 'folders', `__del__${prevId}`), {
+            id: `__del__${prevId}`,
+            name: '__DELETED__',
+            description: 'Deleted folder tombstone',
+            createdAt: Date.now(),
+            deletedAt: Date.now(),
+            isDeletedTombstone: true,
+            targetFolderId: prevId,
+          }).catch(() => {});
+          await fsDeleteDoc(fsDoc(fsDb, 'folders', prevId)).catch(() => {});
+          lastSyncedFolderSig.delete(prevId);
+        }
+      }
+
+      const currentTestIds = new Set<string>();
+      for (const lt of memoryStore.tests) {
+        const safe = buildSafeFsTest(lt);
+        const id = String(safe.id);
+        currentTestIds.add(id);
+        const sig = testSig(safe);
+        if (lastSyncedTestSig.get(id) !== sig) {
+          await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${id}`)).catch(() => {});
+          await fsSetDoc(fsDoc(fsDb, 'tests', id), safe, { merge: true });
+          lastSyncedTestSig.set(id, sig);
+        }
+      }
+      for (const prevId of Array.from(lastSyncedTestSig.keys())) {
+        if (!currentTestIds.has(prevId)) {
+          await fsSetDoc(fsDoc(fsDb, 'tests', `__del__${prevId}`), {
+            id: `__del__${prevId}`,
+            title: '__DELETED__',
+            subject: 'Deleted',
+            totalQuestions: 0,
+            maxMarks: 0,
+            correctMarks: 4,
+            negativeMarks: 1,
+            durationMinutes: 0,
+            openCount: 0,
+            playCount: 0,
+            completionCount: 0,
+            createdAt: Date.now(),
+            deletedAt: Date.now(),
+            isDeletedTombstone: true,
+            targetTestId: prevId,
+          }).catch(() => {});
+          await fsDeleteDoc(fsDoc(fsDb, 'tests', prevId)).catch(() => {});
+          lastSyncedTestSig.delete(prevId);
+        }
+      }
+    } catch (err) {
+      if (isFsQuotaError(err)) {
+        fsCooldownUntil = Date.now() + 60 * 60 * 1000;
+        console.warn('Firestore mirror paused for 60m due to quota limit.');
+      }
+    } finally {
+      fsBridgeRunning = false;
+    }
+  };
+
+  const scheduleFirestoreCatalogPush = () => {
+    if (!fsDb) return;
+    if (fsPushTimer) clearTimeout(fsPushTimer);
+    fsPushTimer = setTimeout(() => {
+      fsPushTimer = null;
+      void runFirestoreCatalogSync(fsBridgeInitialized ? 'push' : 'init');
+    }, 1500);
+  };
+
+  // Boot-time sync + 90-second remote pull across instances
+  setTimeout(() => {
+    void runFirestoreCatalogSync('init');
+  }, 2500);
+  setInterval(() => {
+    void runFirestoreCatalogSync('pull');
+  }, 90000);
+
+  // =========================================================================
   // PERSISTENT SERVER-SIDE PORTAL STORE + REAL-TIME MULTI-PHONE SYNC (SSE)
   // =========================================================================
   const sseClients = new Set<express.Response>();
 
   const broadcastStoreUpdate = (type: string, meta?: Record<string, unknown>) => {
+    const skipFsPush = Boolean(meta?.skipFsPush);
+    if (
+      !skipFsPush &&
+      (type === 'test_saved' ||
+        type === 'test_deleted' ||
+        type === 'tests_purged' ||
+        type === 'folder_saved' ||
+        type === 'folder_deleted' ||
+        type === 'test_republished' ||
+        type === 'republish_all')
+    ) {
+      scheduleFirestoreCatalogPush();
+    }
     const payload = JSON.stringify({
       ...(meta || {}),
       type,
@@ -767,6 +1581,553 @@ async function startServer() {
     const buf = getBootstrapBuffer();
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.send(buf);
+  });
+
+  // Store active Google Drive OAuth token in server RAM (never written to disk) so server can stream Drive files and run 2-way background sync directly
+  let isServerDriveSyncRunning = false;
+  // Automatic Drive mirror sync inside startServer
+
+  type ServerDriveItem = {
+    id: string;
+    name: string;
+    mimeType: string;
+    size?: string;
+    webViewLink?: string;
+    shortcutDetails?: { targetId?: string; targetMimeType?: string };
+  };
+
+  async function fetchDrivePaginatedServer(
+    query: string,
+    fields: string,
+    headers: Record<string, string>
+  ): Promise<ServerDriveItem[] | null> {
+    const collected: ServerDriveItem[] = [];
+    let pageToken = '';
+    do {
+      const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        query
+      )}&fields=${encodeURIComponent(
+        `nextPageToken,${fields}`
+      )}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`;
+      const res = await fetch(url, { headers }).catch(() => null);
+      if (!res || !res.ok) return null;
+      const data = (await res.json()) as {
+        nextPageToken?: string;
+        files?: ServerDriveItem[];
+      };
+      if (Array.isArray(data.files)) {
+        collected.push(...data.files);
+      }
+      pageToken = data.nextPageToken ? String(data.nextPageToken) : '';
+    } while (pageToken);
+    return collected;
+  }
+
+  async function listDriveSubfoldersServer(
+    parentId: string,
+    headers: Record<string, string>
+  ): Promise<Array<{ id: string; name: string; webViewLink?: string }> | null> {
+    const q = `'${parentId}' in parents and trashed = false and (mimeType = 'application/vnd.google-apps.folder' or mimeType = 'application/vnd.google-apps.shortcut')`;
+    const raw = await fetchDrivePaginatedServer(
+      q,
+      'files(id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType))',
+      headers
+    );
+    if (!raw) return null;
+    const map = new Map<string, { id: string; name: string; webViewLink?: string }>();
+    for (const f of raw) {
+      if (f.mimeType === 'application/vnd.google-apps.shortcut') {
+        if (
+          f.shortcutDetails?.targetId &&
+          (!f.shortcutDetails.targetMimeType ||
+            f.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder')
+        ) {
+          const targetId = String(f.shortcutDetails.targetId);
+          if (!map.has(targetId)) {
+            map.set(targetId, {
+              id: targetId,
+              name: String(f.name || 'Untitled Folder').trim(),
+              webViewLink: `https://drive.google.com/drive/folders/${targetId}`,
+            });
+          }
+        }
+        continue;
+      }
+      const id = String(f.id || '');
+      if (!id || map.has(id)) continue;
+      map.set(id, {
+        id,
+        name: String(f.name || 'Untitled Folder').trim(),
+        webViewLink: f.webViewLink || `https://drive.google.com/drive/folders/${id}`,
+      });
+    }
+    return Array.from(map.values());
+  }
+
+  async function listDriveFilesRecursiveServer(
+    folderId: string,
+    maxDepth: number,
+    headers: Record<string, string>,
+    visited = new Set<string>()
+  ): Promise<Array<{ id: string; name: string; mimeType: string; size?: string }> | null> {
+    if (!folderId || visited.has(folderId)) return [];
+    visited.add(folderId);
+
+    const filesQ = `'${folderId}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+    const [rawFiles, childSubs] = await Promise.all([
+      fetchDrivePaginatedServer(
+        filesQ,
+        'files(id,name,mimeType,size,shortcutDetails(targetId,targetMimeType))',
+        headers
+      ),
+      maxDepth > 0 ? listDriveSubfoldersServer(folderId, headers) : Promise.resolve([]),
+    ]);
+    if (!rawFiles) return null;
+
+    const map = new Map<string, { id: string; name: string; mimeType: string; size?: string }>();
+    for (const f of rawFiles) {
+      const rawMime = String(f.mimeType || 'application/octet-stream');
+      const isShortcut =
+        rawMime === 'application/vnd.google-apps.shortcut' && Boolean(f.shortcutDetails?.targetId);
+      const effectiveId =
+        isShortcut && f.shortcutDetails?.targetId
+          ? String(f.shortcutDetails.targetId)
+          : String(f.id || '');
+      const effectiveMime =
+        isShortcut && f.shortcutDetails?.targetMimeType
+          ? String(f.shortcutDetails.targetMimeType)
+          : rawMime;
+      if (!effectiveId || effectiveMime === 'application/vnd.google-apps.folder') continue;
+      const fileName = String(f.name || 'Untitled').trim();
+      const isSupported =
+        effectiveMime === 'text/html' ||
+        effectiveMime === 'application/xhtml+xml' ||
+        effectiveMime === 'application/pdf' ||
+        /\.(html?|pdf)(\.gz)?$/i.test(fileName);
+      if (!isSupported) continue;
+      if (!map.has(effectiveId)) {
+        map.set(effectiveId, {
+          id: effectiveId,
+          name: fileName,
+          mimeType: effectiveMime,
+          size: f.size,
+        });
+      }
+    }
+
+    if (childSubs && childSubs.length > 0 && maxDepth > 0) {
+      const nestedArrays = await Promise.all(
+        childSubs.map((sub) => listDriveFilesRecursiveServer(sub.id, maxDepth - 1, headers, visited))
+      );
+      for (const nested of nestedArrays) {
+        if (!nested) return null;
+        for (const nf of nested) {
+          if (!map.has(nf.id)) map.set(nf.id, nf);
+        }
+      }
+    }
+
+    return Array.from(map.values());
+  }
+
+  async function runServerSideDriveMirrorSync() {
+    if (!activeDriveAccessTokenInRam || isServerDriveSyncRunning) return;
+    isServerDriveSyncRunning = true;
+    try {
+      const headers = { Authorization: `Bearer ${activeDriveAccessTokenInRam}` };
+      const rawSubs = await listDriveSubfoldersServer(ROOT_DRIVE_FOLDER_ID_SERVER, headers);
+      if (!rawSubs) return;
+
+      const allSubsMap = new Map<string, { id: string; name: string; webViewLink?: string }>();
+      for (const s of rawSubs) {
+        if (s.name === 'VS_Test_Storage' || s.name === ROOT_DRIVE_FOLDER_ID_SERVER) {
+          const nestedSubs = await listDriveSubfoldersServer(s.id, headers);
+          if (nestedSubs) {
+            for (const ns of nestedSubs) {
+              if (!allSubsMap.has(ns.id)) allSubsMap.set(ns.id, ns);
+            }
+          }
+        } else if (!allSubsMap.has(s.id)) {
+          allSubsMap.set(s.id, s);
+        }
+      }
+      const allSubs = Array.from(allSubsMap.values());
+
+      let changed = false;
+      if (allSubs.length > 0 && Number(memoryStore.hardPurgeTestsBefore || 0) > 0) {
+        memoryStore.hardPurgeTestsBefore = 0;
+        changed = true;
+      }
+
+      const activeSubIds = new Set(allSubs.map((s) => s.id));
+      const normKey = (v: string) =>
+        String(v || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '');
+
+      for (let i = 0; i < allSubs.length; i++) {
+        const sub = allSubs[i];
+        let matched = memoryStore.folders.find((f) => String(f.driveFolderId || '') === sub.id);
+        if (!matched) {
+          matched = memoryStore.folders.find(
+            (f) => !f.driveFolderId && normKey(String(f.name || '')) === normKey(sub.name)
+          );
+        }
+        if (matched) {
+          const matchedId = String(matched.id);
+          if (memoryStore.deletedFolderIds.includes(matchedId)) {
+            memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter(
+              (id) => id !== matchedId
+            );
+            changed = true;
+          }
+          const prevName = String(matched.name || '');
+          const rawDesc = String(matched.description || '').trim();
+          const cleanDesc =
+            !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
+              ? 'NEET & Paramedical Bilingual Test Series'
+              : rawDesc;
+          if (
+            prevName !== sub.name ||
+            matched.description !== cleanDesc ||
+            matched.driveFolderId !== sub.id
+          ) {
+            matched.name = sub.name;
+            matched.description = cleanDesc;
+            matched.driveFolderId = sub.id;
+            matched.driveFolderWebUrl =
+              sub.webViewLink || `https://drive.google.com/drive/folders/${sub.id}`;
+            matched.updatedAt = Date.now();
+            for (const t of memoryStore.tests) {
+              if (String(t.folderId || '') === matchedId) {
+                t.folderName = sub.name;
+                t.updatedAt = Date.now();
+              }
+            }
+            changed = true;
+          }
+        } else {
+          const cleanSubId = sub.id.replace(/[^a-zA-Z0-9_-]/g, '');
+          const fId = `folder_drv_${cleanSubId}`;
+          memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter((id) => id !== fId);
+          memoryStore.folders.push({
+            id: fId,
+            name: sub.name,
+            description: 'NEET & Paramedical Bilingual Test Series',
+            subject: 'NEET Full Syllabus',
+            driveFolderId: sub.id,
+            driveFolderWebUrl:
+              sub.webViewLink || `https://drive.google.com/drive/folders/${sub.id}`,
+            createdAt: Date.now() + i,
+          });
+          changed = true;
+        }
+      }
+
+      // Strictly keep ONLY folders that exist in Google Drive — delete any extra or removed folder
+      if (allSubs.length > 0) {
+        const deletedFolders = memoryStore.folders.filter(
+          (f) =>
+            String(f.driveFolderId || '') !== ROOT_DRIVE_FOLDER_ID_SERVER &&
+            (!f.driveFolderId || !activeSubIds.has(String(f.driveFolderId)))
+        );
+        if (deletedFolders.length > 0) {
+          const delIds = new Set(deletedFolders.map((f) => String(f.id)));
+          memoryStore.folders = memoryStore.folders.filter((f) => !delIds.has(String(f.id)));
+          for (const df of deletedFolders) {
+            const fid = String(df.id);
+            if (!memoryStore.deletedFolderIds.includes(fid)) {
+              memoryStore.deletedFolderIds.push(fid);
+            }
+            const testsInF = memoryStore.tests.filter((t) => String(t.folderId || '') === fid);
+            memoryStore.tests = memoryStore.tests.filter((t) => String(t.folderId || '') !== fid);
+            for (const tf of testsInF) {
+              const tid = String(tf.id || '');
+              if (tid && !memoryStore.deletedTestIds.includes(tid)) {
+                memoryStore.deletedTestIds.push(tid);
+              }
+            }
+          }
+          changed = true;
+        }
+      }
+
+      // Check files inside each linked folder IN PARALLEL (depth 5 recursive + pagination) + root direct files
+      const seenDriveFileIds = new Set<string>();
+      const scannedPortalFolderIds = new Set<string>();
+      const isSyllabusPdfName = (fileName: string) =>
+        /\b(syllabus|schedule|planner|curriculum|timetable|time[-_\s]*table|brochure|calendar|scheme|symbols|formula)\b/i.test(
+          fileName
+        );
+
+      const linkedFoldersToScan = memoryStore.folders.filter(
+        (f) => f.driveFolderId && String(f.driveFolderId) !== ROOT_DRIVE_FOLDER_ID_SERVER
+      );
+
+      const [folderScanResults, rootDirectFiles] = await Promise.all([
+        Promise.all(
+          linkedFoldersToScan.map(async (folder) => {
+            const dFolderId = String(folder.driveFolderId || '');
+            const files = await listDriveFilesRecursiveServer(dFolderId, 5, headers);
+            return { folder, files };
+          })
+        ),
+        listDriveFilesRecursiveServer(ROOT_DRIVE_FOLDER_ID_SERVER, 0, headers),
+      ]);
+
+      const upsertDriveFilesIntoFolder = (
+        folder: Record<string, unknown>,
+        files: Array<{ id: string; name: string; mimeType: string; size?: string }>
+      ) => {
+        const htmlFiles = files.filter(
+          (f) =>
+            f.mimeType === 'text/html' ||
+            f.mimeType === 'application/xhtml+xml' ||
+            /\.html?(\.gz)?$/i.test(f.name)
+        );
+        const pdfFiles = files.filter(
+          (f) => f.mimeType === 'application/pdf' || /\.pdf$/i.test(f.name)
+        );
+        const syllabusPdfs = pdfFiles.filter(
+          (pdf) => isSyllabusPdfName(pdf.name) || (htmlFiles.length > 0 && pdfFiles.length === 1)
+        );
+        const syllabusIdSet = new Set(syllabusPdfs.map((p) => p.id));
+
+        for (const f of files) {
+          seenDriveFileIds.add(f.id);
+        }
+
+        if (syllabusPdfs.length > 0) {
+          const syl = syllabusPdfs[0];
+          const resolvedPdfId = String(folder.attachmentPdfId || `pdf_folder_${folder.id}`);
+          if (
+            String(folder.drivePdfFileId || '') !== syl.id ||
+            String(folder.attachmentPdfName || '') !== syl.name
+          ) {
+            folder.drivePdfFileId = syl.id;
+            folder.attachmentPdfId = resolvedPdfId;
+            folder.attachmentPdfName = syl.name;
+            for (const t of memoryStore.tests) {
+              if (!t.isPdfOnly && String(t.folderId || '') === String(folder.id)) {
+                t.attachmentPdfId = resolvedPdfId;
+                t.attachmentPdfName = syl.name;
+                t.drivePdfFileId = syl.id;
+              }
+            }
+            changed = true;
+          }
+        } else if (folder.drivePdfFileId && String(folder.driveFolderId || '') !== ROOT_DRIVE_FOLDER_ID_SERVER) {
+          folder.drivePdfFileId = '';
+          folder.attachmentPdfId = '';
+          folder.attachmentPdfName = '';
+          changed = true;
+        }
+
+        const testFiles = [
+          ...htmlFiles,
+          ...pdfFiles.filter((pdf) => !syllabusIdSet.has(pdf.id)),
+        ];
+
+        for (const file of testFiles) {
+          const existingTest = memoryStore.tests.find(
+            (t) =>
+              String(t.driveFileId || '') === file.id ||
+              (Boolean(t.isPdfOnly) && String(t.drivePdfFileId || '') === file.id)
+          );
+          const cleanTitle =
+            file.name.replace(/\.(html?|pdf|gz)$/i, '').replace(/[_-]+/g, ' ').trim() ||
+            file.name;
+          if (existingTest) {
+            const existingId = String(existingTest.id || '');
+            if (existingId && memoryStore.deletedTestIds.includes(existingId)) {
+              memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter(
+                (id) => id !== existingId
+              );
+              changed = true;
+            }
+            if (
+              String(existingTest.driveFileName || '') !== file.name ||
+              String(existingTest.folderId || '') !== String(folder.id) ||
+              String(existingTest.folderName || '') !== String(folder.name)
+            ) {
+              if (String(existingTest.driveFileName || '') !== file.name) {
+                existingTest.title = cleanTitle;
+                existingTest.driveFileName = file.name;
+              }
+              existingTest.folderId = String(folder.id);
+              existingTest.folderName = String(folder.name);
+              existingTest.updatedAt = Date.now();
+              changed = true;
+            }
+          } else {
+            const isPdf =
+              file.mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+            const newTestId = `drv_${file.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 22)}`;
+            memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter(
+              (id) => id !== newTestId
+            );
+            const newCard: Record<string, unknown> = isPdf
+              ? {
+                  id: newTestId,
+                  title: cleanTitle,
+                  subTitle: `${folder.name} · PDF Test / Document`,
+                  chapter: file.name,
+                  subject: String(folder.subject || 'Normal PDF Document'),
+                  difficulty: 'Medium',
+                  folderId: String(folder.id),
+                  folderName: String(folder.name),
+                  totalQuestions: 0,
+                  maxMarks: 0,
+                  correctMarks: 4,
+                  negativeMarks: 1,
+                  durationMinutes: 180,
+                  openCount: 0,
+                  playCount: 0,
+                  completionCount: 0,
+                  isPdfOnly: true,
+                  attachmentPdfId: `pdf_${newTestId}`,
+                  attachmentPdfName: file.name,
+                  drivePdfFileId: file.id,
+                  driveFileName: file.name,
+                  driveFileSize: Number(file.size || 0),
+                  driveSyncedAt: Date.now(),
+                  storageSource: 'google-drive',
+                  hasPlayablePaper: true,
+                  scheduledAt: 0,
+                  createdAt: Date.now(),
+                }
+              : {
+                  id: newTestId,
+                  title: cleanTitle,
+                  subTitle: `${folder.name} · NEET CBT Test`,
+                  chapter: 'Complete Syllabus',
+                  subject: String(folder.subject || 'NEET Full Syllabus'),
+                  difficulty: 'Medium',
+                  folderId: String(folder.id),
+                  folderName: String(folder.name),
+                  ...(folder.attachmentPdfId
+                    ? {
+                        attachmentPdfId: folder.attachmentPdfId,
+                        attachmentPdfName:
+                          folder.attachmentPdfName || `${folder.name} Syllabus.pdf`,
+                        drivePdfFileId: folder.drivePdfFileId,
+                      }
+                    : {}),
+                  totalQuestions: 180,
+                  maxMarks: 720,
+                  correctMarks: 4,
+                  negativeMarks: 1,
+                  durationMinutes: 180,
+                  openCount: 0,
+                  playCount: 0,
+                  completionCount: 0,
+                  driveFileId: file.id,
+                  driveFileName: file.name,
+                  driveFileSize: Number(file.size || 0),
+                  driveSyncedAt: Date.now(),
+                  storageSource: 'google-drive',
+                  hasPlayablePaper: true,
+                  scheduledAt: 0,
+                  createdAt: Date.now(),
+                };
+            memoryStore.tests.push(newCard);
+            changed = true;
+          }
+        }
+      };
+
+      for (const { folder, files } of folderScanResults) {
+        if (!files) continue;
+        scannedPortalFolderIds.add(String(folder.id));
+        upsertDriveFilesIntoFolder(folder, files);
+      }
+
+      if (rootDirectFiles && rootDirectFiles.length > 0) {
+        if (memoryStore.folders.length === 0) {
+          const rootFId = `folder_drv_root_${ROOT_DRIVE_FOLDER_ID_SERVER}`;
+          memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter((id) => id !== rootFId);
+          memoryStore.folders.push({
+            id: rootFId,
+            name: 'NEET CBT Test Series',
+            description: 'NEET & Paramedical Bilingual Test Series',
+            subject: 'NEET Full Syllabus',
+            driveFolderId: ROOT_DRIVE_FOLDER_ID_SERVER,
+            driveFolderWebUrl: `https://drive.google.com/drive/folders/${ROOT_DRIVE_FOLDER_ID_SERVER}`,
+            createdAt: Date.now(),
+          });
+          changed = true;
+        }
+        const fallbackRootFolder = memoryStore.folders[0];
+        if (fallbackRootFolder) {
+          scannedPortalFolderIds.add(String(fallbackRootFolder.id));
+          upsertDriveFilesIntoFolder(fallbackRootFolder, rootDirectFiles);
+        }
+      }
+
+      if (scannedPortalFolderIds.size > 0 && seenDriveFileIds.size > 0) {
+        const removedTests = memoryStore.tests.filter((t) => {
+          if (!t.folderId || !scannedPortalFolderIds.has(String(t.folderId))) return false;
+          const pId = t.isPdfOnly
+            ? String(t.drivePdfFileId || t.driveFileId || '')
+            : String(t.driveFileId || '');
+          return Boolean(pId) && !seenDriveFileIds.has(pId);
+        });
+        if (removedTests.length > 0) {
+          const remSet = new Set(removedTests.map((t) => String(t.id)));
+          memoryStore.tests = memoryStore.tests.filter((t) => !remSet.has(String(t.id)));
+          for (const rt of removedTests) {
+            const tid = String(rt.id || '');
+            if (tid && !memoryStore.deletedTestIds.includes(tid)) {
+              memoryStore.deletedTestIds.push(tid);
+            }
+          }
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        persistTombstonesSync();
+        await markStoreUpdated(true);
+        broadcastStoreUpdate('folder_saved', { source: 'drive_auto_mirror' });
+      }
+      void ensureDrivePublicReaderBatchServer(headers);
+    } catch {
+      // ignore transient network errors
+    } finally {
+      isServerDriveSyncRunning = false;
+    }
+  }
+
+  setInterval(() => {
+    void runServerSideDriveMirrorSync();
+  }, 8000);
+
+  app.post('/api/store/drive-token', (req, res) => {
+    const tok = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    activeDriveAccessTokenInRam = tok;
+    if (tok) {
+      failedDriveFetchIds.clear();
+      const headers = { Authorization: `Bearer ${tok}` };
+      void ensureDrivePublicReaderBatchServer(headers);
+      void runServerSideDriveMirrorSync();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/store/drive-clear-tombstones', async (_req, res) => {
+    const hadAny =
+      Number(memoryStore.hardPurgeTestsBefore || 0) > 0 ||
+      memoryStore.deletedFolderIds.length > 0 ||
+      memoryStore.deletedTestIds.length > 0;
+    memoryStore.hardPurgeTestsBefore = 0;
+    memoryStore.deletedFolderIds = [];
+    memoryStore.deletedTestIds = [];
+    if (hadAny) {
+      persistTombstonesSync();
+      await markStoreUpdated(true);
+    }
+    res.json({ ok: true, version: memoryStore.version });
   });
 
   // 10,000 MB (10 GB) Storage Engine Telemetry Endpoint
@@ -925,6 +2286,36 @@ async function startServer() {
     };
   }
 
+  function buildPackImgSrcResolverServer(html: string): ((tok: unknown) => string) | null {
+    try {
+      const packIdx = html.indexOf('const PACK =');
+      const vdIdx = html.indexOf('const VD =');
+      const dataIdx = html.indexOf('const DATA =');
+      if (packIdx === -1 || vdIdx === -1 || dataIdx === -1 || packIdx >= dataIdx) {
+        return null;
+      }
+      const scriptSlice = html.slice(packIdx, dataIdx);
+      const btoaPoly = (str: string) => Buffer.from(str, 'binary').toString('base64');
+      const factory = new Function(
+        'btoa',
+        `${scriptSlice}; return typeof imgSrc === 'function' ? imgSrc : null;`
+      );
+      const imgSrcFn = factory(btoaPoly) as ((tok: string) => string) | null;
+      if (typeof imgSrcFn !== 'function') return null;
+      return (tok: unknown): string => {
+        const s = String(tok || '').trim();
+        if (!/^(?:en|hi|se|sh|so|sol|q):\d+$/i.test(s)) return '';
+        try {
+          return imgSrcFn(s) || '';
+        } catch {
+          return '';
+        }
+      };
+    } catch {
+      return null;
+    }
+  }
+
   function extractQuestionsFromRawHtmlServer(
     rawHtml: string,
     storedQuestions: Record<string, unknown>[] = [],
@@ -944,6 +2335,8 @@ async function startServer() {
       );
     if (storedHasImages) return storedQuestions;
 
+    const resolvePackTok = buildPackImgSrcResolverServer(html);
+
     const dataVal = extractJsonAfterVarServer(html, ['DATA']);
     if (dataVal && typeof dataVal === 'object' && !Array.isArray(dataVal)) {
       const dataObj = dataVal as { meta?: { imgMime?: string }; items?: Record<string, unknown>[] };
@@ -951,8 +2344,12 @@ async function startServer() {
         const defaultMime = String(dataObj.meta?.imgMime || 'image/webp');
         return dataObj.items.map((it, idx) => {
           const stored = (storedQuestions[idx] || {}) as Record<string, unknown>;
-          const hiImg = ensureImageDataUrlServer(it.hi, defaultMime);
-          const enImg = ensureImageDataUrlServer(it.en, defaultMime);
+          const hiImg =
+            ensureImageDataUrlServer(it.hi, defaultMime) ||
+            (resolvePackTok ? resolvePackTok(it.hi) : '');
+          const enImg =
+            ensureImageDataUrlServer(it.en, defaultMime) ||
+            (resolvePackTok ? resolvePackTok(it.en) : '');
           const subj = String(it.s || '').trim();
           const topic = String(it.r || '').replace(/^\[|\]$/g, '').trim();
           const chapter =
@@ -1066,32 +2463,197 @@ async function startServer() {
           stored.explanation && typeof stored.explanation === 'object'
             ? (stored.explanation as Record<string, unknown>)
             : null;
-        const hiImg = ensureImageDataUrlServer(it.hi);
-        const enImg = ensureImageDataUrlServer(it.en);
-        const subj = String(it.subject || '').trim();
-        const topic = String(it.topic || '').trim();
+        const hiImg = ensureImageDataUrlServer(it.hi || it.hiImg);
+        const enImg = ensureImageDataUrlServer(it.en || it.enImg);
+        const shImg = ensureImageDataUrlServer(it.sh || it.shImg);
+        const seImg = ensureImageDataUrlServer(it.se || it.seImg);
+        const subj = String(it.subject || it.s || '').trim();
+        const topic = String(it.topic || it.r || '').replace(/^\[|\]$/g, '').trim();
         const chapter =
           [subj, topic].filter(Boolean).join(' — ') ||
           String(stored.chapter || meta?.chapter || 'NEET Syllabus');
         const opts = defaultNeetOptionsServer();
-        const expStr = String(it.exp || storedExp?.en || '').trim();
+        const expStr = String(it.exp || it.e || it.n || storedExp?.en || '').trim();
         return {
-          id: Number(it.id) || idx + 1,
+          id: Number(it.id || it.q) || idx + 1,
           chapter,
           questionHi: '',
           questionEn: '',
           optionsHi: opts.optionsHi,
           optionsEn: opts.optionsEn,
-          correctAnswer: mapAnswerValueServer(it.ans ?? stored.correctAnswer),
+          correctAnswer: mapAnswerValueServer(it.ans ?? it.k ?? it.a ?? stored.correctAnswer),
           explanation: {
-            hi: expStr,
-            en: expStr,
+            hi: shImg || expStr,
+            en: seImg || expStr,
           },
           hasImage: Boolean(hiImg || enImg),
           imageHi: hiImg || undefined,
           imageEn: enImg || undefined,
         };
       });
+    }
+
+    // Format 4: PAPER_QUESTIONS = { t04_en: [...], t04_hi: [...] } (e.g. NTRS Dropper bilingual papers)
+    const paperQuestionsVal = extractJsonAfterVarServer(html, ['PAPER_QUESTIONS']);
+    if (paperQuestionsVal && typeof paperQuestionsVal === 'object' && !Array.isArray(paperQuestionsVal)) {
+      const pqObj = paperQuestionsVal as Record<string, unknown>;
+      const pqKeys = Object.keys(pqObj).filter((k) => Array.isArray(pqObj[k]) && (pqObj[k] as unknown[]).length > 0);
+      if (pqKeys.length > 0) {
+        const enKey = pqKeys.find((k) => /_en$/i.test(k)) || pqKeys[0];
+        const hiKey = pqKeys.find((k) => /_hi$/i.test(k)) || enKey;
+        const enArr = (pqObj[enKey] as Record<string, unknown>[]) || [];
+        const hiArr = (pqObj[hiKey] as Record<string, unknown>[]) || [];
+        const total = Math.max(enArr.length, hiArr.length);
+        const sidToSubj = (sid: unknown): string => {
+          const s = String(sid || '').toLowerCase();
+          if (s.startsWith('phy')) return 'Physics';
+          if (s.startsWith('chem')) return 'Chemistry';
+          if (s.startsWith('bot')) return 'Botany';
+          if (s.startsWith('zoo')) return 'Zoology';
+          if (s.startsWith('bio')) return 'Biology';
+          return String(meta?.subject || 'NEET Syllabus');
+        };
+        const out: Record<string, unknown>[] = [];
+        for (let idx = 0; idx < total; idx++) {
+          const enIt = (enArr[idx] || hiArr[idx] || {}) as Record<string, unknown>;
+          const hiIt = (hiArr[idx] || enArr[idx] || {}) as Record<string, unknown>;
+          const stored = (storedQuestions[idx] || {}) as Record<string, unknown>;
+          const enImgs = Array.isArray(enIt.imgs) ? (enIt.imgs as unknown[]) : [];
+          const hiImgs = Array.isArray(hiIt.imgs) ? (hiIt.imgs as unknown[]) : [];
+          const enImg =
+            ensureImageDataUrlServer(enImgs[0]) ||
+            ensureImageDataUrlServer(enIt.img) ||
+            ensureImageDataUrlServer(enIt.en);
+          const hiImg =
+            ensureImageDataUrlServer(hiImgs[0]) ||
+            ensureImageDataUrlServer(hiIt.img) ||
+            ensureImageDataUrlServer(hiIt.hi);
+          const opts = defaultNeetOptionsServer();
+          const chapter = sidToSubj(enIt.sid || hiIt.sid || stored.chapter);
+          out.push({
+            id: Number(enIt.q || hiIt.q) || idx + 1,
+            chapter,
+            questionHi: '',
+            questionEn: '',
+            optionsHi: opts.optionsHi,
+            optionsEn: opts.optionsEn,
+            correctAnswer: mapAnswerValueServer(enIt.key ?? hiIt.key ?? stored.correctAnswer),
+            explanation: {
+              hi: String(hiIt.solText || hiIt.exp || ''),
+              en: String(enIt.solText || enIt.exp || ''),
+            },
+            hasImage: Boolean(hiImg || enImg),
+            imageHi: hiImg || enImg || undefined,
+            imageEn: enImg || hiImg || undefined,
+          });
+        }
+        if (out.length > 0) return out;
+      }
+    }
+
+    // Format 5: Sarvam Base91 + Binary Image Pack (`const M = { mode: "img", ks: [...], b91: "..." }` + `<script id="p" type="text/plain">`)
+    const sarvamM = extractJsonAfterVarServer(html, ['M']);
+    if (
+      sarvamM &&
+      typeof sarvamM === 'object' &&
+      !Array.isArray(sarvamM) &&
+      Array.isArray((sarvamM as Record<string, unknown>).ks) &&
+      typeof (sarvamM as Record<string, unknown>).b91 === 'string'
+    ) {
+      const mObj = sarvamM as {
+        ks: unknown[];
+        b91: string;
+        subj?: string;
+        meta?: { subjects?: Array<{ name?: string; start?: number; end?: number; topic?: string }> };
+      };
+      const packMatch = html.match(/<script[^>]*id=["']p["'][^>]*>([\s\S]*?)<\/script>/i);
+      if (packMatch && packMatch[1]) {
+        try {
+          const b91Alpha = mObj.b91;
+          const lut = new Int16Array(128).fill(-1);
+          for (let i = 0; i < b91Alpha.length; i++) {
+            const code = b91Alpha.charCodeAt(i);
+            if (code < 128) lut[code] = i;
+          }
+          const rawStr = packMatch[1];
+          const bytesOut: number[] = [];
+          let v = -1;
+          let b = 0;
+          let n = 0;
+          for (let i = 0; i < rawStr.length; i++) {
+            const chCode = rawStr.charCodeAt(i);
+            const c = chCode < 128 ? lut[chCode] : -1;
+            if (c < 0) continue;
+            if (v < 0) {
+              v = c;
+            } else {
+              v += c * 91;
+              b |= v << n;
+              n += (v & 8191) > 88 ? 13 : 14;
+              do {
+                bytesOut.push(b & 255);
+                b >>= 8;
+                n -= 8;
+              } while (n > 7);
+              v = -1;
+            }
+          }
+          if (v >= 0) bytesOut.push((b | (v << n)) & 255);
+          const bn = Uint8Array.from(bytesOut);
+          const dv = new DataView(bn.buffer, bn.byteOffset, bn.byteLength);
+          if (bn.byteLength >= 6) {
+            const lzL = dv.getUint32(0, true);
+            let pt = 4 + lzL;
+            if (pt < bn.byteLength) {
+              const nI = bn[pt++];
+              const mimes = ['image/webp', 'image/png', 'image/jpeg'];
+              const imUrls: string[] = [];
+              for (let i = 0; i < nI && pt + 5 <= bn.byteLength; i++) {
+                const mt = mimes[bn[pt++]] || 'image/webp';
+                const sz = dv.getUint32(pt, true);
+                pt += 4;
+                if (pt + sz > bn.byteLength) break;
+                const sliceBuf = Buffer.from(bn.buffer, bn.byteOffset + pt, sz);
+                imUrls.push(`data:${mt};base64,${sliceBuf.toString('base64')}`);
+                pt += sz;
+              }
+              if (imUrls.length > 0) {
+                const totalQ = mObj.ks.length;
+                const hasDualLang = imUrls.length >= totalQ * 2;
+                const subjs = Array.isArray(mObj.meta?.subjects) ? mObj.meta!.subjects : [];
+                const opts = defaultNeetOptionsServer();
+                return mObj.ks.map((kVal, idx) => {
+                  const qNum = idx + 1;
+                  const matchedSub = subjs.find(
+                    (s) => qNum >= Number(s.start || 1) && qNum <= Number(s.end || totalQ)
+                  );
+                  const chapter =
+                    [matchedSub?.name || mObj.subj || '', matchedSub?.topic || '']
+                      .filter(Boolean)
+                      .join(' — ') || String(meta?.subject || 'NEET Syllabus');
+                  const hiImg = imUrls[idx] || '';
+                  const enImg = (hasDualLang ? imUrls[idx + totalQ] : imUrls[idx]) || hiImg;
+                  return {
+                    id: qNum,
+                    chapter,
+                    questionHi: '',
+                    questionEn: '',
+                    optionsHi: opts.optionsHi,
+                    optionsEn: opts.optionsEn,
+                    correctAnswer: mapAnswerValueServer(kVal),
+                    explanation: { hi: '', en: '' },
+                    hasImage: Boolean(hiImg || enImg),
+                    imageHi: hiImg || enImg || undefined,
+                    imageEn: enImg || hiImg || undefined,
+                  };
+                });
+              }
+            }
+          }
+        } catch {
+          // ignore malformed pack
+        }
+      }
     }
 
     return storedQuestions;
@@ -1190,16 +2752,22 @@ async function startServer() {
       return trimmed;
     }
 
-    // 1. Strip Cloudflare challenge/beacon scripts in head or tail without scanning 10MB base64 blocks unnecessarily
-    const tailOffset = Math.max(0, trimmed.length - 8192);
+    // 1. Strip Cloudflare challenge/beacon/CSP scripts ONLY in head (first 32KB) and tail (last 16KB)
+    // so 15MB–50MB HTML files never duplicate huge base64 strings during global regex scans
+    const headEnd = Math.min(trimmed.length, 32768);
+    const tailOffset = Math.max(headEnd, trimmed.length - 16384);
+    const cleanedHead = trimmed
+      .slice(0, headEnd)
+      .replace(/<meta[^>]+http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
+      .replace(/<script[^>]+cdn-cgi[^>]*>[\s\S]*?<\/script>/gi, '');
+    const middleSlice = tailOffset > headEnd ? trimmed.slice(headEnd, tailOffset) : '';
     const cleanedTail = trimmed
       .slice(tailOffset)
       .replace(/<script>\(function\(\)\{function c\(\)\{var b=a\.contentDocument[\s\S]*?<\/script>/gi, '')
-      .replace(/<script[^>]*beacon\.min\.js[^>]*>[\s\S]*?<\/script>/gi, '');
-
-    let baseHtml = (trimmed.slice(0, tailOffset) + cleanedTail)
-      .replace(/<meta[^>]+http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
+      .replace(/<script[^>]*beacon\.min\.js[^>]*>[\s\S]*?<\/script>/gi, '')
       .replace(/<script[^>]+cdn-cgi[^>]*>[\s\S]*?<\/script>/gi, '');
+
+    let baseHtml = cleanedHead + middleSlice + cleanedTail;
 
     // 2. Wrap arbitrary HTML snippets/fragments that lack <head> or <body> so any valid/partial HTML renders cleanly
     if (!/<body[\s>]/i.test(baseHtml)) {
@@ -1307,8 +2875,8 @@ async function startServer() {
     if (!baseHtml.includes('__vsOnHtmlAnalysisResult')) {
       baseHtml = baseHtml
         .replace(
-          /const\s+res\s*=\s*computeResults\s*\(([^)]*)\)\s*;/g,
-          'const res = computeResults($1); try { if (typeof window.__vsOnHtmlAnalysisResult === "function") window.__vsOnHtmlAnalysisResult(res); } catch(e) {}'
+          /(const|let|var)\s+res\s*=\s*computeResults\s*\(([^)]*)\)\s*;/g,
+          '$1 res = computeResults($2); try { if (typeof window.__vsOnHtmlAnalysisResult === "function") window.__vsOnHtmlAnalysisResult(res); } catch(e) {}'
         )
         .replace(
           /const\s+r\s*=\s*cR\s*\(([^)]*)\)\s*,/g,
@@ -1432,37 +3000,62 @@ async function startServer() {
 
     var posted = false;
 
+    function normalizeOptionValue(v) {
+      if (v === undefined || v === null || v === '') return '';
+      var s = String(v).trim().toUpperCase();
+      if (s === 'A') return '1';
+      if (s === 'B') return '2';
+      if (s === 'C') return '3';
+      if (s === 'D') return '4';
+      var d = s.replace(/[^1-4]/g, '');
+      return d ? d.charAt(0) : s;
+    }
+
     window.__vsOnHtmlAnalysisResult = function(res) {
       try {
-        if (!res || typeof res !== 'object' || res.isPractice === true) return;
+        if (!res || typeof res !== 'object') return;
         var items = Array.isArray(res.items) ? res.items : [];
         var zeroIndexedAnswers = {};
         var extractedMistakes = [];
+        var fallbackQArr = (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS))
+          ? QUESTIONS
+          : ((typeof DATA !== 'undefined' && Array.isArray(DATA)) ? DATA : null);
         for (var i = 0; i < items.length; i++) {
           var it = items[i];
           if (!it) continue;
           var qIdx = (typeof it.qNum === 'number' && it.qNum >= 1) ? it.qNum - 1 : i;
+          var rawQ = (fallbackQArr && fallbackQArr[qIdx]) ? fallbackQArr[qIdx] : {};
           if (it.userAns !== undefined && it.userAns !== null && String(it.userAns) !== '') {
-            zeroIndexedAnswers[qIdx] = String(it.userAns);
+            zeroIndexedAnswers[qIdx] = normalizeOptionValue(it.userAns);
           }
-          var isWrong = it.status === 'incorrect';
+          var isWrong = it.status === 'incorrect' || it.status === 'wrong';
           var isMarked = Boolean(it.marked);
           if (isWrong || isMarked) {
             extractedMistakes.push({
-              qNum: it.qNum || (i + 1),
-              subject: it.subject || '',
-              userAns: it.userAns ? String(it.userAns) : '',
-              corrAns: it.corrAns ? String(it.corrAns) : '1',
+              qNum: it.qNum || (qIdx + 1),
+              subject: it.subject || rawQ.subject || rawQ.s || '',
+              userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
+              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img(it.enImg || ''),
-              hiImg: fixBase64Img(it.hiImg || ''),
-              seImg: fixBase64Img(it.seImg || ''),
-              shImg: fixBase64Img(it.shImg || ''),
-              expEn: it.expEn || '',
-              ref: it.ref || ''
+              enImg: fixBase64Img(it.enImg || rawQ.en || rawQ.enImg || ''),
+              hiImg: fixBase64Img(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
+              seImg: fixBase64Img(it.seImg || rawQ.se || rawQ.seImg || ''),
+              shImg: fixBase64Img(it.shImg || rawQ.sh || rawQ.shImg || ''),
+              expEn: it.expEn || rawQ.e || rawQ.exp || '',
+              ref: it.ref || rawQ.r || ''
             });
           }
         }
+
+        if (extractedMistakes.length > 0) {
+          window.parent.postMessage({
+            type: 'VS_CBT_HTML_MISTAKES',
+            extractedMistakes: extractedMistakes
+          }, '*');
+        }
+
+        if (res.isPractice === true) return;
+
         var summaryStats = {
           score: Number(res.obtained || 0),
           maxMarks: Number(res.maxMarks || (items.length * 4) || 360),
@@ -1473,13 +3066,6 @@ async function startServer() {
           totalTimeSpent: Math.max(1, Math.round(Number(res.timeTaken || 60)))
         };
         injectHtmlShareButton(summaryStats);
-
-        if (extractedMistakes.length > 0) {
-          window.parent.postMessage({
-            type: 'VS_CBT_HTML_MISTAKES',
-            extractedMistakes: extractedMistakes
-          }, '*');
-        }
 
         if (!posted) {
           posted = true;
@@ -1499,6 +3085,19 @@ async function startServer() {
       } catch (err) {}
     };
 
+    if (typeof window.computeResults === 'function') {
+      var origComputeResults = window.computeResults;
+      window.computeResults = function() {
+        var r = origComputeResults.apply(this, arguments);
+        try {
+          if (typeof window.__vsOnHtmlAnalysisResult === 'function') {
+            window.__vsOnHtmlAnalysisResult(r);
+          }
+        } catch (e) {}
+        return r;
+      };
+    }
+
     function notifyParentSubmitted() {
       if (posted) return;
       posted = true;
@@ -1506,16 +3105,25 @@ async function startServer() {
         var isAiatsTemplate = (typeof state !== 'undefined' && state && state.answers && typeof questions !== 'undefined' && Array.isArray(questions));
         var ansMap = isAiatsTemplate
           ? state.answers
-          : (typeof A !== 'undefined' && A)
-            ? A
-            : (typeof userAnswers !== 'undefined' && userAnswers)
-              ? userAnswers
-              : (typeof answers !== 'undefined' && answers ? answers : {});
+          : (typeof state !== 'undefined' && state && state.answers)
+            ? state.answers
+            : (typeof A !== 'undefined' && A)
+              ? A
+              : (typeof userAnswers !== 'undefined' && userAnswers)
+                ? userAnswers
+                : (typeof answers !== 'undefined' && answers ? answers : {});
+        var markSet = (typeof state !== 'undefined' && state && state.marked)
+          ? state.marked
+          : (typeof M !== 'undefined' && M)
+            ? M
+            : (typeof marked !== 'undefined' && marked ? marked : null);
         var qArr = isAiatsTemplate
           ? questions
           : (typeof DATA !== 'undefined' && Array.isArray(DATA))
             ? DATA
-            : (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS) ? QUESTIONS : null);
+            : (typeof DATA !== 'undefined' && DATA && Array.isArray(DATA.items))
+              ? DATA.items
+              : (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS) ? QUESTIONS : null);
         var totalQ = (typeof N !== 'undefined' && N) ? N : (qArr ? qArr.length : ${opts.totalQuestions || 90});
         var maxM = (typeof MAX !== 'undefined' && MAX) ? MAX : totalQ * 4;
         var dur = (typeof DURATION !== 'undefined' && DURATION) ? DURATION : ${opts.durationSeconds || 5400};
@@ -1528,44 +3136,65 @@ async function startServer() {
         var extractedMistakes = [];
         for (var i = 0; i < totalQ; i++) {
           var qObj = qArr && qArr[i] ? qArr[i] : null;
-          var picked = isAiatsTemplate
+          var rawPicked = isAiatsTemplate
             ? (ansMap[i] !== undefined ? Number(ansMap[i]) + 1 : undefined)
-            : (ansMap[i + 1] !== undefined ? ansMap[i + 1] : ansMap[i]);
-          var rightAns = null;
+            : (ansMap[i + 1] !== undefined && ansMap[i] === undefined ? ansMap[i + 1] : (ansMap[i] !== undefined ? ansMap[i] : ansMap[i + 1]));
+          var picked = normalizeOptionValue(rawPicked);
+          var rawRight = null;
           if (isAiatsTemplate && qObj && qObj.correct !== undefined) {
-            rightAns = Number(qObj.correct) + 1;
+            rawRight = Number(qObj.correct) + 1;
           } else if (qObj && qObj.ans !== undefined) {
-            rightAns = qObj.ans;
+            rawRight = qObj.ans;
+          } else if (qObj && qObj.a !== undefined) {
+            rawRight = qObj.a;
+          } else if (qObj && qObj.k !== undefined) {
+            rawRight = qObj.k;
           } else if (typeof ANS !== 'undefined' && Array.isArray(ANS) && ANS[i] !== undefined) {
-            rightAns = ANS[i];
+            rawRight = ANS[i];
           } else if (qObj) {
-            rightAns = qObj.correctAnswer || qObj.correctOption || qObj.answer;
+            rawRight = qObj.correctAnswer || qObj.correctOption || qObj.answer;
           }
-          if (picked !== undefined && picked !== null && String(picked) !== '') {
-            zeroIndexedAnswers[i] = String(picked);
-            if (rightAns !== null && rightAns !== undefined) {
-              if (String(picked) === String(rightAns)) {
+          var rightAns = normalizeOptionValue(rawRight);
+          var isMarked = false;
+          if (markSet) {
+            if (typeof markSet.has === 'function') {
+              isMarked = Boolean(markSet.has(i + 1) || markSet.has(i));
+            } else if (Array.isArray(markSet)) {
+              isMarked = Boolean(markSet[i]);
+            } else if (typeof markSet === 'object') {
+              isMarked = Boolean(markSet[i + 1] || markSet[i]);
+            }
+          }
+          var isWrong = false;
+          if (picked !== '') {
+            zeroIndexedAnswers[i] = picked;
+            if (rightAns !== '') {
+              if (picked === rightAns) {
                 correct++;
               } else {
                 wrong++;
-                extractedMistakes.push({
-                  qNum: i + 1,
-                  subject: (qObj && (qObj.subject || qObj.sub || qObj.sec)) || '',
-                  userAns: String(picked),
-                  corrAns: String(rightAns),
-                  reason: 'wrong',
-                  enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-                  hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
-                  seImg: fixBase64Img((qObj && (qObj.seImg || qObj.solEn)) || ''),
-                  shImg: fixBase64Img((qObj && (qObj.shImg || qObj.solHi)) || ''),
-                  expEn: (qObj && (qObj.expEn || qObj.explanation || qObj.sol || '')) || ''
-                });
+                isWrong = true;
               }
             } else {
               correct++;
             }
           } else {
             blank++;
+          }
+          if (isWrong || isMarked) {
+            extractedMistakes.push({
+              qNum: (qObj && (qObj.q || qObj.n || qObj.id)) || (i + 1),
+              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec)) || '',
+              userAns: picked,
+              corrAns: rightAns || '1',
+              reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
+              enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
+              hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
+              seImg: fixBase64Img((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
+              shImg: fixBase64Img((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
+              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
+              ref: (qObj && (qObj.ref || qObj.r || '')) || ''
+            });
           }
         }
         var score = correct * 4 - wrong;
@@ -1581,6 +3210,13 @@ async function startServer() {
           totalTimeSpent: spent
         };
         injectHtmlShareButton(summaryStats);
+
+        if (extractedMistakes.length > 0) {
+          window.parent.postMessage({
+            type: 'VS_CBT_HTML_MISTAKES',
+            extractedMistakes: extractedMistakes
+          }, '*');
+        }
 
         window.parent.postMessage({
           type: 'VS_CBT_HTML_SUBMIT',
@@ -1795,14 +3431,58 @@ async function startServer() {
     const qIdx = Math.max(0, parseInt(String(req.params.qIdx || '0'), 10) || 0);
     const lang = String(req.params.lang || 'hi').toLowerCase() === 'en' ? 'en' : 'hi';
     try {
-      const buf = await resolveTestBufferForServe(rawId);
-      if (buf) {
-        const parsed = JSON.parse(buf.toString('utf-8')) as {
-          meta?: Record<string, unknown>;
-          questions?: Record<string, unknown>[];
-          rawHtml?: string;
-        };
-        const qs = await resolveQuestionsForServe(rawId, parsed);
+      let qs: Record<string, unknown>[] = [];
+      if (extractedQuestionsCache.has(rawId)) {
+        qs = extractedQuestionsCache.get(rawId)!;
+      } else {
+        const buf = await resolveTestBufferForServe(rawId);
+        if (buf) {
+          const parsed = JSON.parse(buf.toString('utf-8')) as {
+            meta?: Record<string, unknown>;
+            questions?: Record<string, unknown>[];
+            rawHtml?: string;
+          };
+          qs = await resolveQuestionsForServe(rawId, parsed);
+        } else {
+          let storeMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<
+            string,
+            unknown
+          >;
+          let driveFileId =
+            typeof storeMeta.driveFileId === 'string' ? storeMeta.driveFileId.trim() : '';
+          // Cold-container fallback: look up test metadata from Firestore if memoryStore hasn't synced yet
+          if (!driveFileId && fsDb) {
+            try {
+              const snap = await fsGetDoc(fsDoc(fsDb, 'tests', rawId));
+              if (snap.exists()) {
+                const d = snap.data() as Record<string, unknown>;
+                storeMeta = { ...d, ...storeMeta };
+                if (typeof d.driveFileId === 'string') driveFileId = d.driveFileId.trim();
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
+            const authHeader =
+              typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+            const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
+            if (driveBuf && driveBuf.byteLength > 100) {
+              const driveHtml = driveBuf.toString('utf-8');
+              qs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
+              if (qs.length > 0) {
+                if (extractedQuestionsCache.size >= 16) {
+                  const oldestKey = extractedQuestionsCache.keys().next().value;
+                  if (oldestKey) extractedQuestionsCache.delete(oldestKey);
+                }
+                extractedQuestionsCache.set(rawId, qs);
+              }
+            }
+          }
+        }
+      }
+
+      if (qs.length > 0) {
         const q = (qs[qIdx] || {}) as Record<string, unknown>;
         const imgs = Array.isArray(q.imageUrls) ? (q.imageUrls as unknown[]) : [];
         const rawHi =
@@ -1849,38 +3529,30 @@ async function startServer() {
   const patchedPaperCache = new Map<string, { version: number; gz: Buffer; rawLen: number }>();
 
   // Ultra-fast <1ms HEAD route so iframe readiness checks NEVER trigger a 12MB decompression/gzip pass
+  // Uses exact same playable resolution as GET (including aliases, .html.gz, and >4KB .bin checks)
   app.head('/api/store/test/:testId/paper.html', (req, res) => {
     ensureDataDirs();
     res.setHeader('X-VS-Express-Store', '1');
     const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const targetMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<string, unknown>;
-    const assetRel =
-      rawId === 'prayas_06'
-        ? 'assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html'
-        : typeof targetMeta.assetUrl === 'string' && targetMeta.assetUrl.startsWith('/assets/')
-          ? targetMeta.assetUrl.slice(1)
-          : '';
-    const hasAsset =
-      Boolean(assetRel) &&
-      (fs.existsSync(path.join(__dirname, 'public', assetRel)) ||
-        fs.existsSync(path.join(__dirname, 'dist', assetRel)));
+    const driveFileId =
+      typeof targetMeta.driveFileId === 'string' ? targetMeta.driveFileId.trim() : '';
+    const recentFailAt = driveFileId ? failedDriveFetchIds.get(driveFileId) || 0 : 0;
+    const isDriveBlockedRecently = recentFailAt > 0 && Date.now() - recentFailAt < 30000;
     const publicStaticDir = path.join(__dirname, 'public', 'static-store');
-    const hasDiskFile =
-      hasAsset ||
-      patchedPaperCache.has(rawId) ||
-      fs.existsSync(path.join(TESTS_DIR, `${rawId}.bin`)) ||
-      fs.existsSync(path.join(TESTS_DIR, `${rawId}.json.gz`)) ||
-      fs.existsSync(path.join(TESTS_DIR, `${rawId}.json`)) ||
-      fs.existsSync(path.join(publicStaticDir, 'paper', `${rawId}.html`)) ||
-      fs.existsSync(path.join(publicStaticDir, 'test', `${rawId}.json`));
+    const hasPlayable =
+      !isDriveBlockedRecently &&
+      (patchedPaperCache.has(rawId) ||
+        hasPlayableLocalPaper({ ...targetMeta, id: rawId }) ||
+        fs.existsSync(path.join(publicStaticDir, 'paper', `${rawId}.html`)));
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    if (hasDiskFile) {
+    if (hasPlayable) {
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.status(200).end();
     } else {
       res.setHeader('Cache-Control', 'no-store');
-      res.status(404).end();
+      res.status(isDriveBlockedRecently ? 503 : 404).end();
     }
   });
 
@@ -1895,28 +3567,44 @@ async function startServer() {
     const paperCacheKey = wantOfflineInline ? `${rawId}::offline` : rawId;
 
     const cachedPaper = patchedPaperCache.get(paperCacheKey);
-    if (acceptsGzip && cachedPaper && cachedPaper.version === cacheVer) {
+    if (cachedPaper && cachedPaper.version === cacheVer) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
-      res.setHeader('Content-Encoding', 'gzip');
-      res.send(cachedPaper.gz);
-      return;
+      res.setHeader('X-VS-Paper-Version', String(cacheVer));
+      if (acceptsGzip) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(cachedPaper.gz);
+        return;
+      }
+      try {
+        const rawBuf = await gunzipAsync(cachedPaper.gz);
+        res.send(rawBuf);
+        return;
+      } catch {
+        patchedPaperCache.delete(paperCacheKey);
+      }
     }
 
     const sendHtmlResponse = async (htmlStr: string) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
-      if (acceptsGzip && htmlStr.length > 2048) {
+      res.setHeader('X-VS-Paper-Version', String(cacheVer));
+      if (htmlStr.length > 2048) {
         try {
           const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 1 });
-          if (patchedPaperCache.size >= 16) {
-            const firstKey = patchedPaperCache.keys().next().value;
-            if (firstKey) patchedPaperCache.delete(firstKey);
+          // Keep compressed papers (<= 24MB raw, ~3-5MB gzipped) in RAM LRU for instant <10ms test launch
+          if (htmlStr.length <= 24 * 1024 * 1024) {
+            if (patchedPaperCache.size >= 18) {
+              const firstKey = patchedPaperCache.keys().next().value;
+              if (firstKey) patchedPaperCache.delete(firstKey);
+            }
+            patchedPaperCache.set(paperCacheKey, { version: cacheVer, gz, rawLen: htmlStr.length });
           }
-          patchedPaperCache.set(paperCacheKey, { version: cacheVer, gz, rawLen: htmlStr.length });
-          res.setHeader('Content-Encoding', 'gzip');
-          res.send(gz);
-          return;
+          if (acceptsGzip) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.send(gz);
+            return;
+          }
         } catch {
           // fallback to uncompressed
         }
@@ -1925,13 +3613,11 @@ async function startServer() {
     };
 
     try {
-      // Built-in asset HTML support (e.g. prayas_06 or assetUrl pointing to /assets/aistudio/...)
+      // Built-in asset HTML support (only when assetUrl points to an existing file in /assets/)
       const assetRel =
-        rawId === 'prayas_06'
-          ? 'assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html'
-          : typeof targetMeta.assetUrl === 'string' && targetMeta.assetUrl.startsWith('/assets/')
-            ? targetMeta.assetUrl.slice(1)
-            : '';
+        typeof targetMeta.assetUrl === 'string' && targetMeta.assetUrl.startsWith('/assets/')
+          ? targetMeta.assetUrl.slice(1)
+          : '';
       if (assetRel) {
         const candidatePaths = [
           path.join(__dirname, 'public', assetRel),
@@ -1952,6 +3638,25 @@ async function startServer() {
             await sendHtmlResponse(patched);
             return;
           }
+        }
+      }
+
+      // Direct external .html.gz support for large (20MB–100MB+) uploaded HTML test papers (zero JSON overhead)
+      const aliasId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+      if (hasExternalHtmlGz(aliasId)) {
+        const extHtml = await readExternalHtmlString(aliasId);
+        if (extHtml && extHtml.trim().length > 20) {
+          const totalQ = Number(targetMeta.totalQuestions) || 90;
+          const rawDur = Number(targetMeta.durationMinutes) || 90;
+          const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
+          const patched = patchHtmlForPortalIframe(extHtml, {
+            testId: rawId,
+            title: String(targetMeta.title || 'VS Test'),
+            totalQuestions: totalQ,
+            durationSeconds: durSecs,
+          });
+          await sendHtmlResponse(patched);
+          return;
         }
       }
 
@@ -1989,6 +3694,31 @@ async function startServer() {
           return;
         }
       }
+
+      // Google Drive cloud storage streaming fallback (zero server disk required)
+      const driveFileId =
+        typeof targetMeta.driveFileId === 'string' ? targetMeta.driveFileId.trim() : '';
+      if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
+        const authHeader =
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+        const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
+        if (driveBuf && driveBuf.byteLength > 100) {
+          failedDriveFetchIds.delete(driveFileId);
+          const driveHtml = driveBuf.toString('utf-8');
+          const totalQ = Number(targetMeta.totalQuestions) || 90;
+          const rawDur = Number(targetMeta.durationMinutes) || 90;
+          const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
+          const patched = patchHtmlForPortalIframe(driveHtml, {
+            testId: rawId,
+            title: String(targetMeta.title || 'VS Test'),
+            totalQuestions: totalQ,
+            durationSeconds: durSecs,
+          });
+          await sendHtmlResponse(patched);
+          return;
+        }
+        failedDriveFetchIds.set(driveFileId, Date.now());
+      }
     } catch (e) {
       console.error('Error serving direct paper.html:', e);
     }
@@ -2015,6 +3745,9 @@ async function startServer() {
         string,
         unknown
       >;
+      const driveFileId =
+        typeof storeMeta.driveFileId === 'string' ? storeMeta.driveFileId.trim() : '';
+      const hasValidDriveFileId = Boolean(driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId));
       const buf = await resolveTestBufferForServe(rawId);
       if (buf) {
         if (!skipHtml) {
@@ -2025,18 +3758,209 @@ async function startServer() {
           };
           const resolvedQsFull = await resolveQuestionsForServe(rawId, parsedFull);
           const effectiveFullMeta = { ...(parsedFull.meta || {}), ...storeMeta, id: rawId };
-          const payloadBuf = Buffer.from(
-            JSON.stringify({
-              meta: effectiveFullMeta,
-              questions: resolvedQsFull,
-              rawHtml: parsedFull.rawHtml || '',
-            }),
-            'utf-8'
+          let fullRawHtml = parsedFull.rawHtml || '';
+          if (!fullRawHtml && hasExternalHtmlGz(rawId)) {
+            fullRawHtml = await readExternalHtmlString(rawId).catch(() => '');
+          }
+          if (fullRawHtml.trim().length > 20 || !hasValidDriveFileId) {
+            const payloadBuf = Buffer.from(
+              JSON.stringify({
+                meta: effectiveFullMeta,
+                questions: resolvedQsFull,
+                hasRawHtml: fullRawHtml.trim().length > 20,
+                rawHtml: fullRawHtml,
+              }),
+              'utf-8'
+            );
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            if (acceptsGzip && payloadBuf.byteLength > 2048) {
+              try {
+                const gz = await gzipAsync(payloadBuf, { level: 1 });
+                res.setHeader('Content-Encoding', 'gzip');
+                res.send(gz);
+                return;
+              } catch {
+                // fallback
+              }
+            }
+            res.send(payloadBuf);
+            return;
+          }
+        } else {
+          const parsed = JSON.parse(buf.toString('utf-8')) as {
+            meta?: Record<string, unknown>;
+            questions?: Record<string, unknown>[];
+            rawHtml?: string;
+          };
+          const hasRawHtml = Boolean(
+            (typeof parsed.rawHtml === 'string' && parsed.rawHtml.trim().length > 20) ||
+              hasExternalHtmlGz(rawId)
           );
+          if (hasRawHtml || !hasValidDriveFileId) {
+            const rawQs = await resolveQuestionsForServe(rawId, parsed);
+            // Always replace multi-MB inline base64 images with on-demand /qimg URLs when skipHtml=1 so payload is <30KB for ALL tests!
+            const outQuestions: Record<string, unknown>[] = rawQs.map((q, idx) => {
+              const imgs = Array.isArray(q?.imageUrls) ? (q.imageUrls as unknown[]) : [];
+              const rawHiImg =
+                ensureImageDataUrlServer(q?.imageHi) ||
+                ensureImageDataUrlServer(imgs[0]) ||
+                ensureImageDataUrlServer(q?.imageUrl) ||
+                ensureImageDataUrlServer(q?.questionHi);
+              const rawEnImg =
+                ensureImageDataUrlServer(q?.imageEn) ||
+                ensureImageDataUrlServer(imgs[1]) ||
+                ensureImageDataUrlServer(q?.questionEn);
+              const hiUrl = rawHiImg
+                ? rawHiImg.startsWith('data:image/')
+                  ? `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/hi`
+                  : rawHiImg
+                : undefined;
+              const enUrl = rawEnImg
+                ? rawEnImg.startsWith('data:image/')
+                  ? rawEnImg === rawHiImg && hiUrl
+                    ? hiUrl
+                    : `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/en`
+                  : rawEnImg
+                : undefined;
+              const hasAnyImg = Boolean(hiUrl || enUrl);
+              const cleanHi = cleanQuestionText(q?.questionHi, hasAnyImg, String(q?.chapter || ''));
+              const cleanEn = cleanQuestionText(q?.questionEn, hasAnyImg, String(q?.chapter || ''));
+              const expObj =
+                q?.explanation && typeof q.explanation === 'object'
+                  ? (q.explanation as Record<string, unknown>)
+                  : null;
+              return {
+                id: q?.id ?? idx + 1,
+                chapter: q?.chapter || '',
+                correctAnswer: q?.correctAnswer ?? q?.answer ?? q?.ans ?? '1',
+                alsoCorrect: q?.alsoCorrect,
+                questionHi: cleanHi,
+                questionEn: cleanEn,
+                optionsHi: Array.isArray(q?.optionsHi) ? q.optionsHi : undefined,
+                optionsEn: Array.isArray(q?.optionsEn) ? q.optionsEn : undefined,
+                imageHi: hiUrl,
+                imageEn: enUrl,
+                imageUrl: hiUrl || enUrl,
+                imageUrls: hasAnyImg ? Array.from(new Set([hiUrl, enUrl].filter(Boolean))) : undefined,
+                hasImage: Boolean(q?.hasImage || hiUrl || enUrl),
+                explanation: expObj
+                  ? {
+                      hi:
+                        typeof expObj.hi === 'string' && expObj.hi.length < 2000
+                          ? expObj.hi
+                          : '',
+                      en:
+                        typeof expObj.en === 'string' && expObj.en.length < 2000
+                          ? expObj.en
+                          : '',
+                    }
+                  : undefined,
+              };
+            });
+            const jsonBody = JSON.stringify({
+              meta: { ...(parsed.meta || {}), ...storeMeta, id: rawId },
+              questions: outQuestions,
+              hasRawHtml,
+              rawHtml: '',
+            });
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            if (acceptsGzip && jsonBody.length > 1024) {
+              try {
+                const gz = await gzipAsync(Buffer.from(jsonBody, 'utf-8'), { level: 1 });
+                res.setHeader('Content-Encoding', 'gzip');
+                res.send(gz);
+                return;
+              } catch {
+                // fallback
+              }
+            }
+            res.send(jsonBody);
+            return;
+          }
+        }
+      }
+      // Google Drive fallback for Drive-hosted tests (prevents Missing HTML on JSON/fallback/PDF requests)
+      if (hasValidDriveFileId) {
+        const authHeader =
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+        let extractedQs = extractedQuestionsCache.get(rawId) || null;
+        let driveHtml = '';
+        if (!extractedQs || !skipHtml) {
+          const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
+          if (driveBuf && driveBuf.byteLength > 100) {
+            driveHtml = driveBuf.toString('utf-8');
+            if (!extractedQs) {
+              extractedQs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
+              if (extractedQs.length > 0) {
+                if (extractedQuestionsCache.size >= 16) {
+                  const oldestKey = extractedQuestionsCache.keys().next().value;
+                  if (oldestKey) extractedQuestionsCache.delete(oldestKey);
+                }
+                extractedQuestionsCache.set(rawId, extractedQs);
+              }
+            }
+          }
+        }
+        if (extractedQs && extractedQs.length > 0) {
+          const payloadObj = {
+            meta: { ...storeMeta, id: rawId, hasPlayablePaper: true },
+            questions: skipHtml
+              ? extractedQs.map((q, idx) => {
+                  const rawHiImg = ensureImageDataUrlServer(q?.imageHi);
+                  const rawEnImg = ensureImageDataUrlServer(q?.imageEn);
+                  const hiUrl = rawHiImg
+                    ? rawHiImg.startsWith('data:image/')
+                      ? `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/hi`
+                      : rawHiImg
+                    : undefined;
+                  const enUrl = rawEnImg
+                    ? rawEnImg.startsWith('data:image/')
+                      ? rawEnImg === rawHiImg && hiUrl
+                        ? hiUrl
+                        : `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/en`
+                      : rawEnImg
+                    : undefined;
+                  const hasAnyImg = Boolean(hiUrl || enUrl || q?.hasImage);
+                  const expObj =
+                    q?.explanation && typeof q.explanation === 'object'
+                      ? (q.explanation as Record<string, unknown>)
+                      : null;
+                  return {
+                    id: q?.id ?? idx + 1,
+                    chapter: q?.chapter || '',
+                    correctAnswer: q?.correctAnswer ?? '1',
+                    questionHi: cleanQuestionText(q?.questionHi, hasAnyImg, String(q?.chapter || '')),
+                    questionEn: cleanQuestionText(q?.questionEn, hasAnyImg, String(q?.chapter || '')),
+                    optionsHi: Array.isArray(q?.optionsHi) ? q.optionsHi : undefined,
+                    optionsEn: Array.isArray(q?.optionsEn) ? q.optionsEn : undefined,
+                    imageHi: hiUrl,
+                    imageEn: enUrl,
+                    imageUrl: hiUrl || enUrl,
+                    imageUrls: hasAnyImg ? Array.from(new Set([hiUrl, enUrl].filter(Boolean))) : undefined,
+                    hasImage: hasAnyImg,
+                    explanation: expObj
+                      ? {
+                          hi:
+                            typeof expObj.hi === 'string' && expObj.hi.length < 2000
+                              ? expObj.hi
+                              : '',
+                          en:
+                            typeof expObj.en === 'string' && expObj.en.length < 2000
+                              ? expObj.en
+                              : '',
+                        }
+                      : undefined,
+                  };
+                })
+              : extractedQs,
+            hasRawHtml: true,
+            rawHtml: skipHtml ? '' : driveHtml,
+          };
+          const jsonStr = JSON.stringify(payloadObj);
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          if (acceptsGzip && payloadBuf.byteLength > 2048) {
+          if (acceptsGzip && jsonStr.length > 2048) {
             try {
-              const gz = await gzipAsync(payloadBuf, { level: 1 });
+              const gz = await gzipAsync(Buffer.from(jsonStr, 'utf-8'), { level: 1 });
               res.setHeader('Content-Encoding', 'gzip');
               res.send(gz);
               return;
@@ -2044,96 +3968,9 @@ async function startServer() {
               // fallback
             }
           }
-          res.send(payloadBuf);
+          res.send(jsonStr);
           return;
         }
-        const parsed = JSON.parse(buf.toString('utf-8')) as {
-          meta?: Record<string, unknown>;
-          questions?: Record<string, unknown>[];
-          rawHtml?: string;
-        };
-        const hasRawHtml = Boolean(
-          typeof parsed.rawHtml === 'string' && parsed.rawHtml.trim().length > 20
-        );
-        const rawQs = await resolveQuestionsForServe(rawId, parsed);
-        // Always replace multi-MB inline base64 images with on-demand /qimg URLs when skipHtml=1 so payload is <30KB for ALL tests!
-        const outQuestions: Record<string, unknown>[] = rawQs.map((q, idx) => {
-          const imgs = Array.isArray(q?.imageUrls) ? (q.imageUrls as unknown[]) : [];
-          const rawHiImg =
-            ensureImageDataUrlServer(q?.imageHi) ||
-            ensureImageDataUrlServer(imgs[0]) ||
-            ensureImageDataUrlServer(q?.imageUrl) ||
-            ensureImageDataUrlServer(q?.questionHi);
-          const rawEnImg =
-            ensureImageDataUrlServer(q?.imageEn) ||
-            ensureImageDataUrlServer(imgs[1]) ||
-            ensureImageDataUrlServer(q?.questionEn);
-          const hiUrl = rawHiImg
-            ? rawHiImg.startsWith('data:image/')
-              ? `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/hi`
-              : rawHiImg
-            : undefined;
-          const enUrl = rawEnImg
-            ? rawEnImg.startsWith('data:image/')
-              ? rawEnImg === rawHiImg && hiUrl
-                ? hiUrl
-                : `/api/store/test/${encodeURIComponent(rawId)}/qimg/${idx}/en`
-              : rawEnImg
-            : undefined;
-          const hasAnyImg = Boolean(hiUrl || enUrl);
-          const cleanHi = cleanQuestionText(q?.questionHi, hasAnyImg, String(q?.chapter || ''));
-          const cleanEn = cleanQuestionText(q?.questionEn, hasAnyImg, String(q?.chapter || ''));
-          const expObj =
-            q?.explanation && typeof q.explanation === 'object'
-              ? (q.explanation as Record<string, unknown>)
-              : null;
-          return {
-            id: q?.id ?? idx + 1,
-            chapter: q?.chapter || '',
-            correctAnswer: q?.correctAnswer ?? q?.answer ?? q?.ans ?? '1',
-            alsoCorrect: q?.alsoCorrect,
-            questionHi: cleanHi,
-            questionEn: cleanEn,
-            optionsHi: Array.isArray(q?.optionsHi) ? q.optionsHi : undefined,
-            optionsEn: Array.isArray(q?.optionsEn) ? q.optionsEn : undefined,
-            imageHi: hiUrl,
-            imageEn: enUrl,
-            imageUrl: hiUrl || enUrl,
-            imageUrls: hasAnyImg ? Array.from(new Set([hiUrl, enUrl].filter(Boolean))) : undefined,
-            hasImage: Boolean(q?.hasImage || hiUrl || enUrl),
-            explanation: expObj
-              ? {
-                  hi:
-                    typeof expObj.hi === 'string' && expObj.hi.length < 2000
-                      ? expObj.hi
-                      : '',
-                  en:
-                    typeof expObj.en === 'string' && expObj.en.length < 2000
-                      ? expObj.en
-                      : '',
-                }
-              : undefined,
-          };
-        });
-        const jsonBody = JSON.stringify({
-          meta: { ...(parsed.meta || {}), ...storeMeta, id: rawId },
-          questions: outQuestions,
-          hasRawHtml,
-          rawHtml: '',
-        });
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        if (acceptsGzip && jsonBody.length > 1024) {
-          try {
-            const gz = await gzipAsync(Buffer.from(jsonBody, 'utf-8'), { level: 1 });
-            res.setHeader('Content-Encoding', 'gzip');
-            res.send(gz);
-            return;
-          } catch {
-            // fallback
-          }
-        }
-        res.send(jsonBody);
-        return;
       }
     } catch (e) {
       console.error('Error reading test file:', e);
@@ -2305,6 +4142,9 @@ async function startServer() {
               }
             }
             const compactedQs = compactQuestionsForDisk(resolvedQuestions, resolvedHtml.length > 500);
+            if (incomingHtml.length > 0 && hasExternalHtmlGz(safeId)) {
+              await fs.promises.unlink(getExternalHtmlGzPath(safeId)).catch(() => {});
+            }
             const nextPayload = {
               meta: updatedMeta,
               questions: compactedQs,
@@ -2313,6 +4153,7 @@ async function startServer() {
             const jsonStr = JSON.stringify(nextPayload);
             setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
             patchedPaperCache.delete(safeId);
+            patchedPaperCache.delete(`${safeId}::offline`);
             extractedQuestionsCache.delete(safeId);
             await writeTestJsonToDisk(safeId, jsonStr);
           });
@@ -2344,9 +4185,17 @@ async function startServer() {
       return;
     }
 
-    if (explicitAdminCreate && memoryStore.deletedTestIds.includes(safeId)) {
-      memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter((id) => id !== safeId);
-      persistTombstonesSync();
+    if (explicitAdminCreate) {
+      let tombChanged = false;
+      if (memoryStore.deletedTestIds.includes(safeId)) {
+        memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter((id) => id !== safeId);
+        tombChanged = true;
+      }
+      if (Number(memoryStore.hardPurgeTestsBefore || 0) > 0) {
+        memoryStore.hardPurgeTestsBefore = 0;
+        tombChanged = true;
+      }
+      if (tombChanged) persistTombstonesSync();
     }
 
     const existingIdx = memoryStore.tests.findIndex((t) => String(t.id) === safeId);
@@ -2404,10 +4253,21 @@ async function startServer() {
     const staged = stagedDraftPayloads.get(safeId);
     if (staged) stagedDraftPayloads.delete(safeId);
 
+    const hasDriveStorage = Boolean(
+      (typeof updatedMeta.driveFileId === 'string' && SAFE_DRIVE_ID_RE.test(updatedMeta.driveFileId.trim())) ||
+        (typeof updatedMeta.drivePdfFileId === 'string' && SAFE_DRIVE_ID_RE.test(updatedMeta.drivePdfFileId.trim()))
+    );
+    if (hasDriveStorage) {
+      updatedMeta.hasPlayablePaper = true;
+      if (!updatedMeta.storageSource) updatedMeta.storageSource = 'google-drive';
+    }
+
+    const hasIncomingRawHtml = typeof rawHtml === 'string' && rawHtml.length > 0;
+    const isDriveMetadataCommit = hasDriveStorage && !hasIncomingRawHtml && !staged;
+
     if (
-      (Array.isArray(questions) && questions.length > 0) ||
-      (typeof rawHtml === 'string' && rawHtml.length > 0) ||
-      staged
+      !isDriveMetadataCommit &&
+      ((Array.isArray(questions) && questions.length > 0) || hasIncomingRawHtml || staged)
     ) {
       await withTestWriteLock(safeId, async () => {
         let prevData: { meta?: Record<string, unknown>; questions?: unknown[]; rawHtml?: string } = {};
@@ -2430,6 +4290,9 @@ async function startServer() {
           Array.isArray(questions) && questions.length > 0
             ? questions
             : staged?.questions || prevData.questions || [];
+        if (typeof rawHtml === 'string' && rawHtml.length > 0 && hasExternalHtmlGz(safeId)) {
+          await fs.promises.unlink(getExternalHtmlGzPath(safeId)).catch(() => {});
+        }
         const nextPayload = {
           meta: updatedMeta,
           questions: compactQuestionsForDisk(rawQuestions, resolvedHtml.length > 500),
@@ -2438,30 +4301,46 @@ async function startServer() {
         const jsonStr = JSON.stringify(nextPayload);
         setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
         patchedPaperCache.delete(safeId);
+        patchedPaperCache.delete(`${safeId}::offline`);
         extractedQuestionsCache.delete(safeId);
         await writeTestJsonToDisk(safeId, jsonStr);
       });
     } else {
       patchedPaperCache.delete(safeId);
-      // Metadata-only update (e.g. Banner update, Rename, Folder move, Pin, Schedule):
-      // Keep the cached/disk .bin file's `meta` in sync so `/api/store/test/:id` never returns stale metadata!
-      void withTestWriteLock(safeId, async () => {
+      patchedPaperCache.delete(`${safeId}::offline`);
+      if (isDriveMetadataCommit) {
+        deleteCachedTestBuffer(safeId);
+        extractedQuestionsCache.delete(safeId);
+        // Remove stale empty stub .bin (< 4KB) so Google Drive stream is always authoritative
+        const binPath = path.join(TESTS_DIR, `${safeId}.bin`);
         try {
-          const existingBuf =
-            testFileBufferCache.get(safeId) || (await readTestJsonBufferFromDisk(safeId));
-          if (existingBuf) {
-            const prevData = JSON.parse(existingBuf.toString('utf-8'));
-            if (prevData && typeof prevData === 'object') {
-              prevData.meta = updatedMeta;
-              const jsonStr = JSON.stringify(prevData);
-              setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
-              await writeTestJsonToDisk(safeId, jsonStr);
-            }
+          if (fs.existsSync(binPath) && fs.statSync(binPath).size <= 4096) {
+            await fs.promises.unlink(binPath).catch(() => {});
           }
         } catch {
           // ignore
         }
-      });
+      } else {
+        // Metadata-only update (e.g. Banner update, Rename, Folder move, Pin, Schedule):
+        // Keep the cached/disk .bin file's `meta` in sync so `/api/store/test/:id` never returns stale metadata!
+        void withTestWriteLock(safeId, async () => {
+          try {
+            const existingBuf =
+              testFileBufferCache.get(safeId) || (await readTestJsonBufferFromDisk(safeId));
+            if (existingBuf) {
+              const prevData = JSON.parse(existingBuf.toString('utf-8'));
+              if (prevData && typeof prevData === 'object') {
+                prevData.meta = updatedMeta;
+                const jsonStr = JSON.stringify(prevData);
+                setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
+                await writeTestJsonToDisk(safeId, jsonStr);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        });
+      }
     }
 
     await markStoreUpdated(true);
@@ -2577,6 +4456,108 @@ async function startServer() {
     res.json({ ok: true, id: safeId, complete: isComplete });
   });
 
+  // Zero-RAM disk-backed raw binary HTML chunk endpoint for 20MB–100MB+ HTML papers.
+  // Writes each 1.5MB slice straight to disk and streams into gzipped .html.gz on the final chunk (no JSON escaping, <8MB RAM!).
+  app.post(
+    '/api/store/test/:testId/html-raw-chunk',
+    express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+    async (req, res) => {
+      ensureDataDirs();
+      const safeId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const chunkIndex = Math.max(0, Number(req.query.chunkIndex) || 0);
+      const totalChunks = Math.max(1, Number(req.query.totalChunks) || 1);
+      const explicitAdminCreate = String(req.query.explicitAdminCreate || '') === '1';
+
+      if (memoryStore.deletedTestIds.includes(safeId) && !explicitAdminCreate) {
+        res.json({ ok: true, id: safeId, complete: true, blockedDeleted: true });
+        return;
+      }
+
+      if (explicitAdminCreate && memoryStore.deletedTestIds.includes(safeId)) {
+        memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter((id) => id !== safeId);
+        persistTombstonesSync();
+      }
+
+      const chunkBuf: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunkIndex >= totalChunks) {
+        res.status(400).json({ error: 'Invalid chunkIndex' });
+        return;
+      }
+
+      try {
+        const partPath = path.join(TESTS_DIR, `${safeId}.part_${chunkIndex}`);
+        let state = pendingRawHtmlParts.get(safeId);
+        // Always reset stale partial state cleanly when a new upload starts at chunk 0
+        if (chunkIndex === 0) {
+          await cleanupTestPartFiles(safeId);
+          state = {
+            total: totalChunks,
+            received: new Set<number>(),
+            updatedAt: Date.now(),
+          };
+          pendingRawHtmlParts.set(safeId, state);
+        } else if (!state || state.total !== totalChunks) {
+          state = {
+            total: totalChunks,
+            received: new Set<number>(),
+            updatedAt: Date.now(),
+          };
+          pendingRawHtmlParts.set(safeId, state);
+        }
+        await fs.promises.writeFile(partPath, chunkBuf);
+        state.received.add(chunkIndex);
+        state.updatedAt = Date.now();
+
+        const isComplete = state.received.size >= state.total;
+        if (isComplete) {
+          pendingRawHtmlParts.delete(safeId);
+          await withTestWriteLock(safeId, async () => {
+            await assemblePartFilesToExternalHtmlGz(safeId, totalChunks);
+
+            // Keep the companion .bin lightweight (meta + questions, without duplicating 20MB rawHtml inside JSON!)
+            let prevQuestions: unknown[] = [];
+            let prevMeta: Record<string, unknown> = { id: safeId };
+            try {
+              const existingBuf =
+                testFileBufferCache.get(safeId) || (await readTestJsonBufferFromDisk(safeId));
+              if (existingBuf) {
+                const prev = JSON.parse(existingBuf.toString('utf-8'));
+                if (Array.isArray(prev.questions)) prevQuestions = prev.questions;
+                if (prev.meta && typeof prev.meta === 'object') prevMeta = prev.meta;
+              }
+            } catch {
+              // ignore
+            }
+            const matchedMeta = memoryStore.tests.find((t) => String(t.id) === safeId) || prevMeta;
+            matchedMeta.htmlChunkCount = 1;
+            matchedMeta.hasPlayablePaper = true;
+            matchedMeta.updatedAt = Date.now();
+            const lightPayload = {
+              meta: matchedMeta,
+              questions: compactQuestionsForDisk(prevQuestions, true),
+              rawHtml: '',
+              externalHtmlGz: true,
+            };
+            const jsonStr = JSON.stringify(lightPayload);
+            setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
+            patchedPaperCache.delete(safeId);
+            patchedPaperCache.delete(`${safeId}::offline`);
+            extractedQuestionsCache.delete(safeId);
+            await writeTestJsonToDisk(safeId, jsonStr);
+          });
+
+          await markStoreUpdated(true);
+          broadcastStoreUpdate('test_saved', { id: safeId });
+        }
+
+        res.json({ ok: true, id: safeId, chunkIndex, totalChunks, complete: isComplete });
+      } catch (err) {
+        console.error('Raw HTML chunk upload error:', err);
+        res.status(500).json({ error: 'Raw HTML chunk upload failed' });
+      }
+    }
+  );
+
   // Out-of-order parallel chunked HTML upload endpoint for 5GB+ high-speed ingestion
   app.post('/api/store/test/:testId/html-chunk', async (req, res) => {
     ensureDataDirs();
@@ -2626,17 +4607,37 @@ async function startServer() {
         }
         const matchedMeta = memoryStore.tests.find((t) => String(t.id) === safeId) || prevMeta;
         matchedMeta.htmlChunkCount = 1;
+        matchedMeta.hasPlayablePaper = true;
         matchedMeta.updatedAt = Date.now();
-        const nextPayload = {
-          meta: matchedMeta,
-          questions: compactQuestionsForDisk(prevQuestions, mergedHtml.length > 500),
-          rawHtml: mergedHtml,
-        };
-        const jsonStr = JSON.stringify(nextPayload);
-        setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
-        patchedPaperCache.delete(safeId);
-        extractedQuestionsCache.delete(safeId);
-        await writeTestJsonToDisk(safeId, jsonStr);
+
+        if (mergedHtml.length > 4 * 1024 * 1024) {
+          // Store large HTML (>4MB) directly as .html.gz to avoid massive JSON.stringify spikes
+          await writeExternalHtmlGzFromString(safeId, mergedHtml);
+          const lightPayload = {
+            meta: matchedMeta,
+            questions: compactQuestionsForDisk(prevQuestions, true),
+            rawHtml: '',
+            externalHtmlGz: true,
+          };
+          const jsonStr = JSON.stringify(lightPayload);
+          setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
+          patchedPaperCache.delete(safeId);
+          patchedPaperCache.delete(`${safeId}::offline`);
+          extractedQuestionsCache.delete(safeId);
+          await writeTestJsonToDisk(safeId, jsonStr);
+        } else {
+          const nextPayload = {
+            meta: matchedMeta,
+            questions: compactQuestionsForDisk(prevQuestions, mergedHtml.length > 500),
+            rawHtml: mergedHtml,
+          };
+          const jsonStr = JSON.stringify(nextPayload);
+          setCachedTestBuffer(safeId, Buffer.from(jsonStr, 'utf-8'));
+          patchedPaperCache.delete(safeId);
+          patchedPaperCache.delete(`${safeId}::offline`);
+          extractedQuestionsCache.delete(safeId);
+          await writeTestJsonToDisk(safeId, jsonStr);
+        }
       });
 
       await markStoreUpdated(true);
@@ -2657,19 +4658,61 @@ async function startServer() {
     persistTombstonesSync();
     deleteCachedTestBuffer(safeId);
     patchedPaperCache.delete(safeId);
+    patchedPaperCache.delete(`${safeId}::offline`);
     extractedQuestionsCache.delete(safeId);
     pendingQuestionChunks.delete(safeId);
     pendingHtmlChunks.delete(safeId);
+    pendingRawHtmlParts.delete(safeId);
 
-    for (const ext of ['json', 'bin']) {
+    for (const ext of ['json', 'bin', 'html.gz']) {
       const fPath = path.join(TESTS_DIR, `${safeId}.${ext}`);
       if (fs.existsSync(fPath)) {
         await fs.promises.unlink(fPath).catch(() => {});
       }
     }
+    await cleanupTestPartFiles(safeId);
     await markStoreUpdated(true);
     broadcastStoreUpdate('test_deleted', { id: safeId });
     res.json({ ok: true, version: memoryStore.version, deletedTestIds: memoryStore.deletedTestIds });
+  });
+
+  app.post('/api/store/purge-all-tests', async (_req, res) => {
+    ensureDataDirs();
+    const now = Date.now();
+    const allIds = new Set<string>([
+      ...memoryStore.deletedTestIds,
+      'prayas_06',
+      ...memoryStore.tests.map((t) => String(t?.id || '')).filter(Boolean),
+    ]);
+    // Also add any file IDs currently in data/tests/ to tombstones and delete all files permanently
+    if (fs.existsSync(TESTS_DIR)) {
+      const files = await fs.promises.readdir(TESTS_DIR).catch(() => [] as string[]);
+      for (const f of files) {
+        const base = f.replace(/\.(bin|json|html\.gz|part_\d+)$/i, '');
+        if (base) allIds.add(base);
+        await fs.promises.unlink(path.join(TESTS_DIR, f)).catch(() => {});
+      }
+    }
+    memoryStore.tests = [];
+    memoryStore.deletedTestIds = Array.from(allIds);
+    memoryStore.hardPurgeTestsBefore = now;
+    testFileBufferCache.clear();
+    currentCachedTestBytes = 0;
+    patchedPaperCache.clear();
+    extractedQuestionsCache.clear();
+    pendingQuestionChunks.clear();
+    pendingHtmlChunks.clear();
+    pendingRawHtmlParts.clear();
+    persistTombstonesSync();
+    await markStoreUpdated(true);
+    broadcastStoreUpdate('tests_purged', { hardPurgeTestsBefore: now });
+    res.json({
+      ok: true,
+      version: memoryStore.version,
+      remainingTests: memoryStore.tests.length,
+      deletedCount: memoryStore.deletedTestIds.length,
+      hardPurgeTestsBefore: now,
+    });
   });
 
   app.post('/api/store/test/:testId/engage', (req, res) => {
@@ -2701,10 +4744,17 @@ async function startServer() {
     }
     const idx = memoryStore.folders.findIndex((f) => String(f.id) === fId);
     const prevFolder = idx >= 0 ? memoryStore.folders[idx] : undefined;
+    const rawDesc = typeof folder.description === 'string' ? folder.description.trim() : '';
+    const cleanDesc =
+      !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
+        ? 'NEET & Paramedical Bilingual Test Series'
+        : rawDesc;
     const nextFolder: Record<string, unknown> = {
       ...(prevFolder || {}),
       ...folder,
       id: fId,
+      description: cleanDesc,
+      updatedAt: Date.now(),
     };
     if (Object.prototype.hasOwnProperty.call(folder, 'bannerUrl')) {
       nextFolder.bannerUrl = folder.bannerUrl ? String(folder.bannerUrl) : '';
@@ -2713,6 +4763,13 @@ async function startServer() {
       memoryStore.folders[idx] = nextFolder;
     } else {
       memoryStore.folders.push(nextFolder);
+    }
+    if (typeof nextFolder.name === 'string' && nextFolder.name.trim()) {
+      for (const t of memoryStore.tests) {
+        if (String(t.folderId || '') === fId) {
+          t.folderName = nextFolder.name.trim();
+        }
+      }
     }
     await markStoreUpdated(true);
     broadcastStoreUpdate('folder_saved', { id: fId });
@@ -2739,12 +4796,13 @@ async function startServer() {
       }
       if (tid) {
         deleteCachedTestBuffer(tid);
-        for (const ext of ['json', 'bin']) {
+        for (const ext of ['json', 'bin', 'html.gz']) {
           const fPath = path.join(TESTS_DIR, `${tid}.${ext}`);
           if (fs.existsSync(fPath)) {
             await fs.promises.unlink(fPath).catch(() => {});
           }
         }
+        await cleanupTestPartFiles(tid);
       }
     }
     persistTombstonesSync();
@@ -2976,6 +5034,98 @@ async function startServer() {
     }
   );
 
+  // Disk-backed chunked binary PDF upload for 10MB–500MB PDFs (streams parts directly to disk with <2MB RAM!)
+  const pendingPdfChunks = new Map<string, { total: number; received: Set<number>; updatedAt: number }>();
+  app.post(
+    '/api/store/pdf-raw-chunk',
+    express.raw({ type: ['application/octet-stream', 'application/pdf'], limit: '16mb' }),
+    async (req, res) => {
+      ensureDataDirs();
+      try {
+        const q = req.query || {};
+        const uploadId = String(q.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+        const chunkIndex = Math.max(0, Number(q.chunkIndex) || 0);
+        const totalChunks = Math.max(1, Number(q.totalChunks) || 1);
+        if (!uploadId || chunkIndex >= totalChunks) {
+          res.status(400).json({ error: 'Invalid PDF chunk parameters' });
+          return;
+        }
+        const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const partPath = path.join(PDFS_DIR, `${uploadId}.part_${chunkIndex}`);
+        await fs.promises.writeFile(partPath, chunkBuf);
+
+        let state = pendingPdfChunks.get(uploadId);
+        if (chunkIndex === 0 || !state || state.total !== totalChunks) {
+          state = { total: totalChunks, received: new Set<number>(), updatedAt: Date.now() };
+          pendingPdfChunks.set(uploadId, state);
+        }
+        state.received.add(chunkIndex);
+        state.updatedAt = Date.now();
+
+        if (state.received.size < state.total) {
+          res.json({ ok: true, complete: false, chunkIndex, totalChunks });
+          return;
+        }
+
+        pendingPdfChunks.delete(uploadId);
+        const decodeParam = (val: unknown) => {
+          const s = typeof val === 'string' ? val : '';
+          try {
+            return decodeURIComponent(s);
+          } catch {
+            return s;
+          }
+        };
+
+        // Stream all part files into a single Buffer or temporary file cleanly
+        const assembledTmp = path.join(PDFS_DIR, `${uploadId}.assembled.tmp`);
+        await new Promise<void>((resolve, reject) => {
+          const out = fs.createWriteStream(assembledTmp);
+          out.on('error', reject);
+          out.on('finish', () => resolve());
+          (async () => {
+            try {
+              for (let i = 0; i < totalChunks; i++) {
+                const p = path.join(PDFS_DIR, `${uploadId}.part_${i}`);
+                await new Promise<void>((resP, rejP) => {
+                  const rs = fs.createReadStream(p);
+                  rs.on('error', rejP);
+                  rs.on('end', () => resP());
+                  rs.pipe(out, { end: false });
+                });
+                await fs.promises.unlink(p).catch(() => {});
+              }
+              out.end();
+            } catch (err) {
+              out.destroy();
+              reject(err);
+            }
+          })();
+        });
+
+        const pdfBuf = await fs.promises.readFile(assembledTmp);
+        await fs.promises.unlink(assembledTmp).catch(() => {});
+        const result = await commitNormalPdfBuffer({
+          buf: pdfBuf,
+          fileName: decodeParam(q.fileName) || 'Document.pdf',
+          applyToAllTests: q.applyToAllTests === '1' || q.applyToAllTests === 'true',
+          folderId: decodeParam(q.folderId) || undefined,
+          testId: decodeParam(q.testId) || undefined,
+          asStandaloneCard: q.asStandaloneCard === '1' || q.asStandaloneCard === 'true',
+          title: decodeParam(q.title) || undefined,
+          subject: decodeParam(q.subject) || undefined,
+          chapter: decodeParam(q.chapter) || undefined,
+          isPinned: q.isPinned === '1' || q.isPinned === 'true',
+          scheduledAt: Number(q.scheduledAt || 0) || 0,
+        });
+        res.json(result);
+      } catch (e) {
+        console.error('Error saving chunked PDF:', e);
+        res.status(500).json({ error: 'Failed to save chunked PDF on server' });
+      }
+    }
+  );
+
   // JSON Base64 PDF upload endpoint (kept for compatibility)
   app.post('/api/store/pdf', async (req, res) => {
     ensureDataDirs();
@@ -3117,12 +5267,55 @@ async function startServer() {
   // Dynamic & Folder-Inherited Syllabus PDF Endpoint for ANY test inside ANY folder:
   // 1. If the test, its parent folder, any sibling test in the folder, or globalAttachmentPdf has an uploaded PDF on disk, serves that exact PDF.
   // 2. Otherwise, generates a real, standards-compliant %PDF-1.4 Syllabus & Schedule PDF on the fly so every test always has a working Syllabus PDF!
-  app.get('/api/store/test/:testId/syllabus.pdf', (req, res) => {
+  app.get('/api/store/test/:testId/syllabus.pdf', async (req, res) => {
     ensureDataDirs();
     const safeId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const targetTest = memoryStore.tests.find((t) => String(t.id) === safeId);
     const folderId = String(targetTest?.folderId || req.query.folderId || '');
     const folderObj = memoryStore.folders.find((f) => String(f.id) === folderId);
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
+    const fileName = `${String(targetTest?.title || folderObj?.name || 'Syllabus').replace(/[^\x20-\x7E]/g, '_')}_Syllabus.pdf`;
+
+    // 1. Check if this test, its parent folder, or a sibling test in the folder has a Google Drive Syllabus PDF (0 B server disk)
+    const siblingWithDrivePdf = folderId
+      ? memoryStore.tests.find(
+          (t) =>
+            String(t.folderId || '') === folderId &&
+            typeof t.drivePdfFileId === 'string' &&
+            SAFE_DRIVE_ID_RE.test(t.drivePdfFileId.trim())
+        )
+      : undefined;
+
+    const candidateDrivePdfId =
+      (typeof folderObj?.drivePdfFileId === 'string' &&
+      SAFE_DRIVE_ID_RE.test(folderObj.drivePdfFileId.trim())
+        ? folderObj.drivePdfFileId.trim()
+        : '') ||
+      (typeof targetTest?.drivePdfFileId === 'string' &&
+      SAFE_DRIVE_ID_RE.test(targetTest.drivePdfFileId.trim())
+        ? targetTest.drivePdfFileId.trim()
+        : '') ||
+      (typeof siblingWithDrivePdf?.drivePdfFileId === 'string'
+        ? siblingWithDrivePdf.drivePdfFileId.trim()
+        : '');
+
+    if (candidateDrivePdfId) {
+      const drivePdfBuf = await fetchGoogleDriveFileBuffer(
+        candidateDrivePdfId,
+        req.headers.authorization
+      );
+      if (drivePdfBuf && drivePdfBuf.byteLength > 0) {
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader(
+          'Content-Disposition',
+          `${isDownload ? 'attachment' : 'inline'}; filename="${fileName}"`
+        );
+        res.send(drivePdfBuf);
+        return;
+      }
+    }
+
     const siblingWithPdf = folderId
       ? memoryStore.tests.find(
           (t) =>
@@ -3144,8 +5337,6 @@ async function startServer() {
       const safePdfId = candidateId.replace(/[^a-zA-Z0-9_-]/g, '_');
       const pdfPath = path.join(PDFS_DIR, `${safePdfId}.pdf`);
       if (fs.existsSync(pdfPath)) {
-        const isDownload = req.query.download === '1' || req.query.download === 'true';
-        const fileName = `${String(targetTest?.title || folderObj?.name || 'Syllabus').replace(/[^\x20-\x7E]/g, '_')}_Syllabus.pdf`;
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader(
@@ -3290,7 +5481,6 @@ async function startServer() {
     pdfBody += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
 
     const pdfBuf = Buffer.from(pdfBody, 'utf-8');
-    const isDownload = req.query.download === '1' || req.query.download === 'true';
     const safeFileName = `${testTitle.replace(/[^a-zA-Z0-9_-]/g, '_') || 'Test'}_Syllabus.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -3307,6 +5497,52 @@ async function startServer() {
     const safePdfId = String(req.params.pdfId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const pdfPath = path.join(PDFS_DIR, `${safePdfId}.pdf`);
     if (!fs.existsSync(pdfPath)) {
+      // Check if a Google Drive-backed PDF test or Folder Syllabus PDF matches this pdfId
+      const driveTestMatch = memoryStore.tests.find(
+        (t) =>
+          (String(t.attachmentPdfId || '') === safePdfId || String(t.id || '') === safePdfId) &&
+          typeof t.drivePdfFileId === 'string' &&
+          SAFE_DRIVE_ID_RE.test(t.drivePdfFileId.trim())
+      );
+      const driveFolderMatch = !driveTestMatch
+        ? memoryStore.folders.find(
+            (f) =>
+              (String(f.attachmentPdfId || '') === safePdfId || String(f.id || '') === safePdfId) &&
+              typeof f.drivePdfFileId === 'string' &&
+              SAFE_DRIVE_ID_RE.test(f.drivePdfFileId.trim())
+          )
+        : undefined;
+      const resolvedDrivePdfId =
+        (driveTestMatch && typeof driveTestMatch.drivePdfFileId === 'string'
+          ? driveTestMatch.drivePdfFileId
+          : '') ||
+        (driveFolderMatch && typeof driveFolderMatch.drivePdfFileId === 'string'
+          ? driveFolderMatch.drivePdfFileId
+          : '');
+      if (resolvedDrivePdfId) {
+        const authHeader =
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+        const pdfBuf = await fetchGoogleDriveFileBuffer(resolvedDrivePdfId, authHeader);
+        if (pdfBuf && pdfBuf.byteLength > 64) {
+          const origName = String(
+            driveTestMatch?.attachmentPdfName ||
+              driveTestMatch?.driveFileName ||
+              driveFolderMatch?.attachmentPdfName ||
+              `${safePdfId}.pdf`
+          );
+          const asciiFallback =
+            origName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || `${safePdfId}.pdf`;
+          const isDownload = req.query.download === '1' || req.query.download === 'true';
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader(
+            'Content-Disposition',
+            `${isDownload ? 'attachment' : 'inline'}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(origName)}`
+          );
+          res.send(pdfBuf);
+          return;
+        }
+      }
       res.status(404).send('PDF not found');
       return;
     }
@@ -3338,6 +5574,223 @@ async function startServer() {
       `${isDownload ? 'attachment' : 'inline'}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
     );
     res.sendFile(pdfPath);
+  });
+
+  // Google Drive Cloud Storage management endpoints
+  app.get('/api/store/storage-breakdown', async (_req, res) => {
+    ensureDataDirs();
+    try {
+      let localTestBytes = 0;
+      let localTestFilesCount = 0;
+      if (fs.existsSync(TESTS_DIR)) {
+        for (const f of fs.readdirSync(TESTS_DIR)) {
+          if (f.endsWith('.tmp')) continue;
+          try {
+            const st = fs.statSync(path.join(TESTS_DIR, f));
+            if (st.isFile()) {
+              localTestBytes += st.size;
+              if (st.size > 4096) localTestFilesCount++;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (fs.existsSync(PDFS_DIR)) {
+        for (const f of fs.readdirSync(PDFS_DIR)) {
+          try {
+            const st = fs.statSync(path.join(PDFS_DIR, f));
+            if (st.isFile()) localTestBytes += st.size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const driveBackedTestsCount = memoryStore.tests.filter(
+        (t) =>
+          (typeof t.driveFileId === 'string' && SAFE_DRIVE_ID_RE.test(t.driveFileId.trim())) ||
+          (typeof t.drivePdfFileId === 'string' && SAFE_DRIVE_ID_RE.test(t.drivePdfFileId.trim()))
+      ).length;
+
+      res.json({
+        localTestFilesCount,
+        localTestBytes,
+        driveBackedTestsCount,
+        totalTestsCount: memoryStore.tests.length,
+      });
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Storage breakdown failed' });
+    }
+  });
+
+  app.post('/api/store/test/:testId/drive-link', async (req, res) => {
+    ensureDataDirs();
+    const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const body = (req.body || {}) as {
+      driveFileId?: string;
+      drivePdfFileId?: string;
+      driveFileName?: string;
+      driveFileSize?: number;
+      storageSource?: 'local' | 'google-drive';
+    };
+    const driveFileId = typeof body.driveFileId === 'string' ? body.driveFileId.trim() : '';
+    const drivePdfFileId =
+      typeof body.drivePdfFileId === 'string' ? body.drivePdfFileId.trim() : '';
+
+    if (
+      (!driveFileId || !SAFE_DRIVE_ID_RE.test(driveFileId)) &&
+      (!drivePdfFileId || !SAFE_DRIVE_ID_RE.test(drivePdfFileId))
+    ) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID' });
+      return;
+    }
+
+    const target = memoryStore.tests.find((t) => String(t.id) === rawId);
+    if (!target) {
+      res.status(404).json({ error: 'Test not found' });
+      return;
+    }
+
+    if (driveFileId) target.driveFileId = driveFileId;
+    if (drivePdfFileId) target.drivePdfFileId = drivePdfFileId;
+    if (typeof body.driveFileName === 'string') target.driveFileName = body.driveFileName;
+    if (typeof body.driveFileSize === 'number') target.driveFileSize = body.driveFileSize;
+    target.storageSource = body.storageSource || 'google-drive';
+    target.driveSyncedAt = Date.now();
+    target.hasPlayablePaper = true;
+    target.updatedAt = Date.now();
+
+    patchedPaperCache.delete(rawId);
+    patchedPaperCache.delete(`${rawId}::offline`);
+    deleteCachedTestBuffer(rawId);
+    extractedQuestionsCache.delete(rawId);
+    const staleBinPath = path.join(TESTS_DIR, `${rawId}.bin`);
+    try {
+      if (fs.existsSync(staleBinPath) && fs.statSync(staleBinPath).size <= 4096) {
+        await fs.promises.unlink(staleBinPath).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+    await markStoreUpdated(true);
+    broadcastStoreUpdate('test_saved', { id: rawId, title: target.title });
+    res.json({ ok: true, testId: rawId, driveFileId: target.driveFileId, drivePdfFileId: target.drivePdfFileId });
+  });
+
+  app.post('/api/store/folder/:folderId/drive-link', async (req, res) => {
+    ensureDataDirs();
+    const rawFolderId = String(req.params.folderId || '').trim();
+    const body = (req.body || {}) as {
+      driveFolderId?: string;
+      driveFolderWebUrl?: string;
+      drivePdfFileId?: string;
+      attachmentPdfId?: string;
+      attachmentPdfName?: string;
+    };
+    const driveFolderId =
+      typeof body.driveFolderId === 'string' ? body.driveFolderId.trim() : '';
+    const drivePdfFileId =
+      typeof body.drivePdfFileId === 'string' ? body.drivePdfFileId.trim() : '';
+    if (
+      (!driveFolderId || !SAFE_DRIVE_ID_RE.test(driveFolderId)) &&
+      (!drivePdfFileId || !SAFE_DRIVE_ID_RE.test(drivePdfFileId))
+    ) {
+      res.status(400).json({ error: 'Invalid Google Drive folder or PDF ID' });
+      return;
+    }
+    const folder = memoryStore.folders.find((f) => String(f.id) === rawFolderId);
+    if (!folder) {
+      res.status(404).json({ error: 'Portal folder not found' });
+      return;
+    }
+    if (driveFolderId && SAFE_DRIVE_ID_RE.test(driveFolderId)) {
+      folder.driveFolderId = driveFolderId;
+      folder.driveFolderWebUrl =
+        typeof body.driveFolderWebUrl === 'string' && body.driveFolderWebUrl.startsWith('https://')
+          ? body.driveFolderWebUrl
+          : `https://drive.google.com/drive/folders/${driveFolderId}`;
+    }
+    if (drivePdfFileId && SAFE_DRIVE_ID_RE.test(drivePdfFileId)) {
+      const pdfId =
+        typeof body.attachmentPdfId === 'string' && body.attachmentPdfId.trim()
+          ? body.attachmentPdfId.trim()
+          : `pdf_drv_${rawFolderId}`;
+      const pdfName =
+        typeof body.attachmentPdfName === 'string' && body.attachmentPdfName.trim()
+          ? body.attachmentPdfName.trim()
+          : `${folder.name || 'Folder'} Syllabus.pdf`;
+      folder.drivePdfFileId = drivePdfFileId;
+      folder.attachmentPdfId = pdfId;
+      folder.attachmentPdfName = pdfName;
+      for (const t of memoryStore.tests) {
+        if (!t.isPdfOnly && String(t.folderId || '') === rawFolderId) {
+          t.attachmentPdfId = pdfId;
+          t.attachmentPdfName = pdfName;
+          t.drivePdfFileId = drivePdfFileId;
+        }
+      }
+    }
+    await markStoreUpdated(true);
+    broadcastStoreUpdate('folder_saved', { id: folder.id, name: folder.name });
+    res.json({
+      ok: true,
+      folderId: folder.id,
+      driveFolderId: folder.driveFolderId,
+      driveFolderWebUrl: folder.driveFolderWebUrl,
+      drivePdfFileId: folder.drivePdfFileId,
+      attachmentPdfId: folder.attachmentPdfId,
+      attachmentPdfName: folder.attachmentPdfName,
+    });
+  });
+
+  app.post('/api/store/test/:testId/free-local-copy', async (req, res) => {
+    ensureDataDirs();
+    const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const body = (req.body || {}) as { driveFileId?: string };
+    const target = memoryStore.tests.find((t) => String(t.id) === rawId);
+    if (!target) {
+      res.status(404).json({ error: 'Test not found' });
+      return;
+    }
+    const activeDriveId =
+      (typeof target.driveFileId === 'string' && target.driveFileId.trim()) ||
+      (typeof body.driveFileId === 'string' && body.driveFileId.trim()) ||
+      '';
+    if (!activeDriveId || !SAFE_DRIVE_ID_RE.test(activeDriveId)) {
+      res.status(400).json({ error: 'Cannot free local copy without a linked Google Drive file ID' });
+      return;
+    }
+
+    // Do not delete shared alias files if another local-only test still relies on them
+    const aliasId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+    const isSharedAlias = Object.entries(DUPLICATE_TEST_FILE_ALIASES).some(
+      ([k, v]) => v === aliasId && k !== rawId && memoryStore.tests.some((t) => String(t.id) === k && !t.driveFileId)
+    );
+    let freedBytes = 0;
+    if (!isSharedAlias) {
+      for (const candidate of [
+        path.join(TESTS_DIR, `${rawId}.html.gz`),
+        path.join(TESTS_DIR, `${rawId}.bin`),
+        path.join(TESTS_DIR, `${rawId}.json`),
+      ]) {
+        try {
+          if (fs.existsSync(candidate)) {
+            freedBytes += fs.statSync(candidate).size;
+            await fs.promises.unlink(candidate);
+          }
+        } catch {
+          // ignore unlink errors
+        }
+      }
+      deleteCachedTestBuffer(rawId);
+    }
+
+    target.driveFileId = activeDriveId;
+    target.storageSource = 'google-drive';
+    target.hasPlayablePaper = true;
+    target.updatedAt = Date.now();
+    await markStoreUpdated(true);
+    res.json({ ok: true, testId: rawId, freedBytes });
   });
 
   app.delete('/api/store/pdf/:pdfId', async (req, res) => {
@@ -3942,6 +6395,155 @@ async function startServer() {
     res.json({ ok: true, portalLogoUrl: memoryStore.portalLogoUrl });
   });
 
+  // 1-Click Repost & Make All Tests Live Now (unlocks any scheduled tests, bumps updatedAt + store version,
+  // clears paper cache, flushes portal_store.json + static bootstrap.json, and broadcasts live to all students)
+  app.post('/api/store/repost-all-live', async (req, res) => {
+    ensureDataDirs();
+    const now = Date.now();
+    let unlockedCount = 0;
+    let playableCount = 0;
+
+    memoryStore.tests = memoryStore.tests.map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      const hadFutureSchedule = Number(t.scheduledAt || 0) > now;
+      if (hadFutureSchedule) unlockedCount++;
+      const playable = hasPlayableLocalPaper(t);
+      if (playable) playableCount++;
+      const next: Record<string, unknown> = {
+        ...t,
+        updatedAt: now,
+        hasPlayablePaper: playable,
+      };
+      delete next.scheduledAt;
+      return next;
+    });
+
+    patchedPaperCache.clear();
+
+    const notifyStudents = req.body?.notify !== false;
+    let createdNotif: Record<string, unknown> | null = null;
+    if (notifyStudents) {
+      const totalTests = memoryStore.tests.length;
+      createdNotif = {
+        id: `notif_repost_live_${now.toString(36)}`,
+        title: `🚀 Sabhi ${totalTests} NEET CBT Tests Ab LIVE Hain!`,
+        message: `All ${totalTests} tests (${memoryStore.folders.length} Test Series folders) have been reposted & made LIVE on Vs Test! Open the app now to start attempting.`,
+        targetBatch: 'All Batches',
+        createdAt: now,
+      };
+      memoryStore.notifications = [
+        createdNotif,
+        ...memoryStore.notifications.filter(
+          (n) => !String(n?.id || '').startsWith('notif_repost_live_')
+        ),
+      ].slice(0, 50);
+    }
+
+    await markStoreUpdated(true);
+
+    // Also keep dist/static-store/bootstrap.json synced if dist exists
+    try {
+      const distStaticDir = path.join(__dirname, 'dist', 'static-store');
+      if (fs.existsSync(path.join(__dirname, 'dist'))) {
+        await fs.promises.mkdir(distStaticDir, { recursive: true });
+        await fs.promises.writeFile(
+          path.join(distStaticDir, 'bootstrap.json'),
+          getBootstrapBuffer()
+        );
+      }
+    } catch {
+      // non-fatal
+    }
+
+    broadcastStoreUpdate('repost_all_live', {
+      totalTests: memoryStore.tests.length,
+      playableCount,
+      unlockedCount,
+      notification: createdNotif,
+    });
+
+    res.json({
+      ok: true,
+      version: memoryStore.version,
+      totalTests: memoryStore.tests.length,
+      playableCount,
+      unlockedCount,
+      foldersCount: memoryStore.folders.length,
+      repostedAt: now,
+    });
+  });
+
+  // 1-Click Single Test Republish Live (unlocks schedule, refreshes paper cache, bumps updatedAt + version, notifies students)
+  app.post('/api/store/test/:testId/republish', async (req, res) => {
+    ensureDataDirs();
+    const safeId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const idx = memoryStore.tests.findIndex((t) => String(t.id) === safeId);
+    if (idx < 0) {
+      res.status(404).json({ ok: false, error: 'Test not found' });
+      return;
+    }
+
+    const now = Date.now();
+    const prev = memoryStore.tests[idx];
+    const playable = hasPlayableLocalPaper(prev);
+    const updatedTest: Record<string, unknown> = {
+      ...prev,
+      updatedAt: now,
+      hasPlayablePaper: playable,
+    };
+    delete updatedTest.scheduledAt;
+
+    // Move republished test to top of list if requested, otherwise keep updated in place
+    memoryStore.tests[idx] = updatedTest;
+    patchedPaperCache.delete(safeId);
+    patchedPaperCache.delete(`${safeId}::offline`);
+
+    const notifyStudents = req.body?.notify !== false;
+    let createdNotif: Record<string, unknown> | null = null;
+    if (notifyStudents) {
+      const testTitle = String(updatedTest.title || 'NEET CBT Test');
+      createdNotif = {
+        id: `notif_repub_${safeId}_${now.toString(36)}`,
+        title: `🔄 Republished & LIVE: ${testTitle}`,
+        message: `"${testTitle}" (${Number(updatedTest.totalQuestions) || 90} Qs) has been republished LIVE on Vs Test! Open the app to attempt now.`,
+        targetBatch: 'All Batches',
+        testId: safeId,
+        testTitle,
+        createdAt: now,
+      };
+      memoryStore.notifications = [createdNotif, ...memoryStore.notifications].slice(0, 50);
+    }
+
+    await markStoreUpdated(true);
+
+    try {
+      const distStaticDir = path.join(__dirname, 'dist', 'static-store');
+      if (fs.existsSync(path.join(__dirname, 'dist'))) {
+        await fs.promises.mkdir(distStaticDir, { recursive: true });
+        await fs.promises.writeFile(
+          path.join(distStaticDir, 'bootstrap.json'),
+          getBootstrapBuffer()
+        );
+      }
+    } catch {
+      // non-fatal
+    }
+
+    broadcastStoreUpdate('test_republished', {
+      id: safeId,
+      title: updatedTest.title,
+      notification: createdNotif,
+    });
+
+    res.json({
+      ok: true,
+      id: safeId,
+      version: memoryStore.version,
+      test: updatedTest,
+      republishedAt: now,
+    });
+  });
+
   // =========================================================================
   // TEST PAPER PARSER ENDPOINT
   // =========================================================================
@@ -4321,6 +6923,3039 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     }
   });
 
+  // =========================================================================
+  // 1v1 LIVE NEET QUIZ BATTLE ENGINE (ROOM-CODE MATCHMAKING + REAL-TIME SYNC)
+  // =========================================================================
+  type ServerBattleSubject = 'Biology' | 'Physics' | 'Chemistry' | 'Full Syllabus';
+
+  interface ServerBattleQuestion {
+    id: number;
+    originalQNum?: number;
+    subjectTag?: 'Physics' | 'Chemistry' | 'Botany' | 'Zoology' | 'Biology';
+    chapter: string;
+    questionHi: string;
+    questionEn: string;
+    optionsHi: { id: string; text: string }[];
+    optionsEn: { id: string; text: string }[];
+    correctAnswer: string;
+    alsoCorrect?: string;
+    explanation?: { hi?: string; en?: string };
+    hasImage?: boolean;
+    imageUrl?: string | null;
+    imageHi?: string;
+    imageEn?: string;
+  }
+
+  interface ServerBattlePlayer {
+    playerId: string;
+    name: string;
+    batch?: string;
+    rankTitle?: string;
+    isGhost?: boolean;
+    joinedAt: number;
+    answeredCount: number;
+    correctCount: number;
+    wrongCount: number;
+    unattemptedCount: number;
+    score: number;
+    accuracy: number;
+    currentQuestionIdx: number;
+    currentStreak?: number;
+    bestStreak?: number;
+    statusText?: string;
+    tabSwitchCount?: number;
+    penaltyMarks?: number;
+    questionTimes?: Record<number, number>;
+    rematchReady?: boolean;
+    finished: boolean;
+    finishedAt?: number;
+    timeTakenSeconds: number;
+    answers: Record<number, string>;
+  }
+
+  interface ServerSuddenDeathAttempt {
+    playerId: string;
+    optionId: string;
+    isCorrect: boolean;
+    timeMs: number;
+    answeredAt: number;
+  }
+
+  interface ServerBattleRoom {
+    roomCode: string;
+    testId?: string;
+    testTitle?: string;
+    subject: string;
+    questionCount: number;
+    durationSeconds: number;
+    status: 'waiting' | 'countdown' | 'active' | 'sudden_death' | 'finished';
+    isGhostMatch?: boolean;
+    fullPaper?: boolean;
+    section?: string;
+    sections?: string[];
+    startQ?: number;
+    endQ?: number;
+    questionOrder?: 'sequential' | 'random';
+    createdAt: number;
+    updatedAt?: number;
+    countdownStartedAt?: number;
+    battleStartedAt?: number;
+    finishedAt?: number;
+    hostId: string;
+    players: Record<string, ServerBattlePlayer>;
+    playerOrder: string[];
+    questions: ServerBattleQuestion[];
+    suddenDeathQuestion?: ServerBattleQuestion;
+    suddenDeathStartedAt?: number;
+    suddenDeathDurationSeconds?: number;
+    suddenDeathAttempts?: Record<string, ServerSuddenDeathAttempt>;
+    lastReaction?: {
+      id: string;
+      playerId: string;
+      playerName: string;
+      emoji: string;
+      timestamp: number;
+    };
+    lastAlert?: {
+      id: string;
+      playerId: string;
+      playerName: string;
+      message: string;
+      timestamp: number;
+    };
+    winnerId?: string | 'tie' | null;
+    winReason?: 'score' | 'speed_tiebreaker' | 'sudden_death' | 'tie';
+  }
+
+  const battleRooms = new Map<string, ServerBattleRoom>();
+  const battleRoomStreams = new Map<string, Set<express.Response>>();
+  const battleRoomFsUnsubs = new Map<string, () => void>();
+  const BATTLE_ROOMS_DISK_PATH = path.join(DATA_DIR, 'battle-rooms.json');
+
+  // Load persisted active battle rooms from disk so invite links never 404 after restart
+  try {
+    if (fs.existsSync(BATTLE_ROOMS_DISK_PATH)) {
+      const rawRooms = JSON.parse(fs.readFileSync(BATTLE_ROOMS_DISK_PATH, 'utf-8')) as ServerBattleRoom[];
+      const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+      if (Array.isArray(rawRooms)) {
+        for (const r of rawRooms) {
+          if (r && r.roomCode && r.createdAt > cutoff) {
+            battleRooms.set(r.roomCode, r);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt disk cache
+  }
+
+  let battleRoomsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistBattleRoomsToDisk = () => {
+    if (battleRoomsSaveTimer) return;
+    battleRoomsSaveTimer = setTimeout(() => {
+      battleRoomsSaveTimer = null;
+      try {
+        ensureDataDirs();
+        const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+        const list = Array.from(battleRooms.values()).filter((r) => r.createdAt > cutoff);
+        fs.writeFileSync(BATTLE_ROOMS_DISK_PATH, JSON.stringify(list));
+      } catch {
+        // ignore disk write error
+      }
+    }, 500);
+  };
+
+  const BUILTIN_BATTLE_QUESTION_BANK: ServerBattleQuestion[] = [
+    // --- BIOLOGY (NCERT High-Yield) ---
+    {
+      id: 101,
+      subjectTag: 'Biology',
+      chapter: 'Cell: The Unit of Life',
+      questionHi: 'निम्नलिखित में से कौन-सा कोशिकांग झिल्ली रहित (Non-membrane bound) होता है और प्रोकैरियोटिक तथा यूकैरियोटिक दोनों कोशिकाओं में पाया जाता है?',
+      questionEn: 'Which of the following cell organelles is non-membrane bound and found in both prokaryotic and eukaryotic cells?',
+      optionsHi: [
+        { id: '1', text: 'राइबोसोम (Ribosome)' },
+        { id: '2', text: 'लाइसोसोम (Lysosome)' },
+        { id: '3', text: 'माइटोकॉन्ड्रिया (Mitochondria)' },
+        { id: '4', text: 'गॉल्जीकाय (Golgi body)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Ribosome' },
+        { id: '2', text: 'Lysosome' },
+        { id: '3', text: 'Mitochondria' },
+        { id: '4', text: 'Golgi apparatus' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'राइबोसोम झिल्ली रहित (non-membrane bound) कोशिकांग हैं जो सभी जीवित कोशिकाओं (प्रोकैरियोट्स में 70S और यूकैरियोट्स में 80S) में पाए जाते हैं।',
+        en: 'Ribosomes are non-membrane bound organelles present in both prokaryotic (70S) and eukaryotic (80S) cells.',
+      },
+    },
+    {
+      id: 102,
+      subjectTag: 'Biology',
+      chapter: 'Human Physiology - Breathing & Exchange of Gases',
+      questionHi: 'मानव श्वसन तंत्र में ऑक्सीजन-हीमोग्लोबिन वियोजन वक्र (Oxygen dissociation curve) दाईं ओर (Right shift) कब विस्थापित होता है?',
+      questionEn: 'The Oxygen-Haemoglobin dissociation curve shifts to the right under which of the following physiological conditions?',
+      optionsHi: [
+        { id: '1', text: 'उच्च pCO₂, उच्च H⁺ सांद्रता तथा उच्च तापमान' },
+        { id: '2', text: 'निम्न pCO₂, उच्च pH तथा निम्न तापमान' },
+        { id: '3', text: 'उच्च pO₂ तथा निम्न तापमान' },
+        { id: '4', text: 'कम H⁺ सांद्रता तथा उच्च pH' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'High pCO₂, high H⁺ concentration, and high temperature' },
+        { id: '2', text: 'Low pCO₂, high pH, and low temperature' },
+        { id: '3', text: 'High pO₂ and low temperature' },
+        { id: '4', text: 'Low H⁺ concentration and high pH' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'सक्रिय ऊतकों में उच्च pCO₂, उच्च H⁺ (कम pH) और उच्च तापमान के कारण वक्र दाईं ओर झुकता है, जिससे ऑक्सीहीमोग्लोबिन से O₂ आसानी से मुक्त होती है (Bohr Effect)।',
+        en: 'In metabolically active tissues, high pCO₂, high H⁺ (low pH), and high temperature shift the curve to the right, facilitating dissociation of O₂ from oxyhaemoglobin.',
+      },
+    },
+    {
+      id: 103,
+      subjectTag: 'Biology',
+      chapter: 'Molecular Basis of Inheritance',
+      questionHi: 'डीएनए प्रतिकृति (DNA Replication) के दौरान ओकाज़ाकी खंड (Okazaki fragments) किस रज्जुक पर बनते हैं और उन्हें कौन जोड़ता है?',
+      questionEn: 'During DNA replication, Okazaki fragments are synthesized on which strand and joined by which enzyme?',
+      optionsHi: [
+        { id: '1', text: 'पश्चगामी रज्जुक (Lagging strand), डीएनए लाइगेज (DNA Ligase)' },
+        { id: '2', text: 'अग्रगामी रज्जुक (Leading strand), डीएनए पॉलिमरेज़-I' },
+        { id: '3', text: 'पश्चगामी रज्जुक (Lagging strand), हेलिकेज़ (Helicase)' },
+        { id: '4', text: 'अग्रगामी रज्जुक (Leading strand), आरएनए प्राइमेज़' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Lagging strand, joined by DNA Ligase' },
+        { id: '2', text: 'Leading strand, joined by DNA Polymerase I' },
+        { id: '3', text: 'Lagging strand, joined by Helicase' },
+        { id: '4', text: 'Leading strand, joined by RNA Primase' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: '5\'→3\' ध्रुवता वाले टेम्पलेट पर प्रतिकृति असतत (discontinuous) होती है जिससे ओकाज़ाकी खंड बनते हैं, जिन्हें बाद में DNA लाइगेज जोड़ता है।',
+        en: 'Discontinuous synthesis occurs on the lagging strand (template 5\'→3\') forming Okazaki fragments, which are subsequently joined by DNA ligase.',
+      },
+    },
+    {
+      id: 104,
+      subjectTag: 'Biology',
+      chapter: 'Biotechnology: Principles and Processes',
+      questionHi: 'pBR322 क्लोनिंग संवाहक (Vector) में BamHI प्रतिबंधन स्थल (Restriction site) किस प्रतिजैविक प्रतिरोधी जीन के भीतर स्थित होता है?',
+      questionEn: 'In the cloning vector pBR322, the recognition site for restriction endonuclease BamHI is located within which gene?',
+      optionsHi: [
+        { id: '1', text: 'टेट्रासाइक्लिन प्रतिरोधी जीन (tet^R)' },
+        { id: '2', text: 'एम्पिसिलिन प्रतिरोधी जीन (amp^R)' },
+        { id: '3', text: 'प्रतिकृति का मूल (ori)' },
+        { id: '4', text: 'rop जीन' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Tetracycline resistance gene (tet^R)' },
+        { id: '2', text: 'Ampicillin resistance gene (amp^R)' },
+        { id: '3', text: 'Origin of replication (ori)' },
+        { id: '4', text: 'rop gene' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'pBR322 में BamHI और SalI के स्थल tet^R (टेट्रासाइक्लिन प्रतिरोधी जीन) में होते हैं, जबकि PstI और PvuI के स्थल amp^R में होते हैं।',
+        en: 'In pBR322, BamHI and SalI restriction sites are located inside the tetracycline resistance gene (tet^R).',
+      },
+    },
+    {
+      id: 105,
+      subjectTag: 'Biology',
+      chapter: 'Excretory Products and their Elimination',
+      questionHi: 'जक्सटाग्लोमेरुलर उपकरण (JGA) द्वारा रेनिन (Renin) का स्राव कब सक्रिय होता है?',
+      questionEn: 'Release of Renin from the Juxtaglomerular Apparatus (JGA) is activated by:',
+      optionsHi: [
+        { id: '1', text: 'ग्लोमेरुलर रक्त प्रवाह / GFR में गिरावट आने पर' },
+        { id: '2', text: 'GFR तथा रक्तचाप अत्यधिक बढ़ने पर' },
+        { id: '3', text: 'आलिंद की भित्ति से ANF स्रावित होने पर' },
+        { id: '4', text: 'रक्त में ग्लूकोज का स्तर बढ़ने पर' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'A fall in glomerular blood flow / glomerular blood pressure / GFR' },
+        { id: '2', text: 'A sharp rise in GFR and arterial blood pressure' },
+        { id: '3', text: 'Secretion of ANF from the atrial wall of the heart' },
+        { id: '4', text: 'An increase in blood glucose concentration' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'GFR घटने पर JG कोशिकाएँ रेनिन स्रावित करती हैं जो RAAS तंत्र को सक्रिय करके GFR को पुनः सामान्य स्तर पर लाता है।',
+        en: 'A fall in glomerular blood flow/GFR activates JG cells to release Renin, triggering the RAAS mechanism to restore normal GFR.',
+      },
+    },
+    {
+      id: 106,
+      subjectTag: 'Biology',
+      chapter: 'Photosynthesis in Higher Plants',
+      questionHi: 'C4 पादपों (जैसे मक्का, गन्ना) में प्राथमिक CO₂ ग्राही (Primary CO₂ acceptor) कौन होता है?',
+      questionEn: 'In C4 plants (such as maize and sugarcane), the primary CO₂ acceptor in mesophyll cells is:',
+      optionsHi: [
+        { id: '1', text: 'फॉस्फोइनोल पायरुवेट (PEP - 3 कार्बन यौगिक)' },
+        { id: '2', text: 'राइबुलोज बाइसफॉस्फेट (RuBP - 5 कार्बन यौगिक)' },
+        { id: '3', text: 'ऑक्सैलोएसिटिक अम्ल (OAA - 4 कार्बन यौगिक)' },
+        { id: '4', text: 'फॉस्फोग्लिसरिक अम्ल (PGA - 3 कार्बन यौगिक)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Phosphoenolpyruvate (PEP - 3-carbon molecule)' },
+        { id: '2', text: 'Ribulose bisphosphate (RuBP - 5-carbon molecule)' },
+        { id: '3', text: 'Oxaloacetic acid (OAA - 4-carbon molecule)' },
+        { id: '4', text: '3-Phosphoglyceric acid (PGA)' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'C4 चक्र में पर्णमध्योतक (mesophyll) कोशिकाओं में 3-कार्बन अणु PEP प्राथमिक CO₂ ग्राही होता है तथा PEP कार्बोक्सिलेज़ एंजाइम द्वारा OAA (4C) बनाता है।',
+        en: 'In C4 plants, the primary CO₂ acceptor is a 3-carbon molecule, Phosphoenolpyruvate (PEP), present in the mesophyll cells.',
+      },
+    },
+    {
+      id: 107,
+      subjectTag: 'Biology',
+      chapter: 'Chemical Coordination and Integration',
+      questionHi: 'निम्नलिखित में से कौन-सा हॉर्मोन रक्त में Ca²⁺ आयन के स्तर को कम (Hypocalcemic) करता है?',
+      questionEn: 'Which of the following hormones lowers the blood calcium (Ca²⁺) level (Hypocalcemic hormone)?',
+      optionsHi: [
+        { id: '1', text: 'थायरोकैल्सिटोनिन (Thyrocalcitonin - TCT)' },
+        { id: '2', text: 'पैराथायरॉइड हॉर्मोन (PTH)' },
+        { id: '3', text: 'एल्डोस्टेरोन (Aldosterone)' },
+        { id: '4', text: 'कॉर्टिसोल (Cortisol)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Thyrocalcitonin (TCT)' },
+        { id: '2', text: 'Parathyroid hormone (PTH)' },
+        { id: '3', text: 'Aldosterone' },
+        { id: '4', text: 'Cortisol' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'थायरॉइड ग्रंथि द्वारा स्रावित थायरोकैल्सिटोनिन (TCT) रक्त में Ca²⁺ आयन स्तर को घटाता है, जबकि PTH रक्त में Ca²⁺ बढ़ाता है।',
+        en: 'Thyrocalcitonin (TCT) secreted by the thyroid gland regulates (lowers) blood calcium levels, acting opposite to PTH.',
+      },
+    },
+    {
+      id: 108,
+      subjectTag: 'Biology',
+      chapter: 'Cell Cycle and Cell Division',
+      questionHi: 'अर्धसूत्री विभाजन-I (Meiosis-I) की किस उप-अवस्था में समजात गुणसूत्रों के मध्य जीन विनिमय (Crossing over) तथा रिकॉम्बिनेज़ एंजाइम की क्रिया होती है?',
+      questionEn: 'During which substage of Prophase-I of Meiosis does crossing over occur with the help of the enzyme recombinase?',
+      optionsHi: [
+        { id: '1', text: 'पैकीटीन (Pachytene)' },
+        { id: '2', text: 'जाइगोटीन (Zygotene)' },
+        { id: '3', text: 'डिप्लोटीन (Diplotene)' },
+        { id: '4', text: 'डायकाइनेसिस (Diakinesis)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Pachytene' },
+        { id: '2', text: 'Zygotene' },
+        { id: '3', text: 'Diplotene' },
+        { id: '4', text: 'Diakinesis' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'पैकीटीन अवस्था में समजात गुणसूत्रों के नॉन-सिस्टर क्रोमैटिड्स के बीच रिकॉम्बिनेज़ एंजाइम की सहायता से जीन विनिमय (Crossing over) होता है।',
+        en: 'Crossing over occurs between non-sister chromatids of homologous chromosomes during the Pachytene stage, mediated by recombinase.',
+      },
+    },
+    {
+      id: 109,
+      subjectTag: 'Biology',
+      chapter: 'Human Health and Disease',
+      questionHi: 'नवजात शिशु को माँ के प्रथम दूध (Colostrum) में प्रचुर मात्रा में कौन-सी प्रतिरक्षी (Antibody) प्राप्त होती है जो निष्क्रिय प्रतिरक्षा प्रदान करती है?',
+      questionEn: 'Colostrum secreted by the mother during the initial days of lactation has abundant antibodies of which type to protect the infant?',
+      optionsHi: [
+        { id: '1', text: 'IgA' },
+        { id: '2', text: 'IgG' },
+        { id: '3', text: 'IgM' },
+        { id: '4', text: 'IgE' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'IgA' },
+        { id: '2', text: 'IgG' },
+        { id: '3', text: 'IgM' },
+        { id: '4', text: 'IgE' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'खीस (Colostrum) में IgA प्रतिरक्षी प्रचुर मात्रा में होती है जो शिशु को प्राकृतिक निष्क्रिय प्रतिरक्षा (Natural Passive Immunity) देती है।',
+        en: 'Colostrum contains abundant IgA antibodies, providing natural passive immunity to the newborn infant.',
+      },
+    },
+    {
+      id: 110,
+      subjectTag: 'Biology',
+      chapter: 'Principles of Inheritance and Variation',
+      questionHi: 'यदि किसी व्यक्ति का रुधिर वर्ग AB है, तो यह वंशागति के किस सिद्धांत का उदाहरण है?',
+      questionEn: 'ABO blood grouping in humans, specifically the AB blood group phenotype, is a classic example of:',
+      optionsHi: [
+        { id: '1', text: 'सह-प्रभाविता (Co-dominance)' },
+        { id: '2', text: 'अपूर्ण प्रभाविता (Incomplete dominance)' },
+        { id: '3', text: 'प्रभाविता का नियम (Law of Dominance)' },
+        { id: '4', text: 'उत्परिवर्तन (Mutation)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Co-dominance' },
+        { id: '2', text: 'Incomplete dominance' },
+        { id: '3', text: 'Incomplete penetrance' },
+        { id: '4', text: 'Epistasis' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'I^A और I^B दोनों एलील एक साथ उपस्थित होने पर दोनों अपनी-अपनी शर्करा अभिव्यक्त करते हैं, इसे सह-प्रभाविता (Co-dominance) कहते हैं।',
+        en: 'When I^A and I^B are present together, both express their own types of sugars equally; this phenomenon is co-dominance.',
+      },
+    },
+    {
+      id: 111,
+      subjectTag: 'Biology',
+      chapter: 'Body Fluids and Circulation',
+      questionHi: 'मानव हृदय में "हृदय का गतिप्रेरक (Pacemaker of the Heart)" किसे कहा जाता है जो अधिकतम क्रिया विभव (70-75 प्रति मिनट) उत्पन्न करता है?',
+      questionEn: 'Which nodal tissue in the human heart acts as the natural pacemaker by generating action potentials at 70–75 min⁻¹?',
+      optionsHi: [
+        { id: '1', text: 'शिरा-आलिंद पर्व (SAN - Sino-Atrial Node)' },
+        { id: '2', text: 'आलिंद-निलय पर्व (AVN - Atrio-Ventricular Node)' },
+        { id: '3', text: 'पुरकिंजे तंतु (Purkinje Fibres)' },
+        { id: '4', text: 'हिस का बंडल (Bundle of His)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Sino-atrial node (SAN)' },
+        { id: '2', text: 'Atrio-ventricular node (AVN)' },
+        { id: '3', text: 'Purkinje fibres' },
+        { id: '4', text: 'Bundle of His' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'दाएँ आलिंद के ऊपरी दाएँ कोने में स्थित SAN (शिरा-आलिंद पर्व) 70-75 प्रति मिनट आवेग उत्पन्न करता है और हृदय की लयबद्धता बनाए रखता है।',
+        en: 'The SAN generates the maximum number of action potentials (70–75/min) and initiates and maintains the rhythmic contractile activity of the heart.',
+      },
+    },
+    {
+      id: 112,
+      subjectTag: 'Biology',
+      chapter: 'Ecosystem',
+      questionHi: 'पारिस्थितिक तंत्र में ऊर्जा का पिरामिड (Pyramid of Energy) सदैव कैसा होता है?',
+      questionEn: 'In any ecosystem, the ecological Pyramid of Energy is:',
+      optionsHi: [
+        { id: '1', text: 'सदैव सीधा (Always upright)' },
+        { id: '2', text: 'सदैव उल्टा (Always inverted)' },
+        { id: '3', text: 'समुद्र में उल्टा तथा वन में सीधा' },
+        { id: '4', text: 'तर्कुरूपी (Spindle-shaped)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Always upright, can never be inverted' },
+        { id: '2', text: 'Always inverted' },
+        { id: '3', text: 'Inverted in aquatic ecosystems and upright in forests' },
+        { id: '4', text: 'Spindle-shaped' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'ऊर्जा का पिरामिड सदैव सीधा होता है क्योंकि एक पोषी स्तर से अगले पोषी स्तर में जाने पर ऊष्मा के रूप में ऊर्जा का ह्रास होता है (10% नियम)।',
+        en: 'The pyramid of energy is always upright and can never be inverted because when energy flows from a trophic level to the next, some energy is always lost as heat at each step.',
+      },
+    },
+    {
+      id: 113,
+      subjectTag: 'Biology',
+      chapter: 'Plant Kingdom',
+      questionHi: 'निम्नलिखित में से किस शैवाल से व्यावसायिक रूप से "अगर (Agar)" प्राप्त किया जाता है जिसका उपयोग सूक्ष्मजीवों के संवर्धन और आइसक्रीम बनाने में होता है?',
+      questionEn: 'Agar, one of the commercial products used to grow microbes and in preparations of ice-creams and jellies, is obtained from:',
+      optionsHi: [
+        { id: '1', text: 'जेलिडियम तथा ग्रेसिलेरिया (Gelidium and Gracilaria)' },
+        { id: '2', text: 'क्लोरेला तथा स्पाइरुलिना (Chlorella and Spirulina)' },
+        { id: '3', text: 'लैमिनेरिया तथा सारगासम (Laminaria and Sargassum)' },
+        { id: '4', text: 'वॉलवॉक्स तथा यूलोथ्रिक्स (Volvox and Ulothrix)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Gelidium and Gracilaria' },
+        { id: '2', text: 'Chlorella and Spirulina' },
+        { id: '3', text: 'Laminaria and Sargassum' },
+        { id: '4', text: 'Volvox and Ulothrix' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'लाल शैवाल जेलिडियम (Gelidium) और ग्रेसिलेरिया (Gracilaria) से अगर-अगर (Agar) प्राप्त होता है।',
+        en: 'Agar is obtained from red algae Gelidium and Gracilaria.',
+      },
+    },
+    {
+      id: 114,
+      subjectTag: 'Biology',
+      chapter: 'Human Reproduction',
+      questionHi: 'मानव के आर्तव चक्र (Menstrual cycle) के मध्य (लगभग 14वें दिन) अंडोत्सर्ग (Ovulation) मुख्य रूप से किस हॉर्मोन के तीव्र उछाल (Surge) के कारण होता है?',
+      questionEn: 'Rapid secretion of which hormone reaches its maximum level during mid-cycle (about 14th day) and induces rupture of Graafian follicle (ovulation)?',
+      optionsHi: [
+        { id: '1', text: 'ल्यूटिनाइजिंग हॉर्मोन (LH Surge)' },
+        { id: '2', text: 'प्रोजेस्टेरोन (Progesterone)' },
+        { id: '3', text: 'प्रोलैक्टिन (Prolactin)' },
+        { id: '4', text: 'ऑक्सीटोसिन (Oxytocin)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Luteinizing Hormone (LH Surge)' },
+        { id: '2', text: 'Progesterone' },
+        { id: '3', text: 'Prolactin' },
+        { id: '4', text: 'Oxytocin' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: '14वें दिन LH का तीव्र स्राव (LH surge) ग्राफियन पुटक को फाड़कर अंडाणु मोचित (Ovulation) कराता है।',
+        en: 'Rapid secretion of LH leading to its maximum level during mid-cycle called LH surge induces rupture of Graafian follicle and thereby the release of ovum (ovulation).',
+      },
+    },
+
+    // --- PHYSICS (NEET High-Yield) ---
+    {
+      id: 201,
+      subjectTag: 'Physics',
+      chapter: 'Electrostatics',
+      questionHi: 'एक वैद्युत द्विध्रुव (Electric Dipole) को एकसमान बाह्य वैद्युत क्षेत्र E में रखने पर उस पर लगने वाला कुल परिणामी बल (Net Force) क्या होगा?',
+      questionEn: 'When an electric dipole is placed in a uniform external electric field E, the net translational force acting on it is:',
+      optionsHi: [
+        { id: '1', text: 'सदैव शून्य (Always zero)' },
+        { id: '2', text: 'qE के बराबर' },
+        { id: '3', text: '2qE के बराबर' },
+        { id: '4', text: 'केवल θ = 90° होने पर शून्य' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Always zero' },
+        { id: '2', text: 'Equal to qE' },
+        { id: '3', text: 'Equal to 2qE' },
+        { id: '4', text: 'Zero only when θ = 90°' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'एकसमान वैद्युत क्षेत्र में द्विध्रुव के +q और -q आवेशों पर क्रमशः +qE और -qE बल विपरीत दिशा में लगते हैं, अतः परिणामी बल सदैव शून्य (F_net = 0) होता है।',
+        en: 'In a uniform electric field, the forces +qE and -qE on the two charges of the dipole are equal and opposite, so the net translational force is always zero.',
+      },
+    },
+    {
+      id: 202,
+      subjectTag: 'Physics',
+      chapter: 'Current Electricity',
+      questionHi: 'समान प्रतिरोध R वाले n प्रतिरोधकों को पहले श्रेणीक्रम (Series) में और फिर समांतर क्रम (Parallel) में जोड़ा जाता है। कुल अधिकतम और न्यूनतम प्रतिरोध का अनुपात (R_series / R_parallel) क्या होगा?',
+      questionEn: 'n identical resistors each of resistance R are first connected in series and then in parallel. The ratio of maximum to minimum equivalent resistance (R_s / R_p) is:',
+      optionsHi: [
+        { id: '1', text: 'n² : 1' },
+        { id: '2', text: 'n : 1' },
+        { id: '3', text: '1 : n²' },
+        { id: '4', text: '1 : n' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'n² : 1' },
+        { id: '2', text: 'n : 1' },
+        { id: '3', text: '1 : n²' },
+        { id: '4', text: '1 : n' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'श्रेणीक्रम में R_s = nR तथा समांतर क्रम में R_p = R/n होता है। अतः अनुपात R_s / R_p = (nR) / (R/n) = n² : 1 होगा।',
+        en: 'In series R_s = nR and in parallel R_p = R/n. Therefore, the ratio R_s / R_p = nR / (R/n) = n².',
+      },
+    },
+    {
+      id: 203,
+      subjectTag: 'Physics',
+      chapter: 'Dual Nature of Radiation and Matter',
+      questionHi: 'समान गतिज ऊर्जा (Kinetic Energy K) से गतिमान इलेक्ट्रॉन, प्रोटॉन और अल्फा (α) कण में से किसकी डी-ब्रॉग्ली तरंगदैर्ध्य (de-Broglie wavelength λ) सबसे अधिक होगी?',
+      questionEn: 'An electron, a proton, and an alpha particle have the same kinetic energy K. Which one has the longest de-Broglie wavelength (λ)?',
+      optionsHi: [
+        { id: '1', text: 'इलेक्ट्रॉन (Electron)' },
+        { id: '2', text: 'प्रोटॉन (Proton)' },
+        { id: '3', text: 'अल्फा कण (Alpha particle)' },
+        { id: '4', text: 'तीनों की तरंगदैर्ध्य समान होगी' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Electron' },
+        { id: '2', text: 'Proton' },
+        { id: '3', text: 'Alpha particle' },
+        { id: '4', text: 'All three have the same wavelength' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'λ = h / √(2mK); समान गतिज ऊर्जा K के लिए λ ∝ 1/√m होता है। चूँकि इलेक्ट्रॉन का द्रव्यमान सबसे कम है, इसलिए उसकी तरंगदैर्ध्य सबसे अधिक होगी।',
+        en: 'Since λ = h / √(2mK), for the same kinetic energy K, λ ∝ 1/√m. Because the electron has the smallest mass, it has the longest de-Broglie wavelength.',
+      },
+    },
+    {
+      id: 204,
+      subjectTag: 'Physics',
+      chapter: 'Work, Energy and Power',
+      questionHi: 'यदि किसी पिंड के रैखिक संवेग (Linear Momentum p) में 50% की वृद्धि कर दी जाए, तो उसकी गतिज ऊर्जा (Kinetic Energy) में कितने प्रतिशत की वृद्धि होगी?',
+      questionEn: 'If the linear momentum of a body is increased by 50%, its kinetic energy will increase by:',
+      optionsHi: [
+        { id: '1', text: '125%' },
+        { id: '2', text: '100%' },
+        { id: '3', text: '50%' },
+        { id: '4', text: '225%' },
+      ],
+      optionsEn: [
+        { id: '1', text: '125%' },
+        { id: '2', text: '100%' },
+        { id: '3', text: '50%' },
+        { id: '4', text: '225%' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'K = p²/(2m). नया संवेग p\' = 1.5p ⇒ K\' = (1.5)² K = 2.25 K. अतः गतिज ऊर्जा में प्रतिशत वृद्धि = (2.25 - 1) × 100 = 125%.',
+        en: 'Since K ∝ p², increasing p to 1.5p changes K to (1.5)²K = 2.25K. The percentage increase is (2.25 - 1) × 100% = 125%.',
+      },
+    },
+    {
+      id: 205,
+      subjectTag: 'Physics',
+      chapter: 'Gravitation',
+      questionHi: 'पृथ्वी की सतह से किसी पिंड का पलायन वेग (Escape velocity) 11.2 km/s है। यदि पिंड का द्रव्यमान दोगुना कर दिया जाए, तो उसका पलायन वेग कितना होगा?',
+      questionEn: 'The escape velocity of a body from the Earth\'s surface is 11.2 km/s. If a body of double the mass is projected, its escape velocity will be:',
+      optionsHi: [
+        { id: '1', text: '11.2 km/s (अपरिवर्तित रहेगा)' },
+        { id: '2', text: '22.4 km/s' },
+        { id: '3', text: '5.6 km/s' },
+        { id: '4', text: '11.2 × √2 km/s' },
+      ],
+      optionsEn: [
+        { id: '1', text: '11.2 km/s (independent of mass of the projected body)' },
+        { id: '2', text: '22.4 km/s' },
+        { id: '3', text: '5.6 km/s' },
+        { id: '4', text: '11.2 × √2 km/s' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'पलायन वेग v_e = √(2GM/R) प्रक्षेपित किए जाने वाले पिंड के द्रव्यमान (m) पर निर्भर नहीं करता है, इसलिए यह 11.2 km/s ही रहेगा।',
+        en: 'Escape velocity v_e = √(2GM/R) depends on the mass and radius of the Earth and is independent of the mass of the projected body.',
+      },
+    },
+    {
+      id: 206,
+      subjectTag: 'Physics',
+      chapter: 'Ray Optics and Optical Instruments',
+      questionHi: 'एक उत्तल लेंस (f = +20 cm) तथा एक अवतल लेंस (f = -40 cm) को परस्पर संपर्क में रखा गया है। इस संयोजन की तुल्य क्षमता (Equivalent Power) क्या होगी?',
+      questionEn: 'A convex lens of focal length +20 cm is placed in contact with a concave lens of focal length -40 cm. The power of the combination is:',
+      optionsHi: [
+        { id: '1', text: '+2.5 D' },
+        { id: '2', text: '-2.5 D' },
+        { id: '3', text: '+7.5 D' },
+        { id: '4', text: '+5.0 D' },
+      ],
+      optionsEn: [
+        { id: '1', text: '+2.5 Dioptre' },
+        { id: '2', text: '-2.5 Dioptre' },
+        { id: '3', text: '+7.5 Dioptre' },
+        { id: '4', text: '+5.0 Dioptre' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'P₁ = 100/20 = +5 D तथा P₂ = 100/(-40) = -2.5 D. तुल्य क्षमता P = P₁ + P₂ = +5 - 2.5 = +2.5 D.',
+        en: 'P₁ = 100/20 = +5 D and P₂ = 100/(-40) = -2.5 D. Net power P = P₁ + P₂ = +2.5 D.',
+      },
+    },
+    {
+      id: 207,
+      subjectTag: 'Physics',
+      chapter: 'Semiconductor Electronics',
+      questionHi: 'एक आदर्श p-n संधि डायोड में पश्च अभिनति (Reverse Bias) करने पर अवक्षय परत (Depletion layer) की चौड़ाई और रोधिका विभव पर क्या प्रभाव पड़ता है?',
+      questionEn: 'When a p-n junction diode is reverse biased, the width of the depletion layer and the barrier potential:',
+      optionsHi: [
+        { id: '1', text: 'दोनों बढ़ जाते हैं (Both increase)' },
+        { id: '2', text: 'दोनों घट जाते हैं (Both decrease)' },
+        { id: '3', text: 'चौड़ाई बढ़ती है पर रोधिका विभव शून्य हो जाता है' },
+        { id: '4', text: 'अपरिवर्तित रहते हैं' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Both increase' },
+        { id: '2', text: 'Both decrease' },
+        { id: '3', text: 'Width increases but barrier potential becomes zero' },
+        { id: '4', text: 'Remain unchanged' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'पश्च अभिनति (Reverse bias) में बाह्य वोल्टेज रोधिका विभव का समर्थन करता है जिससे अवक्षय परत की चौड़ाई और प्रभावी विभव प्राचीर दोनों बढ़ जाते हैं।',
+        en: 'In reverse bias, the applied voltage supports the internal barrier potential, causing both the depletion region width and effective barrier height to increase.',
+      },
+    },
+    {
+      id: 208,
+      subjectTag: 'Physics',
+      chapter: 'Atoms & Nuclei',
+      questionHi: 'बोर के परमाणु मॉडल के अनुसार हाइड्रोजन परमाणु की n-वीं स्थायी कक्षा की त्रिज्या (r_n) मुख्य क्वांटम संख्या n पर किस प्रकार निर्भर करती है?',
+      questionEn: 'According to Bohr\'s atomic model, the radius of the n-th stationary orbit (r_n) of a hydrogen atom is proportional to:',
+      optionsHi: [
+        { id: '1', text: 'n²' },
+        { id: '2', text: '1 / n²' },
+        { id: '3', text: 'n' },
+        { id: '4', text: '1 / n' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'n²' },
+        { id: '2', text: '1 / n²' },
+        { id: '3', text: 'n' },
+        { id: '4', text: '1 / n' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'हाइड्रोजन परमाणु की n-वीं कक्षा की त्रिज्या r_n = 0.529 × n² Å होती है, अर्थात् r_n ∝ n².',
+        en: 'For a hydrogen atom, the radius of the n-th Bohr orbit is r_n = 0.529 n² Å, so r_n ∝ n².',
+      },
+    },
+    {
+      id: 209,
+      subjectTag: 'Physics',
+      chapter: 'Thermodynamics',
+      questionHi: 'एक कार्नो इंजन (Carnot Engine) 127°C (स्रोत) और 27°C (सिंक) के बीच कार्य करता है। इंजन की अधिकतम ऊष्मीय दक्षता (Thermal efficiency η) क्या होगी?',
+      questionEn: 'A Carnot engine operates between a source at 127°C and a sink at 27°C. Its thermal efficiency is:',
+      optionsHi: [
+        { id: '1', text: '25%' },
+        { id: '2', text: '50%' },
+        { id: '3', text: '75%' },
+        { id: '4', text: '20%' },
+      ],
+      optionsEn: [
+        { id: '1', text: '25%' },
+        { id: '2', text: '50%' },
+        { id: '3', text: '75%' },
+        { id: '4', text: '20%' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'T₁ = 127 + 273 = 400 K, T₂ = 27 + 273 = 300 K. दक्षता η = (1 - T₂/T₁) × 100 = (1 - 300/400) × 100 = 25%.',
+        en: 'T₁ = 400 K and T₂ = 300 K. Efficiency η = (1 - T₂/T₁) × 100% = (1 - 300/400) × 100% = 25%.',
+      },
+    },
+    {
+      id: 210,
+      subjectTag: 'Physics',
+      chapter: 'Moving Charges and Magnetism',
+      questionHi: 'एकसमान चुंबकीय क्षेत्र B के लंबवत (θ = 90°) वेग v से प्रवेश करने वाले आवेशित कण का पथ कैसा होता है?',
+      questionEn: 'A charged particle enters a uniform magnetic field B with velocity v perpendicular to the field (θ = 90°). The trajectory of the particle is:',
+      optionsHi: [
+        { id: '1', text: 'वृत्ताकार (Circular)' },
+        { id: '2', text: 'परवलयाकार (Parabolic)' },
+        { id: '3', text: 'सरल रेखीय (Straight line)' },
+        { id: '4', text: 'कुंडलिनी (Helical)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Circular' },
+        { id: '2', text: 'Parabolic' },
+        { id: '3', text: 'Straight line' },
+        { id: '4', text: 'Helical' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'चुंबकीय बल F = q(v × B) सदैव वेग के लंबवत रहकर अभिकेंद्र बल प्रदान करता है, जिससे कण r = mv/(qB) त्रिज्या के वृत्ताकार पथ पर गति करता है।',
+        en: 'The magnetic Lorentz force acts perpendicular to velocity, providing the required centripetal force for uniform circular motion of radius r = mv/(qB).',
+      },
+    },
+
+    // --- CHEMISTRY (NEET High-Yield) ---
+    {
+      id: 301,
+      subjectTag: 'Chemistry',
+      chapter: 'Chemical Bonding and Molecular Structure',
+      questionHi: 'आण्विक कक्षक सिद्धांत (MOT) के अनुसार निम्नलिखित में से किस प्रजाति का आबंध कोटि (Bond Order) 2.5 है तथा वह अनुचुंबकीय (Paramagnetic) है?',
+      questionEn: 'According to Molecular Orbital Theory (MOT), which of the following species has a bond order of 2.5 and is paramagnetic?',
+      optionsHi: [
+        { id: '1', text: 'O₂⁺' },
+        { id: '2', text: 'O₂⁻' },
+        { id: '3', text: 'N₂' },
+        { id: '4', text: 'O₂²⁻' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'O₂⁺' },
+        { id: '2', text: 'O₂⁻' },
+        { id: '3', text: 'N₂' },
+        { id: '4', text: 'O₂²⁻' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'O₂⁺ में 15 इलेक्ट्रॉन होते हैं; इसकी आबंध कोटि = (10 - 5)/2 = 2.5 है तथा π* कक्षक में 1 अयुग्मित इलेक्ट्रॉन होने के कारण यह अनुचुंबकीय है।',
+        en: 'O₂⁺ has 15 electrons with bond order = (10 - 5)/2 = 2.5 and one unpaired electron in the antibonding π* orbital, making it paramagnetic.',
+      },
+    },
+    {
+      id: 302,
+      subjectTag: 'Chemistry',
+      chapter: 'Coordination Compounds',
+      questionHi: 'उपसहसंयोजन यौगिक [Ni(CO)₄] में निकेल (Ni) की ऑक्सीकरण अवस्था, संकरण और चुंबकीय प्रकृति क्या है?',
+      questionEn: 'In the coordination complex [Ni(CO)₄], the oxidation state of Ni, its hybridization, and magnetic nature are respectively:',
+      optionsHi: [
+        { id: '1', text: '0, sp³ (चतुष्फलकीय) तथा प्रतिचुंबकीय (Diamagnetic)' },
+        { id: '2', text: '+2, dsp² (वर्ग समतलीय) तथा प्रतिचुंबकीय' },
+        { id: '3', text: '0, sp³ तथा अनुचुंबकीय (Paramagnetic)' },
+        { id: '4', text: '+2, sp³ तथा अनुचुंबकीय' },
+      ],
+      optionsEn: [
+        { id: '1', text: '0, sp³ (tetrahedral), and diamagnetic' },
+        { id: '2', text: '+2, dsp² (square planar), and diamagnetic' },
+        { id: '3', text: '0, sp³, and paramagnetic' },
+        { id: '4', text: '+2, sp³, and paramagnetic' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'CO एक प्रबल क्षेत्र उदासीन लिगेंड है; [Ni(CO)₄] में Ni की ऑक्सीकरण संख्या 0 है, 4s के इलेक्ट्रॉन 3d में युग्मित हो जाते हैं जिससे sp³ संकरण और प्रतिचुंबकीय प्रकृति मिलती है।',
+        en: 'In [Ni(CO)₄], Ni is in 0 oxidation state. Strong-field CO pairs up all electrons into 3d¹⁰, resulting in sp³ tetrahedral geometry and diamagnetic behaviour.',
+      },
+    },
+    {
+      id: 303,
+      subjectTag: 'Chemistry',
+      chapter: 'Aldehydes, Ketones and Carboxylic Acids',
+      questionHi: 'निम्नलिखित में से कौन-सा यौगिक सांद्र NaOH के साथ गर्म करने पर कैनिज़ारो अभिक्रिया (Cannizzaro Reaction) देता है?',
+      questionEn: 'Which of the following carbonyl compounds undergoes Cannizzaro reaction on warming with concentrated NaOH?',
+      optionsHi: [
+        { id: '1', text: 'बेंजैल्डिहाइड (C₆H₅CHO - α-हाइड्रोजन रहित)' },
+        { id: '2', text: 'एसीटैल्डिहाइड (CH₃CHO)' },
+        { id: '3', text: 'एसीटोन (CH₃COCH₃)' },
+        { id: '4', text: 'प्रोपेनल (CH₃CH₂CHO)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Benzaldehyde (C₆H₅CHO)' },
+        { id: '2', text: 'Acetaldehyde (CH₃CHO)' },
+        { id: '3', text: 'Acetone (CH₃COCH₃)' },
+        { id: '4', text: 'Propanal (CH₃CH₂CHO)' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'वे एल्डिहाइड जिनमें α-हाइड्रोजन परमाणु अनुपस्थित होता है (जैसे HCHO, C₆H₅CHO), सांद्र क्षार के साथ स्वतः ऑक्सीकरण-अपचयन (कैनिज़ारो अभिक्रिया) देते हैं।',
+        en: 'Aldehydes lacking an α-hydrogen atom (such as formaldehyde and benzaldehyde) undergo self-oxidation and reduction (Cannizzaro reaction) on heating with concentrated alkali.',
+      },
+    },
+    {
+      id: 304,
+      subjectTag: 'Chemistry',
+      chapter: 'Chemical Kinetics',
+      questionHi: 'एक प्रथम कोटि की अभिक्रिया (First-order reaction) का अर्ध-आयु काल (t₁/₂) 10 मिनट है। अभिकारक की प्रारंभिक सांद्रता का 75% पूर्ण होने में कितना समय लगेगा?',
+      questionEn: 'The half-life (t₁/₂) of a first-order reaction is 10 minutes. How much time is required for 75% completion of the reaction?',
+      optionsHi: [
+        { id: '1', text: '20 मिनट' },
+        { id: '2', text: '15 मिनट' },
+        { id: '3', text: '30 मिनट' },
+        { id: '4', text: '40 मिनट' },
+      ],
+      optionsEn: [
+        { id: '1', text: '20 minutes' },
+        { id: '2', text: '15 minutes' },
+        { id: '3', text: '30 minutes' },
+        { id: '4', text: '40 minutes' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'प्रथम कोटि की अभिक्रिया में t_75% = 2 × t_50% (दो अर्ध-आयु काल) होता है। अतः समय = 2 × 10 = 20 मिनट।',
+        en: 'For a first-order reaction, 75% completion takes exactly two half-lives (t_75% = 2 × t₁/₂ = 2 × 10 = 20 minutes).',
+      },
+    },
+    {
+      id: 305,
+      subjectTag: 'Chemistry',
+      chapter: 'Solutions',
+      questionHi: 'निम्नलिखित जलीय विलयनों (समान मोलर सांद्रता 0.1 M) में से किसका क्वथनांक (Boiling point) सबसे अधिक होगा?',
+      questionEn: 'Which of the following 0.1 M aqueous solutions will exhibit the highest boiling point (assuming complete dissociation)?',
+      optionsHi: [
+        { id: '1', text: '0.1 M Al₂(SO₄)₃ (i = 5)' },
+        { id: '2', text: '0.1 M BaCl₂ (i = 3)' },
+        { id: '3', text: '0.1 M NaCl (i = 2)' },
+        { id: '4', text: '0.1 M ग्लूकोज (i = 1)' },
+      ],
+      optionsEn: [
+        { id: '1', text: '0.1 M Al₂(SO₄)₃ (i = 5)' },
+        { id: '2', text: '0.1 M BaCl₂ (i = 3)' },
+        { id: '3', text: '0.1 M NaCl (i = 2)' },
+        { id: '4', text: '0.1 M Glucose (i = 1)' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'क्वथनांक में उन्नयन ΔT_b = i · K_b · m. Al₂(SO₄)₃ के लिए वान्ट हॉफ गुणांक (i = 5) सर्वाधिक है, अतः इसका क्वथनांक उच्चतम होगा।',
+        en: 'Elevation in boiling point ΔT_b = i·K_b·m is directly proportional to the van\'t Hoff factor i. Al₂(SO₄)₃ yields 5 ions per formula unit (i = 5), giving the highest boiling point.',
+      },
+    },
+    {
+      id: 306,
+      subjectTag: 'Chemistry',
+      chapter: 'Organic Chemistry - Basic Principles & Techniques',
+      questionHi: 'निम्नलिखित कार्बधनायनों (Carbocations) में से सबसे अधिक स्थायी (Most stable) कौन-सा है?',
+      questionEn: 'Which of the following carbocations is the most stable?',
+      optionsHi: [
+        { id: '1', text: '(CH₃)₃C⁺ (तृतीयक ब्यूटिल कार्बधनायन)' },
+        { id: '2', text: '(CH₃)₂CH⁺ (द्वितीयक प्रोपिल कार्बधनायन)' },
+        { id: '3', text: 'CH₃CH₂⁺ (एथिल कार्बधनायन)' },
+        { id: '4', text: '⁺CH₃ (मेथिल कार्बधनायन)' },
+      ],
+      optionsEn: [
+        { id: '1', text: '(CH₃)₃C⁺ (tert-Butyl carbocation)' },
+        { id: '2', text: '(CH₃)₂CH⁺ (Isopropyl carbocation)' },
+        { id: '3', text: 'CH₃CH₂⁺ (Ethyl carbocation)' },
+        { id: '4', text: '⁺CH₃ (Methyl carbocation)' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: '(CH₃)₃C⁺ में 9 α-हाइड्रोजन परमाणुओं द्वारा अतिसंयुग्मन (Hyperconjugation) और +I प्रभाव होता है, जिससे 3° कार्बधनायन सर्वाधिक स्थायी होता है।',
+        en: 'The tert-butyl carbocation (3°) has 9 α-hydrogens for hyperconjugation along with three +I methyl groups, making it the most stable among the given options.',
+      },
+    },
+    {
+      id: 307,
+      subjectTag: 'Chemistry',
+      chapter: 'Electrochemistry',
+      questionHi: 'तनुता बढ़ाने (सांद्रता घटाने) पर किसी विद्युत-अपघट्य के विलयन की विशिष्ट चालकता (κ) और मोलर चालकता (Λ_m) पर क्या प्रभाव पड़ता है?',
+      questionEn: 'On dilution (decreasing concentration) of an electrolyte solution, how do specific conductivity (κ) and molar conductivity (Λ_m) change?',
+      optionsHi: [
+        { id: '1', text: 'विशिष्ट चालकता (κ) घटती है परंतु मोलर चालकता (Λ_m) बढ़ती है' },
+        { id: '2', text: 'दोनों बढ़ती हैं' },
+        { id: '3', text: 'विशिष्ट चालकता बढ़ती है परंतु मोलर चालकता घटती है' },
+        { id: '4', text: 'दोनों घटती हैं' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Specific conductivity (κ) decreases while molar conductivity (Λ_m) increases' },
+        { id: '2', text: 'Both κ and Λ_m increase' },
+        { id: '3', text: 'Specific conductivity (κ) increases while molar conductivity (Λ_m) decreases' },
+        { id: '4', text: 'Both κ and Λ_m decrease' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'तनुता बढ़ाने पर प्रति इकाई आयतन में आयनों की संख्या घटने से κ घटती है, जबकि कुल आयतन V बढ़ने से Λ_m = κ × V बढ़ती है।',
+        en: 'Upon dilution, the number of ions per unit volume decreases so specific conductivity (κ) decreases, whereas molar conductivity (Λ_m = κ × V) increases due to larger volume.',
+      },
+    },
+    {
+      id: 308,
+      subjectTag: 'Chemistry',
+      chapter: 'Thermodynamics & Equilibrium',
+      questionHi: 'किसी प्रक्रम के प्रत्येक ताप पर स्वतः प्रवर्तित (Spontaneous at all temperatures) होने के लिए ΔH और ΔS के चिह्न क्या होने चाहिए?',
+      questionEn: 'For a chemical reaction to be spontaneous at all temperatures (ΔG < 0 always), the signs of ΔH and ΔS must be:',
+      optionsHi: [
+        { id: '1', text: 'ΔH < 0 (ऋणात्मक) तथा ΔS > 0 (धनात्मक)' },
+        { id: '2', text: 'ΔH > 0 तथा ΔS < 0' },
+        { id: '3', text: 'ΔH > 0 तथा ΔS > 0' },
+        { id: '4', text: 'ΔH < 0 तथा ΔS < 0' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'ΔH < 0 (negative) and ΔS > 0 (positive)' },
+        { id: '2', text: 'ΔH > 0 and ΔS < 0' },
+        { id: '3', text: 'ΔH > 0 and ΔS > 0' },
+        { id: '4', text: 'ΔH < 0 and ΔS < 0' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'गिब्स समीकरण ΔG = ΔH - TΔS के अनुसार, जब ΔH ऋणात्मक और ΔS धनात्मक हो, तो प्रत्येक ताप T पर ΔG ऋणात्मक (< 0) होता है।',
+        en: 'From ΔG = ΔH - TΔS, when ΔH is negative (exothermic) and ΔS is positive (entropy increases), ΔG is negative at all temperatures.',
+      },
+    },
+    {
+      id: 309,
+      subjectTag: 'Chemistry',
+      chapter: 'd and f Block Elements',
+      questionHi: 'जलीय विलयन में निम्नलिखित 3d संक्रमण धातु आयनों में से कौन-सा आयन रंगहीन (Colourless) होता है?',
+      questionEn: 'Which of the following 3d transition metal ions is colourless in aqueous solution (Atomic numbers: Sc=21, Ti=22, V=23, Cr=24)?',
+      optionsHi: [
+        { id: '1', text: 'Sc³⁺ (3d⁰)' },
+        { id: '2', text: 'Ti³⁺ (3d¹)' },
+        { id: '3', text: 'V³⁺ (3d²)' },
+        { id: '4', text: 'Cr³⁺ (3d³)' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Sc³⁺ (3d⁰)' },
+        { id: '2', text: 'Ti³⁺ (3d¹)' },
+        { id: '3', text: 'V³⁺ (3d²)' },
+        { id: '4', text: 'Cr³⁺ (3d³)' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'Sc³⁺ का इलेक्ट्रॉनिक विन्यास 3d⁰ होता है। अयुग्मित d-इलेक्ट्रॉन न होने से d-d संक्रमण नहीं होता और यह रंगहीन होता है।',
+        en: 'Sc³⁺ has a 3d⁰ configuration with no unpaired d-electrons; hence no d-d transition is possible and it is colourless.',
+      },
+    },
+    {
+      id: 310,
+      subjectTag: 'Chemistry',
+      chapter: 'Amines',
+      questionHi: 'गैसीय प्रावस्था (Gas phase) में एथिल ऐमीनों की क्षारीय प्रबलता (Basic strength) का सही घटता क्रम क्या है?',
+      questionEn: 'In the gaseous phase (absence of solvation effects), the correct decreasing order of basic strength of ethylamines is:',
+      optionsHi: [
+        { id: '1', text: '(C₂H₅)₃N > (C₂H₅)₂NH > C₂H₅NH₂ > NH₃' },
+        { id: '2', text: '(C₂H₅)₂NH > (C₂H₅)₃N > C₂H₅NH₂ > NH₃' },
+        { id: '3', text: 'C₂H₅NH₂ > (C₂H₅)₂NH > (C₂H₅)₃N > NH₃' },
+        { id: '4', text: 'NH₃ > C₂H₅NH₂ > (C₂H₅)₂NH > (C₂H₅)₃N' },
+      ],
+      optionsEn: [
+        { id: '1', text: '3° > 2° > 1° > NH₃' },
+        { id: '2', text: '2° > 3° > 1° > NH₃' },
+        { id: '3', text: '1° > 2° > 3° > NH₃' },
+        { id: '4', text: 'NH₃ > 1° > 2° > 3°' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'गैसीय अवस्था में विलायकन प्रभाव न होने से केवल +I प्रभाव काम करता है, अतः क्षारीयता का क्रम 3° > 2° > 1° > NH₃ होता है।',
+        en: 'In the gas phase, there is no solvation effect and basicity depends purely on the +I inductive effect of alkyl groups, giving 3° > 2° > 1° > NH₃.',
+      },
+    },
+  ];
+
+  const inferDetailedNeetSubject = (
+    q: {
+      subjectTag?: string;
+      chapter?: string;
+      questionHi?: string;
+      questionEn?: string;
+    },
+    origIdx: number,
+    totalQuestions: number,
+    testTitle = '',
+    testSubject = ''
+  ): 'Physics' | 'Chemistry' | 'Botany' | 'Zoology' => {
+    const ch = String(q.chapter || '').toLowerCase();
+    const explicit = String(q.subjectTag || '').toLowerCase();
+    const combinedHeader = `${explicit} ${ch}`;
+
+    // 1. Explicit chapter/section labels (most accurate)
+    if (/\bbotany\b|\bbot\b|वनस्पति/.test(combinedHeader)) return 'Botany';
+    if (/\bzoology\b|\bzoo\b|जंतु|प्राणी/.test(combinedHeader)) return 'Zoology';
+    if (/\bphysics\b|\bphys\b|\bphy\b|भौतिक/.test(combinedHeader)) return 'Physics';
+    if (/\bchemistry\b|\bchem\b|रसायन/.test(combinedHeader)) return 'Chemistry';
+
+    // 2. Standard 180-Q (or 170-200 Q) Full NEET Paper positional sections:
+    //    Q1-45 Physics, Q46-90 Chemistry, Q91-135 Botany, Q136-180+ Zoology
+    if (totalQuestions >= 170 && totalQuestions <= 205) {
+      if (origIdx < 45) return 'Physics';
+      if (origIdx < 90) return 'Chemistry';
+      if (origIdx < 135) return 'Botany';
+      return 'Zoology';
+    }
+
+    // 3. Dedicated 90-Q Biology papers (Q1-45 Botany, Q46-90 Zoology)
+    const metaHint = `${testTitle} ${testSubject}`.toLowerCase();
+    if (
+      totalQuestions >= 85 &&
+      totalQuestions <= 105 &&
+      (/\bbiology\b|\bbio\b|botany.*zoology/.test(metaHint) || /\bbiology\b|\bbio\b/.test(combinedHeader))
+    ) {
+      return origIdx < 45 ? 'Botany' : 'Zoology';
+    }
+
+    // 4. Question text keyword analysis
+    const text = `${combinedHeader} ${q.questionEn || ''} ${q.questionHi || ''}`.toLowerCase();
+    if (
+      /physics|mechanics|electrostat|magnetic|optic|lens|velocity|momentum|resistance|diode|carnot|wavelength|kinematic|gravitation|thermodynamic|भौतिक|वेग|प्रतिरोध|लेंस|चुंबक/.test(
+        text
+      )
+    ) {
+      return 'Physics';
+    }
+    if (
+      /chemistry|bonding|coordination|aldehyde|carbocation|molar|reaction|orbital|oxidation|entropy|organic|inorganic|solution|equilibrium|रसायन|अभिक्रिया|विलयन|आबंध|ऑक्सीकरण/.test(
+        text
+      )
+    ) {
+      return 'Chemistry';
+    }
+    if (
+      /zoology|human physiology|neural|endocrine|heart|nephron|hormone|reproduction in human|immunity|chordata|arthropoda|digestive|respiratory|जंतु|हृदय|हार्मोन|तंत्रिका/.test(
+        text
+      )
+    ) {
+      return 'Zoology';
+    }
+    if (
+      /botany|photosynthesis|plant|xylem|phloem|angiosperm|bryophyte|algae|fungi|stomata|chloroplast|flower|seed|वनस्पति|पादप|प्रकाश संश्लेषण/.test(
+        text
+      )
+    ) {
+      return 'Botany';
+    }
+
+    // 5. Fallback to test-level subject title (e.g., Sarvam Minor Physics/Chemistry/Botany/Zoology)
+    if (/\bbotany\b/.test(metaHint)) return 'Botany';
+    if (/\bzoology\b/.test(metaHint)) return 'Zoology';
+    if (/\bphysics\b|\bphy\b/.test(metaHint)) return 'Physics';
+    if (/\bchemistry\b|\bchem\b/.test(metaHint)) return 'Chemistry';
+
+    return origIdx % 2 === 0 ? 'Botany' : 'Zoology';
+  };
+
+  const inferQuestionSubjectTag = (q: {
+    subjectTag?: string;
+    chapter?: string;
+    questionHi?: string;
+    questionEn?: string;
+  }): 'Biology' | 'Physics' | 'Chemistry' => {
+    const detailed = inferDetailedNeetSubject(q, 0, 20);
+    if (detailed === 'Physics') return 'Physics';
+    if (detailed === 'Chemistry') return 'Chemistry';
+    return 'Biology';
+  };
+
+  const isPlayableBattleQuestion = (q: unknown): q is ServerBattleQuestion => {
+    if (!q || typeof q !== 'object') return false;
+    const obj = q as Record<string, unknown>;
+    const qEn = String(obj.questionEn || '').trim();
+    const qHi = String(obj.questionHi || '').trim();
+    if (!qEn && !qHi) return false;
+    if (qEn.includes('Refer to Question') || qHi.includes('PDF प्रश्न पत्र से')) return false;
+    const optsEn = Array.isArray(obj.optionsEn) ? obj.optionsEn : [];
+    const optsHi = Array.isArray(obj.optionsHi) ? obj.optionsHi : [];
+    if (optsEn.length < 4 && optsHi.length < 4) return false;
+    const firstOpt = String((optsEn[0] as { text?: string })?.text || '').trim();
+    if (/^Option \(1\)/i.test(firstOpt)) return false;
+    const ans = String(obj.correctAnswer || '').trim();
+    return ['1', '2', '3', '4'].includes(ans);
+  };
+
+  const pickRandomBattleQuestionsServer = (
+    subject: ServerBattleSubject,
+    count: 10 | 20,
+    clientSeedQuestions?: unknown[]
+  ): ServerBattleQuestion[] => {
+    const candidateMap = new Map<string, ServerBattleQuestion>();
+
+    const addCandidate = (rawQ: ServerBattleQuestion) => {
+      if (!isPlayableBattleQuestion(rawQ)) return;
+      const key = `${String(rawQ.questionEn || rawQ.questionHi)
+        .trim()
+        .toLowerCase()
+        .slice(0, 110)}`;
+      if (!key || candidateMap.has(key)) return;
+      candidateMap.set(key, {
+        ...rawQ,
+        subjectTag: inferQuestionSubjectTag(rawQ),
+      });
+    };
+
+    // 1. Add built-in NCERT NEET bank
+    for (const q of BUILTIN_BATTLE_QUESTION_BANK) {
+      addCandidate(q);
+    }
+
+    // 2. Add any client-provided seed questions
+    if (Array.isArray(clientSeedQuestions)) {
+      for (const raw of clientSeedQuestions) {
+        if (isPlayableBattleQuestion(raw)) {
+          addCandidate(raw);
+        }
+      }
+    }
+
+    // 3. Add any live extracted questions from server memory cache
+    for (const [, cachedList] of extractedQuestionsCache.entries()) {
+      if (Array.isArray(cachedList)) {
+        for (const raw of cachedList) {
+          if (isPlayableBattleQuestion(raw)) {
+            addCandidate(raw);
+          }
+        }
+      }
+    }
+
+    const allCandidates = Array.from(candidateMap.values());
+    const filtered =
+      subject === 'Full Syllabus'
+        ? allCandidates
+        : allCandidates.filter((q) => q.subjectTag === subject);
+
+    // If filtered pool has fewer than requested count, top up from remaining pool
+    const pool = [...filtered];
+    if (pool.length < count) {
+      for (const q of allCandidates) {
+        if (!pool.includes(q)) {
+          pool.push(q);
+        }
+      }
+    }
+
+    // Fisher-Yates shuffle
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+
+    return pool.slice(0, count).map((q, idx) => {
+      const optsHi = Array.isArray(q.optionsHi) && q.optionsHi.length === 4 ? q.optionsHi : q.optionsEn;
+      const optsEn = Array.isArray(q.optionsEn) && q.optionsEn.length === 4 ? q.optionsEn : q.optionsHi;
+      if (Array.isArray(optsHi) && optsHi.length === 4 && Array.isArray(optsEn) && optsEn.length === 4) {
+        const indices = [0, 1, 2, 3];
+        for (let i = indices.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const t = indices[i];
+          indices[i] = indices[j];
+          indices[j] = t;
+        }
+        const origCorrectIdx = Math.max(0, Math.min(3, (Number(q.correctAnswer) || 1) - 1));
+        const newCorrectPos = indices.indexOf(origCorrectIdx) + 1;
+        return {
+          ...q,
+          id: idx + 1,
+          optionsHi: indices.map((origIdx, newPos) => ({
+            id: String(newPos + 1),
+            text: optsHi[origIdx]?.text || '',
+          })),
+          optionsEn: indices.map((origIdx, newPos) => ({
+            id: String(newPos + 1),
+            text: optsEn[origIdx]?.text || '',
+          })),
+          correctAnswer: String(newCorrectPos),
+        };
+      }
+      return {
+        ...q,
+        id: idx + 1,
+      };
+    });
+  };
+
+  const loadBattleQuestionsFromWebsiteTest = async (
+    testId: string,
+    count: number,
+    options?: {
+      fullPaper?: boolean;
+      section?: string;
+      sections?: string[];
+      startQ?: number;
+      endQ?: number;
+      questionOrder?: 'sequential' | 'random';
+    }
+  ): Promise<{
+    questions: ServerBattleQuestion[];
+    testTitle: string;
+    subject: string;
+    totalPaperQuestions: number;
+    subjectCounts: {
+      Physics: number;
+      Chemistry: number;
+      Botany: number;
+      Zoology: number;
+    };
+  } | null> => {
+    const cleanInputId = String(testId || '').trim();
+    if (!cleanInputId) return null;
+    const rawId = cleanInputId.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    let storeMeta = (memoryStore.tests.find(
+      (t) => String(t.id) === rawId || String(t.id) === cleanInputId
+    ) || {}) as Record<string, unknown>;
+
+    // Cold-container fallback: fetch test metadata from Firestore if memoryStore hasn't loaded this test yet
+    if (!storeMeta.driveFileId && !storeMeta.title && fsDb) {
+      try {
+        const snap = await fsGetDoc(fsDoc(fsDb, 'tests', rawId));
+        if (snap.exists()) {
+          storeMeta = { ...(snap.data() as Record<string, unknown>), ...storeMeta };
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const testTitle = String(storeMeta.title || cleanInputId).trim();
+    const testSubject = String(storeMeta.subject || storeMeta.folderName || 'NEET Test').trim();
+
+    let extractedQs: Record<string, unknown>[] = [];
+    if (extractedQuestionsCache.has(rawId)) {
+      extractedQs = extractedQuestionsCache.get(rawId)!;
+    } else {
+      const buf = await resolveTestBufferForServe(rawId);
+      if (buf) {
+        try {
+          const parsed = JSON.parse(buf.toString('utf-8')) as {
+            meta?: Record<string, unknown>;
+            questions?: Record<string, unknown>[];
+            rawHtml?: string;
+          };
+          extractedQs = await resolveQuestionsForServe(rawId, parsed);
+        } catch {
+          extractedQs = [];
+        }
+      }
+
+      if (extractedQs.length === 0) {
+        const driveFileId =
+          typeof storeMeta.driveFileId === 'string' ? storeMeta.driveFileId.trim() : '';
+        if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
+          try {
+            const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId);
+            if (driveBuf && driveBuf.byteLength > 100) {
+              const driveHtml = driveBuf.toString('utf-8');
+              extractedQs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
+              if (extractedQs.length > 0) {
+                if (extractedQuestionsCache.size >= 16) {
+                  const oldestKey = extractedQuestionsCache.keys().next().value;
+                  if (oldestKey) extractedQuestionsCache.delete(oldestKey);
+                }
+                extractedQuestionsCache.set(rawId, extractedQs);
+              }
+            }
+          } catch {
+            extractedQs = [];
+          }
+        }
+      }
+    }
+
+    if (!Array.isArray(extractedQs) || extractedQs.length === 0) {
+      return null;
+    }
+
+    const defaultOptsHi = [
+      { id: '1', text: 'विकल्प (1)' },
+      { id: '2', text: 'विकल्प (2)' },
+      { id: '3', text: 'विकल्प (3)' },
+      { id: '4', text: 'विकल्प (4)' },
+    ];
+    const defaultOptsEn = [
+      { id: '1', text: 'Option (1)' },
+      { id: '2', text: 'Option (2)' },
+      { id: '3', text: 'Option (3)' },
+      { id: '4', text: 'Option (4)' },
+    ];
+
+    const mappedPool: ServerBattleQuestion[] = [];
+    for (let origIdx = 0; origIdx < extractedQs.length; origIdx++) {
+      const q = (extractedQs[origIdx] || {}) as Record<string, unknown>;
+      const ans = mapAnswerValueServer(q.correctAnswer ?? q.answer ?? q.ans ?? '1');
+      if (!['1', '2', '3', '4'].includes(ans)) continue;
+
+      const imgs = Array.isArray(q.imageUrls) ? (q.imageUrls as unknown[]) : [];
+      const rawHiImg =
+        ensureImageDataUrlServer(q.imageHi) ||
+        ensureImageDataUrlServer(imgs[0]) ||
+        ensureImageDataUrlServer(q.imageUrl);
+      const rawEnImg =
+        ensureImageDataUrlServer(q.imageEn) ||
+        ensureImageDataUrlServer(imgs[1]) ||
+        rawHiImg;
+
+      const baseHiUrl = rawHiImg
+        ? rawHiImg.startsWith('data:image/')
+          ? `/api/store/test/${encodeURIComponent(rawId)}/qimg/${origIdx}/hi`
+          : rawHiImg
+        : undefined;
+      const baseEnUrl = rawEnImg
+        ? rawEnImg.startsWith('data:image/')
+          ? rawEnImg === rawHiImg && baseHiUrl
+            ? baseHiUrl
+            : `/api/store/test/${encodeURIComponent(rawId)}/qimg/${origIdx}/en`
+          : rawEnImg
+        : undefined;
+
+      // Cross-fill imageHi / imageEn so switching Hindi / English NEVER hides a single-language diagram!
+      const hiUrl = baseHiUrl || baseEnUrl;
+      const enUrl = baseEnUrl || baseHiUrl;
+
+      const hasAnyImg = Boolean(hiUrl || enUrl || q.hasImage);
+      const rawQHi = cleanQuestionText(q.questionHi, hasAnyImg, String(q.chapter || ''));
+      const rawQEn = cleanQuestionText(q.questionEn, hasAnyImg, String(q.chapter || ''));
+
+      const qHi = rawQHi && !rawQHi.startsWith('data:image/') ? rawQHi : '';
+      const qEn = rawQEn && !rawQEn.startsWith('data:image/') ? rawQEn : '';
+
+      if (!hasAnyImg && !qHi && !qEn) continue;
+      if (!hasAnyImg && (qEn.includes('Refer to Question') || qHi.includes('PDF प्रश्न पत्र से'))) {
+        continue;
+      }
+
+      const rawOptsHi = Array.isArray(q.optionsHi) ? (q.optionsHi as { id?: string; text?: string }[]) : [];
+      const rawOptsEn = Array.isArray(q.optionsEn) ? (q.optionsEn as { id?: string; text?: string }[]) : [];
+
+      const optsHi =
+        rawOptsHi.length === 4
+          ? rawOptsHi.map((o, i) => ({ id: String(i + 1), text: String(o?.text || `विकल्प (${i + 1})`) }))
+          : defaultOptsHi;
+      const optsEn =
+        rawOptsEn.length === 4
+          ? rawOptsEn.map((o, i) => ({ id: String(i + 1), text: String(o?.text || `Option (${i + 1})`) }))
+          : defaultOptsEn;
+
+      const expObj =
+        q.explanation && typeof q.explanation === 'object'
+          ? (q.explanation as Record<string, unknown>)
+          : null;
+
+      const detailedSub = inferDetailedNeetSubject(
+        {
+          chapter: String(q.chapter || ''),
+          questionEn: qEn,
+          questionHi: qHi,
+        },
+        origIdx,
+        extractedQs.length,
+        testTitle,
+        testSubject
+      );
+
+      const rawChapLabel = String(q.chapter || '').trim();
+      const chapterDisplay =
+        rawChapLabel && rawChapLabel.toLowerCase() !== testTitle.toLowerCase()
+          ? rawChapLabel.toLowerCase().includes(detailedSub.toLowerCase())
+            ? `${rawChapLabel} • Q${origIdx + 1}`
+            : `${detailedSub} — ${rawChapLabel} • Q${origIdx + 1}`
+          : `${detailedSub} • Q${origIdx + 1}`;
+
+      mappedPool.push({
+        id: origIdx + 1,
+        originalQNum: origIdx + 1,
+        subjectTag: detailedSub,
+        chapter: chapterDisplay,
+        questionHi: qHi,
+        questionEn: qEn,
+        optionsHi: optsHi,
+        optionsEn: optsEn,
+        correctAnswer: ans,
+        alsoCorrect: q.alsoCorrect ? String(q.alsoCorrect) : undefined,
+        hasImage: hasAnyImg,
+        imageUrl: enUrl || hiUrl || null,
+        imageHi: hiUrl,
+        imageEn: enUrl,
+        explanation: expObj
+          ? {
+              hi:
+                typeof expObj.hi === 'string' && !expObj.hi.startsWith('data:image/') && expObj.hi.length < 2000
+                  ? expObj.hi
+                  : '',
+              en:
+                typeof expObj.en === 'string' && !expObj.en.startsWith('data:image/') && expObj.en.length < 2000
+                  ? expObj.en
+                  : '',
+            }
+          : undefined,
+      });
+    }
+
+    if (mappedPool.length === 0) return null;
+
+    const subjectCounts = { Physics: 0, Chemistry: 0, Botany: 0, Zoology: 0 };
+    for (const q of mappedPool) {
+      if (q.subjectTag === 'Physics') subjectCounts.Physics++;
+      else if (q.subjectTag === 'Chemistry') subjectCounts.Chemistry++;
+      else if (q.subjectTag === 'Botany') subjectCounts.Botany++;
+      else if (q.subjectTag === 'Zoology') subjectCounts.Zoology++;
+    }
+
+    // Step A: Optional exact question range filter (From Q# -> To Q#)
+    let workingPool = mappedPool;
+    const reqStart = Number(options?.startQ);
+    const reqEnd = Number(options?.endQ);
+    if (
+      !Number.isNaN(reqStart) &&
+      !Number.isNaN(reqEnd) &&
+      reqStart >= 1 &&
+      reqEnd >= reqStart
+    ) {
+      const rangeFiltered = workingPool.filter((q) => {
+        const qn = q.originalQNum || q.id;
+        return qn >= reqStart && qn <= reqEnd;
+      });
+      if (rangeFiltered.length > 0) {
+        workingPool = rangeFiltered;
+      }
+    }
+
+    // Step B: Multi-subject section filter (Physics / Chemistry / Botany / Zoology / Biology)
+    const rawSections: string[] = Array.isArray(options?.sections) && options.sections.length > 0
+      ? options.sections.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+      : options?.section && String(options.section).trim().toLowerCase() !== 'all'
+        ? [String(options.section).trim().toLowerCase()]
+        : [];
+
+    const activeSections = rawSections.filter((s) => s !== 'all');
+    if (activeSections.length > 0) {
+      const sectionFiltered = workingPool.filter((q) => {
+        const tag = String(q.subjectTag || '').toLowerCase();
+        const ch = String(q.chapter || '').toLowerCase();
+        return activeSections.some((sec) => {
+          if (sec === 'physics' || sec === 'physical') return tag === 'physics' || ch.includes('phys');
+          if (sec === 'chemistry') return tag === 'chemistry' || ch.includes('chem');
+          if (sec === 'botany') return tag === 'botany' || ch.includes('botany');
+          if (sec === 'zoology') return tag === 'zoology' || ch.includes('zoology');
+          if (sec === 'biology') return tag === 'botany' || tag === 'zoology' || tag === 'biology' || ch.includes('bio') || ch.includes('bot') || ch.includes('zoo');
+          return tag === sec || ch.includes(sec);
+        });
+      });
+      if (sectionFiltered.length > 0) {
+        workingPool = sectionFiltered;
+      }
+    }
+
+    const wantFullPaper = Boolean(options?.fullPaper) || count >= workingPool.length;
+    const wantOrder = options?.questionOrder || 'sequential';
+
+    const orderedPool = [...workingPool];
+    if (wantOrder === 'random') {
+      for (let i = orderedPool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = orderedPool[i];
+        orderedPool[i] = orderedPool[j];
+        orderedPool[j] = tmp;
+      }
+    }
+
+    const sliceCount = wantFullPaper ? orderedPool.length : Math.min(orderedPool.length, Math.max(1, count));
+    const picked = orderedPool.slice(0, sliceCount).map((q, idx) => ({
+      ...q,
+      id: idx + 1,
+    }));
+
+    return {
+      questions: picked,
+      testTitle,
+      subject: testSubject,
+      totalPaperQuestions: mappedPool.length,
+      subjectCounts,
+    };
+  };
+
+  const SUDDEN_DEATH_ASSERTION_REASON_BANK: ServerBattleQuestion[] = [
+    {
+      id: 901,
+      subjectTag: 'Biology',
+      chapter: 'Sudden Death • NCERT Assertion-Reason (Human Physiology)',
+      questionHi:
+        'अभिकथन (A): सक्रिय ऊतकों (Active tissues) में ऑक्सीहीमोग्लोबिन से ऑक्सीजन का वियोजन तेजी से होता है।\nकारण (R): सक्रिय ऊतकों में उच्च pCO₂, उच्च H⁺ सांद्रता तथा उच्च तापमान होता है जो वियोजन वक्र को दाईं ओर मोड़ देता है।',
+      questionEn:
+        'Assertion (A): Dissociation of oxygen from oxyhaemoglobin occurs rapidly in metabolically active tissues.\nReason (R): High pCO₂, high H⁺ concentration, and elevated temperature in active tissues shift the oxygen dissociation curve to the right.',
+      optionsHi: [
+        { id: '1', text: '(A) और (R) दोनों सत्य हैं तथा (R), (A) की सही व्याख्या है।' },
+        { id: '2', text: '(A) और (R) दोनों सत्य हैं परंतु (R), (A) की सही व्याख्या नहीं है।' },
+        { id: '3', text: '(A) सत्य है परंतु (R) असत्य है।' },
+        { id: '4', text: '(A) असत्य है परंतु (R) सत्य है।' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Both (A) and (R) are true and (R) is the correct explanation of (A).' },
+        { id: '2', text: 'Both (A) and (R) are true but (R) is NOT the correct explanation of (A).' },
+        { id: '3', text: '(A) is true but (R) is false.' },
+        { id: '4', text: '(A) is false but (R) is true.' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'बोहर प्रभाव (Bohr Effect) के अनुसार ऊतकों में उच्च pCO₂ और H⁺ सांद्रता ऑक्सीहीमोग्लोबिन से O₂ मुक्त करने को प्रेरित करती है। अतः (A) और (R) दोनों सत्य हैं और (R) सही व्याख्या है।',
+        en: 'According to the Bohr Effect, high pCO₂, high H⁺, and high temperature in active tissues lower haemoglobin affinity for O₂, shifting the curve right.',
+      },
+    },
+    {
+      id: 902,
+      subjectTag: 'Biology',
+      chapter: 'Sudden Death • NCERT Assertion-Reason (Molecular Biology)',
+      questionHi:
+        'अभिकथन (A): डीएनए प्रतिकृति (DNA Replication) में एक रज्जुक पर सतत और दूसरे पर असतत संश्लेषण होता है।\nकारण (R): डीएनए-निर्भर डीएनए पॉलिमरेज़ बहुलकन को केवल एक दिशा (5\' → 3\') में ही उत्प्रेरित कर सकता है।',
+      questionEn:
+        'Assertion (A): During DNA replication, synthesis is continuous on one strand and discontinuous on the other strand.\nReason (R): DNA-dependent DNA polymerase catalyses polymerisation only in one direction, that is 5\' → 3\'.',
+      optionsHi: [
+        { id: '1', text: '(A) और (R) दोनों सत्य हैं तथा (R), (A) की सही व्याख्या है।' },
+        { id: '2', text: '(A) और (R) दोनों सत्य हैं परंतु (R), (A) की सही व्याख्या नहीं है।' },
+        { id: '3', text: '(A) सत्य है परंतु (R) असत्य है।' },
+        { id: '4', text: '(A) असत्य है परंतु (R) सत्य है।' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Both (A) and (R) are true and (R) is the correct explanation of (A).' },
+        { id: '2', text: 'Both (A) and (R) are true but (R) is NOT the correct explanation of (A).' },
+        { id: '3', text: '(A) is true but (R) is false.' },
+        { id: '4', text: '(A) is false but (R) is true.' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'चूँकि DNA पॉलिमरेज़ केवल 5\' → 3\' दिशा में ही नया रज्जुक बना सकता है, इसलिए 3\' → 5\' टेम्पलेट पर सतत और 5\' → 3\' टेम्पलेट पर असतत प्रतिकृति होती है।',
+        en: 'Because DNA polymerase can polymerise nucleotides only in the 5\' → 3\' direction, the 5\' → 3\' template strand must be replicated discontinuously.',
+      },
+    },
+    {
+      id: 903,
+      subjectTag: 'Chemistry',
+      chapter: 'Sudden Death • NCERT Assertion-Reason (Coordination Chemistry)',
+      questionHi:
+        'अभिकथन (A): [Ni(CO)₄] चतुष्फलकीय और प्रतिचुंबकीय है जबकि [Ni(CN)₄]²⁻ वर्ग समतलीय और प्रतिचुंबकीय है।\nकारण (R): [Ni(CO)₄] में Ni शून्य (0) ऑक्सीकरण अवस्था में sp³ संकरित है, जबकि [Ni(CN)₄]²⁻ में Ni²⁺ dsp² संकरित है।',
+      questionEn:
+        'Assertion (A): [Ni(CO)₄] is tetrahedral and diamagnetic whereas [Ni(CN)₄]²⁻ is square planar and diamagnetic.\nReason (R): In [Ni(CO)₄], Ni(0) undergoes sp³ hybridisation, whereas in [Ni(CN)₄]²⁻, Ni(II) undergoes dsp² hybridisation.',
+      optionsHi: [
+        { id: '1', text: '(A) और (R) दोनों सत्य हैं तथा (R), (A) की सही व्याख्या है।' },
+        { id: '2', text: '(A) और (R) दोनों सत्य हैं परंतु (R), (A) की सही व्याख्या नहीं है।' },
+        { id: '3', text: '(A) सत्य है परंतु (R) असत्य है।' },
+        { id: '4', text: '(A) असत्य है परंतु (R) सत्य है।' },
+      ],
+      optionsEn: [
+        { id: '1', text: 'Both (A) and (R) are true and (R) is the correct explanation of (A).' },
+        { id: '2', text: 'Both (A) and (R) are true but (R) is NOT the correct explanation of (A).' },
+        { id: '3', text: '(A) is true but (R) is false.' },
+        { id: '4', text: '(A) is false but (R) is true.' },
+      ],
+      correctAnswer: '1',
+      explanation: {
+        hi: 'प्रबल लिगेंड CO की उपस्थिति में Ni(0) का विन्यास 3d¹⁰ 4s⁰ हो जाता है (sp³ संकरण), जबकि प्रबल लिगेंड CN⁻ के साथ Ni²⁺ (3d⁸) में dsp² संकरण होता है।',
+        en: 'Strong-field CO pushes 4s electrons into 3d in Ni(0) leading to sp³ tetrahedral geometry, while CN⁻ pairs 3d⁸ electrons in Ni(II) giving dsp² square planar geometry.',
+      },
+    },
+  ];
+
+  const pickSuddenDeathQuestion = (): ServerBattleQuestion => {
+    const q =
+      SUDDEN_DEATH_ASSERTION_REASON_BANK[
+        Math.floor(Math.random() * SUDDEN_DEATH_ASSERTION_REASON_BANK.length)
+      ];
+    return { ...q, id: 999 };
+  };
+
+  const syncBattleRoomToFirestore = async (room: ServerBattleRoom): Promise<void> => {
+    if (!fsDb || !/^[0-9]{6}$/.test(room.roomCode)) return;
+    try {
+      const now = Date.now();
+      room.updatedAt = Math.max(now, (room.updatedAt || 0) + 1);
+      const payloadJson = JSON.stringify(room);
+      if (payloadJson.length > 940000) return;
+      const docData: Record<string, unknown> = {
+        roomCode: room.roomCode,
+        status: room.status,
+        hostId: String(room.hostId || 'host').slice(0, 128),
+        createdAt: Number(room.createdAt || now),
+        updatedAt: room.updatedAt,
+        payloadJson,
+      };
+      if (room.testId) {
+        docData.testId = String(room.testId).slice(0, 128);
+      }
+      await fsSetDoc(fsDoc(fsDb, 'battle_rooms', room.roomCode), docData);
+    } catch (err) {
+      console.error('Firestore battle room sync error:', err);
+    }
+  };
+
+  const pushRoomToLocalStreams = (roomCode: string, room: ServerBattleRoom) => {
+    const streams = battleRoomStreams.get(roomCode);
+    if (!streams || streams.size === 0) return;
+    const payload = `event: battle_update\ndata: ${JSON.stringify(room)}\n\n`;
+    for (const clientRes of streams) {
+      try {
+        clientRes.write(payload);
+      } catch {
+        streams.delete(clientRes);
+      }
+    }
+  };
+
+  const ensureBattleRoomFirestoreListener = (roomCode: string) => {
+    if (!fsDb || battleRoomFsUnsubs.has(roomCode) || !/^[0-9]{6}$/.test(roomCode)) return;
+    try {
+      const unsub = fsOnSnapshot(
+        fsDoc(fsDb, 'battle_rooms', roomCode),
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data() as { updatedAt?: number; payloadJson?: string };
+          if (!d?.payloadJson) return;
+          const local = battleRooms.get(roomCode);
+          if (local && (local.updatedAt || 0) >= Number(d.updatedAt || 0)) return;
+          try {
+            const remoteRoom = JSON.parse(d.payloadJson) as ServerBattleRoom;
+            if (!remoteRoom || remoteRoom.roomCode !== roomCode) return;
+            remoteRoom.updatedAt = Number(d.updatedAt || remoteRoom.updatedAt || Date.now());
+            battleRooms.set(roomCode, remoteRoom);
+            pushRoomToLocalStreams(roomCode, remoteRoom);
+          } catch {
+            // ignore malformed remote payload
+          }
+        },
+        () => {
+          // ignore transient snapshot error
+        }
+      );
+      battleRoomFsUnsubs.set(roomCode, unsub);
+    } catch {
+      // ignore
+    }
+  };
+
+  const cleanupBattleRoomFirestoreListenerIfIdle = (roomCode: string) => {
+    const streams = battleRoomStreams.get(roomCode);
+    if (streams && streams.size > 0) return;
+    const unsub = battleRoomFsUnsubs.get(roomCode);
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+      battleRoomFsUnsubs.delete(roomCode);
+    }
+  };
+
+  const getOrLoadBattleRoom = async (
+    roomCode: string,
+    preferLatestFromCloud = false
+  ): Promise<ServerBattleRoom | null> => {
+    const clean = String(roomCode || '').trim().replace(/\D/g, '');
+    if (!/^[0-9]{6}$/.test(clean)) return null;
+    const local = battleRooms.get(clean) || null;
+    if (local && !preferLatestFromCloud) return local;
+    if (!fsDb) return local;
+    try {
+      const snap = await fsGetDoc(fsDoc(fsDb, 'battle_rooms', clean));
+      if (!snap.exists()) return local;
+      const d = snap.data() as { updatedAt?: number; payloadJson?: string };
+      if (!d?.payloadJson) return local;
+      const remoteUpdated = Number(d.updatedAt || 0);
+      if (local && (local.updatedAt || 0) >= remoteUpdated) return local;
+      const parsed = JSON.parse(d.payloadJson) as ServerBattleRoom;
+      if (parsed && parsed.roomCode === clean) {
+        parsed.updatedAt = remoteUpdated || parsed.updatedAt || Date.now();
+        battleRooms.set(clean, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore cloud lookup error
+    }
+    return local;
+  };
+
+  const broadcastBattleRoom = (roomCode: string, skipCloudSync = false) => {
+    const room = battleRooms.get(roomCode);
+    persistBattleRoomsToDisk();
+    if (!room) return;
+    if (!skipCloudSync) {
+      void syncBattleRoomToFirestore(room);
+    }
+    pushRoomToLocalStreams(roomCode, room);
+  };
+
+  const finalizeSuddenDeathOrTie = (room: ServerBattleRoom) => {
+    const ids = room.playerOrder.filter((pid) => Boolean(room.players[pid]));
+    if (ids.length < 2) {
+      room.winnerId = ids[0] || null;
+      room.winReason = 'score';
+      room.status = 'finished';
+      room.finishedAt = Date.now();
+      return;
+    }
+    const p1 = room.players[ids[0]];
+    const p2 = room.players[ids[1]];
+    const sd1 = room.suddenDeathAttempts?.[p1.playerId];
+    const sd2 = room.suddenDeathAttempts?.[p2.playerId];
+
+    if (sd1?.isCorrect && !sd2?.isCorrect) {
+      p1.score += 4;
+      room.winnerId = p1.playerId;
+      room.winReason = 'sudden_death';
+    } else if (sd2?.isCorrect && !sd1?.isCorrect) {
+      p2.score += 4;
+      room.winnerId = p2.playerId;
+      room.winReason = 'sudden_death';
+    } else if (sd1?.isCorrect && sd2?.isCorrect) {
+      if (sd1.timeMs <= sd2.timeMs) {
+        p1.score += 4;
+        room.winnerId = p1.playerId;
+      } else {
+        p2.score += 4;
+        room.winnerId = p2.playerId;
+      }
+      room.winReason = 'sudden_death';
+    } else {
+      // Fallback to speed tie-breaker
+      const t1 = p1.timeTakenSeconds > 0 ? p1.timeTakenSeconds : room.durationSeconds;
+      const t2 = p2.timeTakenSeconds > 0 ? p2.timeTakenSeconds : room.durationSeconds;
+      if (t1 < t2) {
+        room.winnerId = p1.playerId;
+        room.winReason = 'speed_tiebreaker';
+      } else if (t2 < t1) {
+        room.winnerId = p2.playerId;
+        room.winReason = 'speed_tiebreaker';
+      } else {
+        room.winnerId = 'tie';
+        room.winReason = 'tie';
+      }
+    }
+    room.status = 'finished';
+    room.finishedAt = Date.now();
+  };
+
+  const computeBattleWinnerOrSuddenDeath = (room: ServerBattleRoom) => {
+    const ids = room.playerOrder.filter((pid) => Boolean(room.players[pid]));
+    if (ids.length === 0) return;
+    if (ids.length === 1) {
+      room.winnerId = ids[0];
+      room.winReason = 'score';
+      room.status = 'finished';
+      room.finishedAt = Date.now();
+      return;
+    }
+    const p1 = room.players[ids[0]];
+    const p2 = room.players[ids[1]];
+    if (p1.score > p2.score) {
+      room.winnerId = p1.playerId;
+      room.winReason = 'score';
+      room.status = 'finished';
+      room.finishedAt = Date.now();
+    } else if (p2.score > p1.score) {
+      room.winnerId = p2.playerId;
+      room.winReason = 'score';
+      room.status = 'finished';
+      room.finishedAt = Date.now();
+    } else {
+      // Scores are tied! Trigger 30-Second 1-Question Sudden Death Round!
+      if (!room.suddenDeathQuestion) {
+        const now = Date.now();
+        room.status = 'sudden_death';
+        room.suddenDeathQuestion = pickSuddenDeathQuestion();
+        room.suddenDeathStartedAt = now;
+        room.suddenDeathDurationSeconds = 30;
+        room.suddenDeathAttempts = {};
+
+        // If Player 2 is a Ghost Opponent, simulate their Sudden Death response after 12-19s
+        if (p2.isGhost) {
+          const ghostDelayMs = 12000 + Math.floor(Math.random() * 7000);
+          setTimeout(() => {
+            const current = battleRooms.get(room.roomCode);
+            if (!current || current.status !== 'sudden_death') return;
+            if (!current.suddenDeathAttempts) current.suddenDeathAttempts = {};
+            if (!current.suddenDeathAttempts[p2.playerId]) {
+              const ghostRight = Math.random() < 0.65;
+              const rightAns = String(current.suddenDeathQuestion?.correctAnswer || '1');
+              const wrongAns = ['1', '2', '3', '4'].find((o) => o !== rightAns) || '2';
+              current.suddenDeathAttempts[p2.playerId] = {
+                playerId: p2.playerId,
+                optionId: ghostRight ? rightAns : wrongAns,
+                isCorrect: ghostRight,
+                timeMs: ghostDelayMs,
+                answeredAt: Date.now(),
+              };
+              const allAnswered = current.playerOrder.every((pid) =>
+                Boolean(current.suddenDeathAttempts?.[pid])
+              );
+              if (allAnswered) {
+                finalizeSuddenDeathOrTie(current);
+              }
+              broadcastBattleRoom(current.roomCode);
+            }
+          }, ghostDelayMs);
+        }
+
+        // Auto-finalize Sudden Death after 31 seconds
+        setTimeout(() => {
+          const current = battleRooms.get(room.roomCode);
+          if (current && current.status === 'sudden_death') {
+            finalizeSuddenDeathOrTie(current);
+            broadcastBattleRoom(current.roomCode);
+          }
+        }, 31000);
+      } else {
+        finalizeSuddenDeathOrTie(room);
+      }
+    }
+  };
+
+  const reconcileBattleRoomState = (room: ServerBattleRoom): boolean => {
+    const now = Date.now();
+    let changed = false;
+
+    if (room.status === 'countdown' && room.battleStartedAt && now >= room.battleStartedAt) {
+      room.status = 'active';
+      changed = true;
+    }
+
+    if (room.status === 'active' && room.battleStartedAt) {
+      const elapsedSeconds = Math.floor((now - room.battleStartedAt) / 1000);
+      const allFinished =
+        room.playerOrder.length >= 2 &&
+        room.playerOrder.every((pid) => room.players[pid]?.finished);
+
+      if (allFinished || elapsedSeconds >= room.durationSeconds + 2) {
+        for (const pid of room.playerOrder) {
+          const p = room.players[pid];
+          if (p && !p.finished) {
+            p.finished = true;
+            p.finishedAt = now;
+            p.timeTakenSeconds = room.durationSeconds;
+            p.statusText = 'Submitted 🏁';
+          }
+        }
+        computeBattleWinnerOrSuddenDeath(room);
+        changed = true;
+      }
+    }
+
+    if (
+      room.status === 'sudden_death' &&
+      room.suddenDeathStartedAt &&
+      now >= room.suddenDeathStartedAt + (room.suddenDeathDurationSeconds || 30) * 1000 + 1000
+    ) {
+      finalizeSuddenDeathOrTie(room);
+      changed = true;
+    }
+
+    return changed;
+  };
+
+  const scorePlayerAnswers = (
+    room: ServerBattleRoom,
+    player: ServerBattlePlayer,
+    answers: Record<number, string>,
+    currentQuestionIdx?: number,
+    timeTakenSeconds?: number,
+    questionTimes?: Record<number, number>,
+    lastAnsweredQIdx?: number
+  ) => {
+    let correct = 0;
+    let wrong = 0;
+    let unattempted = 0;
+    let runningStreak = 0;
+    let bestStreak = player.bestStreak || 0;
+
+    for (const q of room.questions) {
+      const chosen = String(answers[q.id] || '').trim();
+      if (!chosen) {
+        unattempted++;
+      } else if (
+        chosen === String(q.correctAnswer).trim() ||
+        (q.alsoCorrect && chosen === String(q.alsoCorrect).trim())
+      ) {
+        correct++;
+        runningStreak++;
+        if (runningStreak > bestStreak) bestStreak = runningStreak;
+      } else {
+        wrong++;
+        runningStreak = 0;
+      }
+    }
+
+    const answered = correct + wrong;
+    const penalty = player.penaltyMarks || 0;
+    // NEET Marking Scheme: +4 for Correct, -1 for Wrong, 0 for Skipped minus Anti-Cheat penalty
+    const score = correct * 4 - wrong * 1 - penalty;
+    const accuracy = answered > 0 ? Math.round((correct / answered) * 1000) / 10 : 0;
+
+    player.answers = answers;
+    player.answeredCount = answered;
+    player.correctCount = correct;
+    player.wrongCount = wrong;
+    player.unattemptedCount = unattempted;
+    player.score = score;
+    player.accuracy = accuracy;
+    player.currentStreak = runningStreak;
+    player.bestStreak = bestStreak;
+    if (questionTimes && typeof questionTimes === 'object') {
+      player.questionTimes = questionTimes;
+    }
+    if (typeof currentQuestionIdx === 'number' && currentQuestionIdx >= 0) {
+      player.currentQuestionIdx = currentQuestionIdx;
+    }
+
+    // Fog of War Status Pill Text (Never exposes the chosen option!)
+    const qNumDisplay = (player.currentQuestionIdx ?? 0) + 1;
+    if (runningStreak >= 3) {
+      player.statusText = `${runningStreak}x Streak 🔥 (Q${qNumDisplay})`;
+    } else if (typeof lastAnsweredQIdx === 'number' && lastAnsweredQIdx >= 0) {
+      player.statusText = `Q${lastAnsweredQIdx + 1}: Answered ✅`;
+    } else {
+      player.statusText = `Q${qNumDisplay}: Thinking... 🤔`;
+    }
+
+    if (typeof timeTakenSeconds === 'number' && timeTakenSeconds >= 0) {
+      player.timeTakenSeconds = Math.min(room.durationSeconds, Math.max(1, Math.round(timeTakenSeconds)));
+    } else if (room.battleStartedAt) {
+      const liveElapsed = Math.max(1, Math.floor((Date.now() - room.battleStartedAt) / 1000));
+      player.timeTakenSeconds = Math.min(room.durationSeconds, liveElapsed);
+    }
+  };
+
+  // Ghost Opponent Live Playback Engine (Simulates a real past student's attempt in real time!)
+  const startGhostOpponentPlayback = (roomCode: string, ghostPlayerId: string, ghostAccuracyTarget = 0.72) => {
+    let qPointer = 0;
+    const ghostAnswers: Record<number, string> = {};
+    const ghostQuestionTimes: Record<number, number> = {};
+
+    const stepGhost = () => {
+      const room = battleRooms.get(roomCode);
+      if (!room || room.status === 'finished' || room.status === 'sudden_death') return;
+      const ghost = room.players[ghostPlayerId];
+      if (!ghost || ghost.finished) return;
+
+      if (room.status === 'countdown') {
+        setTimeout(stepGhost, 1500);
+        return;
+      }
+
+      if (qPointer >= room.questions.length) {
+        ghost.finished = true;
+        ghost.finishedAt = Date.now();
+        ghost.statusText = 'Submitted 🏁';
+        reconcileBattleRoomState(room);
+        broadcastBattleRoom(roomCode);
+        return;
+      }
+
+      const currentQ = room.questions[qPointer];
+      ghost.currentQuestionIdx = qPointer;
+      ghost.statusText = `Q${qPointer + 1}: Thinking... 🤔`;
+      broadcastBattleRoom(roomCode);
+
+      const thinkSecs = 6 + Math.floor(Math.random() * 11); // 6s to 16s per question
+      setTimeout(() => {
+        const activeRoom = battleRooms.get(roomCode);
+        if (!activeRoom || activeRoom.status !== 'active') return;
+        const activeGhost = activeRoom.players[ghostPlayerId];
+        if (!activeGhost || activeGhost.finished) return;
+
+        // 88% attempt rate, target accuracy from past student attempt
+        const shouldAttempt = Math.random() < 0.88;
+        if (shouldAttempt && currentQ) {
+          const isRight = Math.random() < ghostAccuracyTarget;
+          const rightOpt = String(currentQ.correctAnswer || '1');
+          const wrongOpts = ['1', '2', '3', '4'].filter((o) => o !== rightOpt);
+          const pickedOpt = isRight
+            ? rightOpt
+            : wrongOpts[Math.floor(Math.random() * wrongOpts.length)] || '2';
+          ghostAnswers[currentQ.id] = pickedOpt;
+        }
+        if (currentQ) {
+          ghostQuestionTimes[currentQ.id] = thinkSecs;
+        }
+
+        const elapsed = activeRoom.battleStartedAt
+          ? Math.max(1, Math.floor((Date.now() - activeRoom.battleStartedAt) / 1000))
+          : (qPointer + 1) * thinkSecs;
+
+        scorePlayerAnswers(
+          activeRoom,
+          activeGhost,
+          { ...ghostAnswers },
+          Math.min(activeRoom.questions.length - 1, qPointer + 1),
+          elapsed,
+          { ...ghostQuestionTimes },
+          qPointer
+        );
+
+        qPointer++;
+        if (qPointer >= activeRoom.questions.length) {
+          activeGhost.finished = true;
+          activeGhost.finishedAt = Date.now();
+          activeGhost.statusText = 'Submitted 🏁';
+          reconcileBattleRoomState(activeRoom);
+        }
+        broadcastBattleRoom(roomCode);
+
+        if (!activeGhost.finished) {
+          setTimeout(stepGhost, 1800);
+        }
+      }, thinkSecs * 1000);
+    };
+
+    setTimeout(stepGhost, 5600);
+  };
+
+  // Cleanup expired battle rooms older than 6 hours
+  setInterval(() => {
+    const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+    for (const [code, room] of battleRooms.entries()) {
+      if (room.createdAt < cutoff) {
+        battleRooms.delete(code);
+        battleRoomStreams.delete(code);
+      }
+    }
+    persistBattleRoomsToDisk();
+  }, 15 * 60 * 1000);
+
+  // Probe whether AI Studio Shared URL (ais-pre-*) is live so invite links NEVER point to a dead 404 page
+  let cachedShareProbe: { checkedAt: number; aisPreOrigin: string; aisPreLive: boolean } | null = null;
+  app.get('/api/battle/share-config', async (_req, res) => {
+    try {
+      const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const aisPreOrigin = appUrl.includes('://ais-dev-')
+        ? appUrl.replace('://ais-dev-', '://ais-pre-')
+        : appUrl || '';
+
+      if (
+        cachedShareProbe &&
+        cachedShareProbe.aisPreOrigin === aisPreOrigin &&
+        Date.now() - cachedShareProbe.checkedAt < 120_000
+      ) {
+        res.json({
+          ok: true,
+          currentAppOrigin: appUrl,
+          aisPreOrigin: cachedShareProbe.aisPreOrigin,
+          aisPreLive: cachedShareProbe.aisPreLive,
+        });
+        return;
+      }
+
+      let aisPreLive = false;
+      if (aisPreOrigin && aisPreOrigin.includes('://ais-pre-')) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 2500);
+          const probeRes = await fetch(`${aisPreOrigin}/`, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+          aisPreLive = probeRes.status !== 404 && probeRes.status < 500;
+        } catch {
+          aisPreLive = false;
+        }
+      }
+
+      cachedShareProbe = {
+        checkedAt: Date.now(),
+        aisPreOrigin,
+        aisPreLive,
+      };
+
+      res.json({
+        ok: true,
+        currentAppOrigin: appUrl,
+        aisPreOrigin,
+        aisPreLive,
+      });
+    } catch {
+      res.json({ ok: true, currentAppOrigin: '', aisPreOrigin: '', aisPreLive: false });
+    }
+  });
+
+  // Instant Test Subject Breakdown Inspector (Physics / Chemistry / Botany / Zoology counts)
+  app.get('/api/battle/test-info/:testId', async (req, res) => {
+    try {
+      const testId = String(req.params.testId || '').trim();
+      if (!testId) {
+        res.status(400).json({ error: 'Missing testId' });
+        return;
+      }
+      const info = await loadBattleQuestionsFromWebsiteTest(testId, 1, {
+        fullPaper: false,
+        questionOrder: 'sequential',
+      });
+      if (!info) {
+        res.status(404).json({ error: 'Test paper not ready' });
+        return;
+      }
+      res.json({
+        ok: true,
+        testId,
+        testTitle: info.testTitle,
+        subject: info.subject,
+        totalQuestions: info.totalPaperQuestions,
+        subjectCounts: info.subjectCounts,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to inspect test' });
+    }
+  });
+
+  // Step 1 & 2: Create a 6-digit "Me vs My Friend" Battle Room (Full Website Test Access + Multi-Subject + Range + Manual Time)
+  app.post('/api/battle/create', async (req, res) => {
+    const {
+      playerId,
+      playerName = 'NEET Warrior 1',
+      playerBatch = 'NEET 2026',
+      rankTitle = 'Intern',
+      testId,
+      testTitle: clientTestTitle,
+      subject = 'Biology',
+      questionCount = 10,
+      fullPaper = false,
+      section = 'ALL',
+      sections = [],
+      startQ,
+      endQ,
+      questionOrder = 'sequential',
+      durationMinutes,
+      seedQuestions = [],
+    } = req.body || {};
+
+    const isFullPaper = Boolean(fullPaper);
+    const cleanSection = String(section || 'ALL').trim();
+    const cleanSections = Array.isArray(sections)
+      ? sections.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const cleanStartQ = Number(startQ) >= 1 ? Math.floor(Number(startQ)) : undefined;
+    const cleanEndQ = Number(endQ) >= 1 ? Math.floor(Number(endQ)) : undefined;
+    const cleanOrder: 'sequential' | 'random' = questionOrder === 'random' ? 'random' : 'sequential';
+    const cleanCount = isFullPaper ? 200 : Math.max(1, Math.min(200, Number(questionCount) || 10));
+
+    let roomCode = String(Math.floor(100000 + Math.random() * 900000));
+    while (battleRooms.has(roomCode)) {
+      roomCode = String(Math.floor(100000 + Math.random() * 900000));
+    }
+
+    const hostId = String(playerId || `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+
+    let questions: ServerBattleQuestion[] = [];
+    let resolvedTestId: string | undefined = testId ? String(testId).trim() : undefined;
+    let resolvedTestTitle: string | undefined = clientTestTitle ? String(clientTestTitle).trim() : undefined;
+    let resolvedSubject = String(subject || 'Biology').trim();
+
+    if (resolvedTestId) {
+      const fromTest = await loadBattleQuestionsFromWebsiteTest(resolvedTestId, cleanCount, {
+        fullPaper: isFullPaper,
+        section: cleanSection,
+        sections: cleanSections,
+        startQ: cleanStartQ,
+        endQ: cleanEndQ,
+        questionOrder: cleanOrder,
+      });
+      if (fromTest && fromTest.questions.length > 0) {
+        questions = fromTest.questions;
+        resolvedTestTitle = resolvedTestTitle || fromTest.testTitle;
+        resolvedSubject = resolvedTestTitle || fromTest.subject;
+      }
+    }
+
+    if (questions.length === 0) {
+      const fallbackSub: ServerBattleSubject = ['Biology', 'Physics', 'Chemistry', 'Full Syllabus'].includes(
+        String(subject)
+      )
+        ? (subject as ServerBattleSubject)
+        : 'Full Syllabus';
+      questions = pickRandomBattleQuestionsServer(
+        fallbackSub,
+        Math.min(20, Math.max(1, cleanCount)) as 10 | 20,
+        seedQuestions
+      );
+    }
+
+    // Manual Time Support: student can set any manual minutes from 1 to 240!
+    const customMins = Number(durationMinutes);
+    const durationSeconds =
+      !Number.isNaN(customMins) && customMins >= 1 && customMins <= 240
+        ? Math.round(customMins * 60)
+        : questions.length === 10
+          ? 600
+          : questions.length === 20
+            ? 1080
+            : Math.max(60, questions.length * 60);
+
+    const now = Date.now();
+    const hostPlayer: ServerBattlePlayer = {
+      playerId: hostId,
+      name: String(playerName || 'Player 1').trim().slice(0, 40) || 'Player 1',
+      batch: String(playerBatch || 'NEET Aspirant').trim(),
+      rankTitle: String(rankTitle || 'Intern'),
+      joinedAt: now,
+      answeredCount: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      unattemptedCount: questions.length,
+      score: 0,
+      accuracy: 0,
+      currentQuestionIdx: 0,
+      currentStreak: 0,
+      bestStreak: 0,
+      statusText: 'Ready in Lobby ⚡',
+      tabSwitchCount: 0,
+      penaltyMarks: 0,
+      questionTimes: {},
+      finished: false,
+      timeTakenSeconds: 0,
+      answers: {},
+    };
+
+    const room: ServerBattleRoom = {
+      roomCode,
+      testId: resolvedTestId,
+      testTitle: resolvedTestTitle,
+      subject: resolvedSubject,
+      questionCount: questions.length,
+      durationSeconds,
+      status: 'waiting',
+      fullPaper: isFullPaper,
+      section: cleanSection,
+      sections: cleanSections.length > 0 ? cleanSections : undefined,
+      startQ: cleanStartQ,
+      endQ: cleanEndQ,
+      questionOrder: cleanOrder,
+      createdAt: now,
+      updatedAt: now,
+      hostId,
+      players: { [hostId]: hostPlayer },
+      playerOrder: [hostId],
+      questions,
+      winnerId: null,
+    };
+
+    battleRooms.set(roomCode, room);
+    persistBattleRoomsToDisk();
+    // Await Firestore sync BEFORE returning so invite link immediately works across ais-dev and ais-pre!
+    await syncBattleRoomToFirestore(room);
+    ensureBattleRoomFirestoreListener(roomCode);
+    res.json({ ok: true, room, playerId: hostId });
+  });
+
+  // Step 3: Friend Joins via 6-Digit Room Code or Invite Link -> Triggers 5-Second Countdown
+  app.post('/api/battle/join', async (req, res) => {
+    const {
+      roomCode: rawCode,
+      playerId: rawPlayerId,
+      playerName = 'Challenger',
+      playerBatch = 'NEET 2026',
+      rankTitle = 'Intern',
+    } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Room code not found or expired. Kripya naya 6-digit code check karein.' });
+      return;
+    }
+
+    const playerId = String(rawPlayerId || `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    const cleanName = String(playerName || 'Friend').trim().slice(0, 40) || 'Friend';
+
+    // Auto-Reconnect Support: if player is already in this room, restore their exact state & timer!
+    if (room.players[playerId]) {
+      if (cleanName && cleanName !== 'NEET Aspirant' && cleanName !== 'Challenger') {
+        room.players[playerId].name = cleanName;
+      }
+      reconcileBattleRoomState(room);
+      await syncBattleRoomToFirestore(room);
+      broadcastBattleRoom(roomCode, true);
+      ensureBattleRoomFirestoreListener(roomCode);
+      res.json({ ok: true, room, playerId, reconnected: true });
+      return;
+    }
+
+    if (room.playerOrder.length >= 2) {
+      res.status(400).json({ error: 'Is 1v1 Battle Room me pehle se 2 dost jud chuke hain!' });
+      return;
+    }
+
+    const guestPlayer: ServerBattlePlayer = {
+      playerId,
+      name: cleanName,
+      batch: String(playerBatch || 'NEET Aspirant').trim(),
+      rankTitle: String(rankTitle || 'Intern'),
+      joinedAt: Date.now(),
+      answeredCount: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      unattemptedCount: room.questions.length,
+      score: 0,
+      accuracy: 0,
+      currentQuestionIdx: 0,
+      currentStreak: 0,
+      bestStreak: 0,
+      statusText: 'Joined! Get Ready 🔥',
+      tabSwitchCount: 0,
+      penaltyMarks: 0,
+      questionTimes: {},
+      finished: false,
+      timeTakenSeconds: 0,
+      answers: {},
+    };
+
+    room.players[playerId] = guestPlayer;
+    room.playerOrder.push(playerId);
+
+    // Start 5-second live countdown as soon as 2nd player joins!
+    if (room.playerOrder.length === 2 && room.status === 'waiting') {
+      const now = Date.now();
+      room.status = 'countdown';
+      room.countdownStartedAt = now;
+      room.battleStartedAt = now + 5000;
+
+      setTimeout(() => {
+        const currentRoom = battleRooms.get(roomCode);
+        if (currentRoom && reconcileBattleRoomState(currentRoom)) {
+          broadcastBattleRoom(roomCode);
+        }
+      }, 5050);
+    }
+
+    await syncBattleRoomToFirestore(room);
+    broadcastBattleRoom(roomCode, true);
+    ensureBattleRoomFirestoreListener(roomCode);
+    res.json({ ok: true, room, playerId });
+  });
+
+  // Quick Random Matchmaking (Joins an open waiting room across local RAM or Firestore, or creates one)
+  app.post('/api/battle/matchmake', async (req, res) => {
+    const {
+      playerId,
+      playerName = 'NEET Challenger',
+      playerBatch = 'NEET 2026',
+      rankTitle = 'Intern',
+      testId,
+      testTitle: clientTestTitle,
+      subject = 'Biology',
+      questionCount = 10,
+      fullPaper = false,
+      section = 'ALL',
+      sections = [],
+      startQ,
+      endQ,
+      questionOrder = 'sequential',
+      durationMinutes,
+      seedQuestions = [],
+    } = req.body || {};
+
+    const cleanPlayerId = String(playerId || `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    const now = Date.now();
+
+    // Hydrate open waiting rooms from Firestore so matchmaking works across ais-dev and ais-pre!
+    if (fsDb) {
+      try {
+        const qSnap = await fsGetDocs(
+          fsQuery(fsCollection(fsDb, 'battle_rooms'), fsWhere('status', '==', 'waiting'))
+        );
+        for (const docSnap of qSnap.docs) {
+          const d = docSnap.data() as { createdAt?: number; updatedAt?: number; payloadJson?: string };
+          if (d?.payloadJson && Number(d.createdAt || 0) > now - 5 * 60 * 1000) {
+            try {
+              const remoteRoom = JSON.parse(d.payloadJson) as ServerBattleRoom;
+              if (remoteRoom?.roomCode) {
+                const existing = battleRooms.get(remoteRoom.roomCode);
+                if (!existing || (existing.updatedAt || 0) < Number(d.updatedAt || 0)) {
+                  battleRooms.set(remoteRoom.roomCode, remoteRoom);
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Check if there is an active waiting room created in the last 5 minutes by another player
+    for (const [, candidateRoom] of battleRooms.entries()) {
+      if (
+        candidateRoom.status === 'waiting' &&
+        candidateRoom.playerOrder.length === 1 &&
+        candidateRoom.hostId !== cleanPlayerId &&
+        now - candidateRoom.createdAt < 5 * 60 * 1000 &&
+        (!testId || !candidateRoom.testId || candidateRoom.testId === testId)
+      ) {
+        const guestPlayer: ServerBattlePlayer = {
+          playerId: cleanPlayerId,
+          name: String(playerName || 'Challenger').trim().slice(0, 40) || 'Challenger',
+          batch: String(playerBatch || 'NEET Aspirant').trim(),
+          rankTitle: String(rankTitle || 'Intern'),
+          joinedAt: now,
+          answeredCount: 0,
+          correctCount: 0,
+          wrongCount: 0,
+          unattemptedCount: candidateRoom.questions.length,
+          score: 0,
+          accuracy: 0,
+          currentQuestionIdx: 0,
+          currentStreak: 0,
+          bestStreak: 0,
+          statusText: 'Matched Live! ⚡',
+          tabSwitchCount: 0,
+          penaltyMarks: 0,
+          questionTimes: {},
+          finished: false,
+          timeTakenSeconds: 0,
+          answers: {},
+        };
+        candidateRoom.players[cleanPlayerId] = guestPlayer;
+        candidateRoom.playerOrder.push(cleanPlayerId);
+        candidateRoom.status = 'countdown';
+        candidateRoom.countdownStartedAt = now;
+        candidateRoom.battleStartedAt = now + 5000;
+
+        setTimeout(() => {
+          const currentRoom = battleRooms.get(candidateRoom.roomCode);
+          if (currentRoom && reconcileBattleRoomState(currentRoom)) {
+            broadcastBattleRoom(candidateRoom.roomCode);
+          }
+        }, 5050);
+
+        await syncBattleRoomToFirestore(candidateRoom);
+        broadcastBattleRoom(candidateRoom.roomCode, true);
+        ensureBattleRoomFirestoreListener(candidateRoom.roomCode);
+        res.json({ ok: true, matched: true, room: candidateRoom, playerId: cleanPlayerId });
+        return;
+      }
+    }
+
+    // No open room found — create a waiting matchmaking room (client will trigger 15s Ghost Fallback if no human joins)
+    const isFullPaper = Boolean(fullPaper);
+    const cleanSection = String(section || 'ALL').trim();
+    const cleanSections = Array.isArray(sections)
+      ? sections.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const cleanStartQ = Number(startQ) >= 1 ? Math.floor(Number(startQ)) : undefined;
+    const cleanEndQ = Number(endQ) >= 1 ? Math.floor(Number(endQ)) : undefined;
+    const cleanOrder: 'sequential' | 'random' = questionOrder === 'random' ? 'random' : 'sequential';
+    const cleanCount = isFullPaper ? 200 : Math.max(1, Math.min(200, Number(questionCount) || 10));
+
+    let roomCode = String(Math.floor(100000 + Math.random() * 900000));
+    while (battleRooms.has(roomCode)) {
+      roomCode = String(Math.floor(100000 + Math.random() * 900000));
+    }
+
+    let questions: ServerBattleQuestion[] = [];
+    let resolvedTestId: string | undefined = testId ? String(testId).trim() : undefined;
+    let resolvedTestTitle: string | undefined = clientTestTitle ? String(clientTestTitle).trim() : undefined;
+    let resolvedSubject = String(subject || 'Biology').trim();
+
+    if (resolvedTestId) {
+      const fromTest = await loadBattleQuestionsFromWebsiteTest(resolvedTestId, cleanCount, {
+        fullPaper: isFullPaper,
+        section: cleanSection,
+        sections: cleanSections,
+        startQ: cleanStartQ,
+        endQ: cleanEndQ,
+        questionOrder: cleanOrder,
+      });
+      if (fromTest && fromTest.questions.length > 0) {
+        questions = fromTest.questions;
+        resolvedTestTitle = resolvedTestTitle || fromTest.testTitle;
+        resolvedSubject = resolvedTestTitle || fromTest.subject;
+      }
+    }
+
+    if (questions.length === 0) {
+      const fallbackSub: ServerBattleSubject = ['Biology', 'Physics', 'Chemistry', 'Full Syllabus'].includes(
+        String(subject)
+      )
+        ? (subject as ServerBattleSubject)
+        : 'Full Syllabus';
+      questions = pickRandomBattleQuestionsServer(
+        fallbackSub,
+        Math.min(20, Math.max(1, cleanCount)) as 10 | 20,
+        seedQuestions
+      );
+    }
+
+    const customMins = Number(durationMinutes);
+    const durationSeconds =
+      !Number.isNaN(customMins) && customMins >= 1 && customMins <= 240
+        ? Math.round(customMins * 60)
+        : questions.length === 10
+          ? 600
+          : questions.length === 20
+            ? 1080
+            : Math.max(60, questions.length * 60);
+
+    const hostPlayer: ServerBattlePlayer = {
+      playerId: cleanPlayerId,
+      name: String(playerName || 'Player 1').trim().slice(0, 40) || 'Player 1',
+      batch: String(playerBatch || 'NEET Aspirant').trim(),
+      rankTitle: String(rankTitle || 'Intern'),
+      joinedAt: now,
+      answeredCount: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      unattemptedCount: questions.length,
+      score: 0,
+      accuracy: 0,
+      currentQuestionIdx: 0,
+      currentStreak: 0,
+      bestStreak: 0,
+      statusText: 'Searching Opponent 📡',
+      tabSwitchCount: 0,
+      penaltyMarks: 0,
+      questionTimes: {},
+      finished: false,
+      timeTakenSeconds: 0,
+      answers: {},
+    };
+
+    const room: ServerBattleRoom = {
+      roomCode,
+      testId: resolvedTestId,
+      testTitle: resolvedTestTitle,
+      subject: resolvedSubject,
+      questionCount: questions.length,
+      durationSeconds,
+      status: 'waiting',
+      fullPaper: isFullPaper,
+      section: cleanSection,
+      sections: cleanSections.length > 0 ? cleanSections : undefined,
+      startQ: cleanStartQ,
+      endQ: cleanEndQ,
+      questionOrder: cleanOrder,
+      createdAt: now,
+      updatedAt: now,
+      hostId: cleanPlayerId,
+      players: { [cleanPlayerId]: hostPlayer },
+      playerOrder: [cleanPlayerId],
+      questions,
+      winnerId: null,
+    };
+
+    battleRooms.set(roomCode, room);
+    persistBattleRoomsToDisk();
+    await syncBattleRoomToFirestore(room);
+    ensureBattleRoomFirestoreListener(roomCode);
+    res.json({ ok: true, matched: false, room, playerId: cleanPlayerId });
+  });
+
+  // 15-Second Ghost Opponent Fallback (Uses real past student attempt data from memoryStore.attempts!)
+  app.post('/api/battle/ghost-start', async (req, res) => {
+    const { roomCode: rawCode } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+
+    if (room.playerOrder.length >= 2) {
+      res.json({ ok: true, room });
+      return;
+    }
+
+    // Pick a real past student attempt from memoryStore.attempts (or realistic topper profile)
+    const pastAttempts = Array.isArray(memoryStore.attempts) ? memoryStore.attempts : [];
+    const hostPlayer = room.players[room.hostId];
+    const DIFF_NAMES = ['Aarav Sharma (Ghost)', 'Priya Patel (Ghost)', 'Rohan Verma (Ghost)', 'Ananya Gupta (Ghost)', 'Vikram Singh (Ghost)'];
+    const matchingAttempt = pastAttempts.find(
+      (a) => a && a.studentName && String(a.studentName).trim() !== hostPlayer?.name
+    );
+
+    const ghostName = matchingAttempt
+      ? `${String(matchingAttempt.studentName).trim().slice(0, 22)} (Ghost ⚡)`
+      : DIFF_NAMES[Math.floor(Math.random() * DIFF_NAMES.length)];
+    const ghostBatch = String(matchingAttempt?.studentBatch || 'NEET Target Batch');
+    const rawAcc = Number(matchingAttempt?.accuracy) || 74;
+    const ghostAccTarget = Math.max(0.55, Math.min(0.88, rawAcc / 100));
+    const ghostId = `ghost_${Date.now()}`;
+
+    const ghostPlayer: ServerBattlePlayer = {
+      playerId: ghostId,
+      name: ghostName,
+      batch: ghostBatch,
+      rankTitle: rawAcc >= 80 ? 'Senior Resident' : 'Junior Resident',
+      isGhost: true,
+      joinedAt: Date.now(),
+      answeredCount: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      unattemptedCount: room.questions.length,
+      score: 0,
+      accuracy: 0,
+      currentQuestionIdx: 0,
+      currentStreak: 0,
+      bestStreak: 0,
+      statusText: 'Q1: Thinking... 🤔',
+      tabSwitchCount: 0,
+      penaltyMarks: 0,
+      questionTimes: {},
+      finished: false,
+      timeTakenSeconds: 0,
+      answers: {},
+    };
+
+    room.players[ghostId] = ghostPlayer;
+    room.playerOrder.push(ghostId);
+    room.isGhostMatch = true;
+
+    const now = Date.now();
+    room.status = 'countdown';
+    room.countdownStartedAt = now;
+    room.battleStartedAt = now + 5000;
+
+    setTimeout(() => {
+      const currentRoom = battleRooms.get(roomCode);
+      if (currentRoom && reconcileBattleRoomState(currentRoom)) {
+        broadcastBattleRoom(roomCode);
+      }
+    }, 5050);
+
+    startGhostOpponentPlayback(roomCode, ghostId, ghostAccTarget);
+    await syncBattleRoomToFirestore(room);
+    broadcastBattleRoom(roomCode, true);
+    res.json({ ok: true, room });
+  });
+
+  // Get Room State (Always syncs latest cross-instance updates from Firestore)
+  app.get('/api/battle/room/:roomCode', async (req, res) => {
+    const roomCode = String(req.params.roomCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+    if (reconcileBattleRoomState(room)) {
+      broadcastBattleRoom(roomCode);
+    }
+    res.json({ ok: true, room });
+  });
+
+  // Real-Time SSE Stream for Live Battle Room (<50ms local + <250ms cross-container via Firestore onSnapshot)
+  app.get('/api/battle/room/:roomCode/events', async (req, res) => {
+    const roomCode = String(req.params.roomCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).end();
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    let streams = battleRoomStreams.get(roomCode);
+    if (!streams) {
+      streams = new Set();
+      battleRoomStreams.set(roomCode, streams);
+    }
+    streams.add(res);
+    ensureBattleRoomFirestoreListener(roomCode);
+
+    reconcileBattleRoomState(room);
+    res.write(`event: battle_update\ndata: ${JSON.stringify(room)}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        const latestRoom = battleRooms.get(roomCode);
+        if (latestRoom && reconcileBattleRoomState(latestRoom)) {
+          broadcastBattleRoom(roomCode);
+        } else {
+          res.write(': keep-alive\n\n');
+        }
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 4000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      streams?.delete(res);
+      cleanupBattleRoomFirestoreListenerIfIdle(roomCode);
+    });
+  });
+
+  // Step 4: Live Gameplay Progress, Per-Question Time & Fog-of-War Status Sync
+  app.post('/api/battle/progress', async (req, res) => {
+    const {
+      roomCode: rawCode,
+      playerId,
+      answers = {},
+      currentQuestionIdx = 0,
+      timeTakenSeconds,
+      questionTimes,
+      lastAnsweredQIdx,
+    } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+    reconcileBattleRoomState(room);
+    const player = room.players[String(playerId || '')];
+    if (!player) {
+      res.status(403).json({ error: 'Player not registered in this room.' });
+      return;
+    }
+
+    if (!player.finished && room.status === 'active') {
+      scorePlayerAnswers(
+        room,
+        player,
+        answers,
+        Number(currentQuestionIdx),
+        timeTakenSeconds,
+        questionTimes,
+        typeof lastAnsweredQIdx === 'number' ? lastAnsweredQIdx : undefined
+      );
+      broadcastBattleRoom(roomCode);
+    }
+    res.json({ ok: true, room });
+  });
+
+  // Anti-Cheat Tab-Switch / Focus Alert Endpoint
+  app.post('/api/battle/tab-switch', async (req, res) => {
+    const { roomCode: rawCode, playerId } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room || room.status !== 'active') {
+      res.json({ ok: true, room });
+      return;
+    }
+    const player = room.players[String(playerId || '')];
+    if (!player || player.finished) {
+      res.json({ ok: true, room });
+      return;
+    }
+
+    const nextCount = (player.tabSwitchCount || 0) + 1;
+    player.tabSwitchCount = nextCount;
+    player.statusText = `Left screen ⚠️ (${nextCount})`;
+
+    let alertMessage = `⚠️ ${player.name} left screen! (Warning ${nextCount}/2)`;
+    if (nextCount > 2) {
+      player.penaltyMarks = (player.penaltyMarks || 0) + 2;
+      scorePlayerAnswers(
+        room,
+        player,
+        player.answers || {},
+        player.currentQuestionIdx,
+        player.timeTakenSeconds,
+        player.questionTimes
+      );
+      player.statusText = `Penalty -2 Marks ⚠️`;
+      alertMessage = `🚨 ${player.name} switched tabs ${nextCount} times! (-2 Marks Penalty Applied)`;
+    }
+
+    room.lastAlert = {
+      id: `alt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      playerId: player.playerId,
+      playerName: player.name,
+      message: alertMessage,
+      timestamp: Date.now(),
+    };
+
+    broadcastBattleRoom(roomCode);
+    res.json({ ok: true, room });
+  });
+
+  // Non-Distracting 2-Second IceGlass Emoji Reaction Endpoint
+  app.post('/api/battle/reaction', async (req, res) => {
+    const { roomCode: rawCode, playerId, emoji = '🔥' } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+    const player = room.players[String(playerId || '')];
+    const cleanEmoji = ['🔥', '⚡', '🤯', '👏', '🎯'].includes(String(emoji))
+      ? String(emoji)
+      : '🔥';
+
+    room.lastReaction = {
+      id: `rx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      playerId: String(playerId || ''),
+      playerName: player?.name || 'Challenger',
+      emoji: cleanEmoji,
+      timestamp: Date.now(),
+    };
+
+    broadcastBattleRoom(roomCode);
+    res.json({ ok: true, room });
+  });
+
+  // Step 5: Submit Battle & Calculate Winner (or Trigger Sudden Death 30s Round on Tie!)
+  app.post('/api/battle/submit', async (req, res) => {
+    const { roomCode: rawCode, playerId, answers = {}, timeTakenSeconds, questionTimes } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+    reconcileBattleRoomState(room);
+    const player = room.players[String(playerId || '')];
+    if (!player) {
+      res.status(403).json({ error: 'Player not registered in this room.' });
+      return;
+    }
+
+    if (!player.finished) {
+      scorePlayerAnswers(
+        room,
+        player,
+        answers,
+        player.currentQuestionIdx,
+        timeTakenSeconds,
+        questionTimes
+      );
+      player.finished = true;
+      player.finishedAt = Date.now();
+      player.statusText = 'Submitted 🏁';
+    }
+
+    const allFinished =
+      room.playerOrder.length >= 2 &&
+      room.playerOrder.every((pid) => room.players[pid]?.finished);
+
+    if (allFinished) {
+      computeBattleWinnerOrSuddenDeath(room);
+    }
+
+    await syncBattleRoomToFirestore(room);
+    broadcastBattleRoom(roomCode, true);
+    res.json({ ok: true, room });
+  });
+
+  // Sudden Death 1-Question Tie-Breaker Submission (First Correct Answer Wins!)
+  app.post('/api/battle/sudden-death', async (req, res) => {
+    const { roomCode: rawCode, playerId, optionId } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room || room.status !== 'sudden_death' || !room.suddenDeathQuestion) {
+      res.status(400).json({ error: 'Sudden death round is not active.' });
+      return;
+    }
+
+    const pid = String(playerId || '');
+    const player = room.players[pid];
+    if (!player) {
+      res.status(403).json({ error: 'Player not in room.' });
+      return;
+    }
+
+    if (!room.suddenDeathAttempts) {
+      room.suddenDeathAttempts = {};
+    }
+
+    if (!room.suddenDeathAttempts[pid]) {
+      const now = Date.now();
+      const timeMs = Math.max(100, now - (room.suddenDeathStartedAt || now));
+      const isCorrect =
+        String(optionId).trim() === String(room.suddenDeathQuestion.correctAnswer).trim();
+
+      room.suddenDeathAttempts[pid] = {
+        playerId: pid,
+        optionId: String(optionId),
+        isCorrect,
+        timeMs,
+        answeredAt: now,
+      };
+      player.statusText = isCorrect ? 'Sudden Death: Correct ⚡' : 'Sudden Death: Answered';
+
+      // If this player answered correctly FIRST, they immediately win Sudden Death!
+      if (isCorrect) {
+        finalizeSuddenDeathOrTie(room);
+      } else {
+        const allAnswered = room.playerOrder.every((id) => Boolean(room.suddenDeathAttempts?.[id]));
+        if (allAnswered) {
+          finalizeSuddenDeathOrTie(room);
+        }
+      }
+    }
+
+    await syncBattleRoomToFirestore(room);
+    broadcastBattleRoom(roomCode, true);
+    res.json({ ok: true, room });
+  });
+
+  // Instant Rematch & Revenge in Same Room (Fresh Questions)
+  app.post('/api/battle/rematch', async (req, res) => {
+    const {
+      roomCode: rawCode,
+      testId,
+      subject,
+      questionCount,
+      fullPaper,
+      section,
+      sections,
+      startQ,
+      endQ,
+      questionOrder,
+      durationMinutes,
+      seedQuestions = [],
+    } = req.body || {};
+    const roomCode = String(rawCode || '').trim().replace(/\D/g, '');
+    const room = await getOrLoadBattleRoom(roomCode, true);
+    if (!room) {
+      res.status(404).json({ error: 'Battle room not found.' });
+      return;
+    }
+
+    if (testId) {
+      room.testId = String(testId).trim();
+    }
+    if (typeof fullPaper === 'boolean') {
+      room.fullPaper = fullPaper;
+    }
+    if (section) {
+      room.section = String(section).trim();
+    }
+    if (Array.isArray(sections)) {
+      room.sections = sections.map((s: unknown) => String(s || '').trim()).filter(Boolean);
+    }
+    if (Number(startQ) >= 1) room.startQ = Math.floor(Number(startQ));
+    if (Number(endQ) >= 1) room.endQ = Math.floor(Number(endQ));
+    if (questionOrder === 'sequential' || questionOrder === 'random') {
+      room.questionOrder = questionOrder;
+    }
+    if (Number(questionCount) >= 1 && Number(questionCount) <= 200) {
+      room.questionCount = Number(questionCount);
+    }
+    const customMins = Number(durationMinutes);
+    if (!Number.isNaN(customMins) && customMins >= 1 && customMins <= 240) {
+      room.durationSeconds = Math.round(customMins * 60);
+    }
+
+    let nextQuestions: ServerBattleQuestion[] = [];
+    if (room.testId) {
+      const fromTest = await loadBattleQuestionsFromWebsiteTest(room.testId, room.questionCount, {
+        fullPaper: Boolean(room.fullPaper),
+        section: room.section || 'ALL',
+        sections: room.sections,
+        startQ: room.startQ,
+        endQ: room.endQ,
+        questionOrder: room.questionOrder === 'sequential' && !room.fullPaper ? 'random' : room.questionOrder || 'random',
+      });
+      if (fromTest && fromTest.questions.length > 0) {
+        nextQuestions = fromTest.questions;
+        room.testTitle = fromTest.testTitle;
+        room.subject = fromTest.testTitle || fromTest.subject;
+      }
+    }
+
+    if (nextQuestions.length === 0) {
+      const fallbackSub: ServerBattleSubject = ['Biology', 'Physics', 'Chemistry', 'Full Syllabus'].includes(
+        String(subject || room.subject)
+      )
+        ? ((subject || room.subject) as ServerBattleSubject)
+        : 'Full Syllabus';
+      nextQuestions = pickRandomBattleQuestionsServer(
+        fallbackSub,
+        Math.min(20, Math.max(1, room.questionCount)) as 10 | 20,
+        seedQuestions
+      );
+    }
+
+    room.questions = nextQuestions;
+    room.questionCount = nextQuestions.length;
+    room.winnerId = null;
+    room.winReason = undefined;
+    room.finishedAt = undefined;
+    room.suddenDeathQuestion = undefined;
+    room.suddenDeathStartedAt = undefined;
+    room.suddenDeathAttempts = undefined;
+
+    for (const pid of room.playerOrder) {
+      const p = room.players[pid];
+      if (p) {
+        p.answeredCount = 0;
+        p.correctCount = 0;
+        p.wrongCount = 0;
+        p.unattemptedCount = room.questions.length;
+        p.score = 0;
+        p.accuracy = 0;
+        p.currentQuestionIdx = 0;
+        p.currentStreak = 0;
+        p.bestStreak = 0;
+        p.statusText = 'Rematch Ready 🔥';
+        p.tabSwitchCount = 0;
+        p.penaltyMarks = 0;
+        p.questionTimes = {};
+        p.rematchReady = false;
+        p.finished = false;
+        p.finishedAt = undefined;
+        p.timeTakenSeconds = 0;
+        p.answers = {};
+      }
+    }
+
+    if (room.playerOrder.length >= 2) {
+      const now = Date.now();
+      room.status = 'countdown';
+      room.countdownStartedAt = now;
+      room.battleStartedAt = now + 5000;
+      setTimeout(() => {
+        const currentRoom = battleRooms.get(roomCode);
+        if (currentRoom && reconcileBattleRoomState(currentRoom)) {
+          broadcastBattleRoom(roomCode);
+        }
+      }, 5050);
+
+      // If opponent is a Ghost, restart ghost playback for the rematch!
+      const ghostId = room.playerOrder.find((id) => room.players[id]?.isGhost);
+      if (ghostId) {
+        startGhostOpponentPlayback(roomCode, ghostId, 0.74);
+      }
+    } else {
+      room.status = 'waiting';
+      room.countdownStartedAt = undefined;
+      room.battleStartedAt = undefined;
+    }
+
+    await syncBattleRoomToFirestore(room);
+    broadcastBattleRoom(roomCode, true);
+    res.json({ ok: true, room });
+  });
+
   // Clean JSON error handler for malformed/oversized API payloads so server never crashes
   app.use(
     '/api',
@@ -4347,14 +9982,19 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
     }
   );
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  // If any stale client or Service Worker requests /static-store/paper/:id.html on Express,
+  // redirect cleanly to /api/store/test/:id/paper.html so Vite SPA fallback NEVER serves index.html into an exam iframe!
+  app.use('/static-store/paper/:testFile', (req, res) => {
+    const cleanId = String(req.params.testFile || '')
+      .replace(/\.html$/i, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_');
+    const qsIdx = req.originalUrl.indexOf('?');
+    const qs = qsIdx !== -1 ? req.originalUrl.slice(qsIdx) : '';
+    res.redirect(302, `/api/store/test/${encodeURIComponent(cleanId)}/paper.html${qs}`);
   });
-  httpServer.timeout = 0;
-  httpServer.keepAliveTimeout = 120000;
-  httpServer.headersTimeout = 125000;
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false, watch: null },
       appType: 'spa',
@@ -4367,6 +10007,13 @@ Generate a highly actionable, bilingual (Hindi + English) NCERT-grounded Revisio
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+  httpServer.timeout = 0;
+  httpServer.keepAliveTimeout = 120000;
+  httpServer.headersTimeout = 125000;
 }
 
 startServer();

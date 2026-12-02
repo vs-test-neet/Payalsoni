@@ -20,11 +20,30 @@ const DUPLICATE_TEST_FILE_ALIASES = {
   test_mwc4heg5: 'test_mwdrmtnf_0_v02j',
 };
 
+function hasExternalHtmlGz(safeId) {
+  const p = path.join(TESTS_DIR, `${safeId}.html.gz`);
+  try {
+    return fs.existsSync(p) && fs.statSync(p).size > 128;
+  } catch {
+    return false;
+  }
+}
+
+function readExternalHtmlSync(safeId) {
+  const p = path.join(TESTS_DIR, `${safeId}.html.gz`);
+  try {
+    if (!fs.existsSync(p)) return '';
+    return zlib.gunzipSync(fs.readFileSync(p)).toString('utf-8');
+  } catch {
+    return '';
+  }
+}
+
 function hasPlayableLocalPaper(testObj) {
   if (!testObj || !testObj.id) return false;
   if (testObj.isPdfOnly) return true;
+  if (testObj.driveFileId || testObj.drivePdfFileId) return true;
   const rawId = String(testObj.id).replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (rawId === 'prayas_06') return true;
   if (typeof testObj.assetUrl === 'string' && testObj.assetUrl.startsWith('/assets/')) {
     const rel = testObj.assetUrl.slice(1);
     if (fs.existsSync(path.join(ROOT_DIR, 'public', rel))) {
@@ -32,6 +51,7 @@ function hasPlayableLocalPaper(testObj) {
     }
   }
   const safeId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+  if (hasExternalHtmlGz(safeId)) return true;
   for (const ext of ['bin', 'json']) {
     const p = path.join(TESTS_DIR, `${safeId}.${ext}`);
     try {
@@ -565,11 +585,9 @@ function buildCompactQuestionWithUrls(q, fallbackSourceId, fallbackIdx) {
 
 function resolvePlayableTestPayload(rawId, targetMeta) {
   const assetRel =
-    rawId === 'prayas_06'
-      ? 'assets/aistudio/Vs_PRAYAS_Minor_Test_06__02_11_2026__NEET_CBT_Test_e42702d3.html'
-      : typeof targetMeta?.assetUrl === 'string' && targetMeta.assetUrl.startsWith('/assets/')
-        ? targetMeta.assetUrl.slice(1)
-        : '';
+    typeof targetMeta?.assetUrl === 'string' && targetMeta.assetUrl.startsWith('/assets/')
+      ? targetMeta.assetUrl.slice(1)
+      : '';
   if (assetRel) {
     const pubAsset = path.join(ROOT_DIR, 'public', assetRel);
     if (fs.existsSync(pubAsset)) {
@@ -585,6 +603,19 @@ function resolvePlayableTestPayload(rawId, targetMeta) {
   }
 
   const primaryId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
+  if (hasExternalHtmlGz(primaryId)) {
+    const extHtml = readExternalHtmlSync(primaryId);
+    if (extHtml && extHtml.trim().length > 20) {
+      return {
+        sourceId: primaryId,
+        meta: targetMeta || { id: rawId },
+        questions: extractQuestionsFromRawHtml(extHtml, [], targetMeta),
+        rawHtml: extHtml,
+        usedSources: [],
+      };
+    }
+  }
+
   const primaryResolved = getResolvedSourceTest(primaryId, targetMeta);
   if (primaryResolved) {
     return {
@@ -603,6 +634,9 @@ function resolvePlayableTestPayload(rawId, targetMeta) {
 function patchHtmlForPortalIframe(sourceHtml, opts) {
   const trimmed = String(sourceHtml || '').trim();
   if (!trimmed) return '';
+  if (trimmed.includes('VS_CBT_HTML_BRIDGE_READY') && trimmed.includes('__vsOnHtmlAnalysisResult')) {
+    return trimmed;
+  }
 
   const tailOffset = Math.max(0, trimmed.length - 8192);
   const cleanedTail = trimmed
@@ -709,19 +743,21 @@ function patchHtmlForPortalIframe(sourceHtml, opts) {
 })();
 </script>`;
 
-  baseHtml = baseHtml
-    .replace(
-      /const\s+res\s*=\s*computeResults\s*\(([^)]*)\)\s*;/g,
-      'const res = computeResults($1); try { if (typeof window.__vsOnHtmlAnalysisResult === "function") window.__vsOnHtmlAnalysisResult(res); } catch(e) {}'
-    )
-    .replace(
-      /const\s+r\s*=\s*cR\s*\(([^)]*)\)\s*,/g,
-      'const r=cR($1),__vsHook=(typeof window.__vsOnHtmlAnalysisResult==="function"?(window.__vsOnHtmlAnalysisResult(r),1):0),'
-    )
-    .replace(
-      /buildAnalysis\s*\(\s*\)\s*;\s*showAnalysis\s*\(\s*\)\s*;/g,
-      'buildAnalysis(); showAnalysis(); try { if (typeof window.__vsNotifySubmitted === "function") window.__vsNotifySubmitted(); } catch(e) {}'
-    );
+  if (!baseHtml.includes('__vsOnHtmlAnalysisResult')) {
+    baseHtml = baseHtml
+      .replace(
+        /const\s+res\s*=\s*computeResults\s*\(([^)]*)\)\s*;/g,
+        'const res = computeResults($1); try { if (typeof window.__vsOnHtmlAnalysisResult === "function") window.__vsOnHtmlAnalysisResult(res); } catch(e) {}'
+      )
+      .replace(
+        /const\s+r\s*=\s*cR\s*\(([^)]*)\)\s*,/g,
+        'const r=cR($1),__vsHook=(typeof window.__vsOnHtmlAnalysisResult==="function"?(window.__vsOnHtmlAnalysisResult(r),1):0),'
+      )
+      .replace(
+        /buildAnalysis\s*\(\s*\)\s*;\s*showAnalysis\s*\(\s*\)\s*;/g,
+        'buildAnalysis(); showAnalysis(); try { if (typeof window.__vsNotifySubmitted === "function") window.__vsNotifySubmitted(); } catch(e) {}'
+      );
+  }
 
   const headMatch = /<head[^>]*>/i.exec(baseHtml);
   if (headMatch && typeof headMatch.index === 'number') {
@@ -1131,6 +1167,7 @@ function main() {
   }));
   const bootstrapPayload = {
     version: rawStore.version || Date.now(),
+    hardPurgeTestsBefore: Number(rawStore.hardPurgeTestsBefore) || 0,
     portalLogoUrl: rawStore.portalLogoUrl || '',
     globalAttachmentPdf: rawStore.globalAttachmentPdf || null,
     tests: enrichedTests,
@@ -1156,7 +1193,6 @@ function main() {
   }
 
   const isFullStaticExport =
-    !process.env.APPLET_ID ||
     Boolean(process.env.VERCEL) ||
     Boolean(process.env.NETLIFY) ||
     Boolean(process.env.CF_PAGES) ||

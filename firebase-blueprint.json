@@ -143,6 +143,21 @@
         "timeTakenSeconds",
         "completedAt"
       ]
+    },
+    "BattleRoom": {
+      "title": "BattleRoom",
+      "description": "Real-time 1v1 NEET Live Quiz Battle room state synced across dev and published containers.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[0-9]{6}$", "description": "6-digit battle room code" },
+        "status": { "type": "string", "enum": ["waiting", "countdown", "active", "sudden_death", "finished"], "description": "Current room lifecycle state" },
+        "hostId": { "type": "string", "maxLength": 128, "description": "Host player identifier" },
+        "testId": { "type": "string", "maxLength": 128, "description": "Optional website test ID" },
+        "createdAt": { "type": "number", "description": "Room creation epoch timestamp in ms" },
+        "updatedAt": { "type": "number", "description": "Last update epoch timestamp in ms" },
+        "payloadJson": { "type": "string", "maxLength": 950000, "description": "Serialized ServerBattleRoom state payload" }
+      },
+      "required": ["roomCode", "status", "hostId", "createdAt", "updatedAt", "payloadJson"]
     }
   },
   "firestore": {
@@ -173,6 +188,10 @@
     "/attempts/{attemptId}": {
       "schema": { "$ref": "#/entities/TestAttempt" },
       "description": "Completed student test attempts for analytics"
+    },
+    "/battle_rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/BattleRoom" },
+      "description": "1v1 Live NEET Quiz Battle rooms for cross-instance real-time sync"
     }
   }
 }
