@@ -1431,6 +1431,14 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
       return;
     }
 
+    // Sort batch files by file.lastModified (Date Modified) so the most recently modified file gets the latest timestamp and appears at the very top!
+    validFiles.sort((a, b) => {
+      const aMod = Number(a.lastModified || 0);
+      const bMod = Number(b.lastModified || 0);
+      if (aMod !== bMod) return aMod - bMod;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
     // Sequential Streaming Batch Engine (1 file at a time with GC yields prevents mobile browser crashes)
     if (autoUploadToDrive && !isDriveConnected()) {
       await ensureDriveConnectedForAutoUpload(false);
@@ -1598,7 +1606,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   totalQuestions: totalQs,
                   maxMarks: totalQs * cMarks,
                   hasPlayablePaper: true,
-                  createdAt: Date.now() + idx,
+                  createdAt: Date.now() + idx * 10,
+                  updatedAt: Date.now() + idx * 10,
                 };
                 if (autoUploadToDrive && isDriveConnected()) {
                   const driveFolderId = await resolveDriveFolderForPortalFolder(chosenFolder);
@@ -1756,7 +1765,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                   driveSyncedAt: Date.now(),
                   storageSource: 'google-drive',
                   hasPlayablePaper: true,
-                  createdAt: Date.now() + idx,
+                  createdAt: Date.now() + idx * 10,
+                  updatedAt: Date.now() + idx * 10,
                 };
                 await onSaveTest(pdfDriveMeta, [], undefined, {
                   awaitServerSync: true,
@@ -1845,7 +1855,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 openCount: 0,
                 playCount: 0,
                 completionCount: 0,
-                createdAt: Date.now() + idx,
+                createdAt: Date.now() + idx * 10,
+                updatedAt: Date.now() + idx * 10,
               };
               await onSaveTest(batchMeta, qs, interactivePdfHtml, {
                 awaitServerSync: true,
@@ -3389,7 +3400,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         </div>
       </div>
 
-      {/* 1-Click Master Google Drive Folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) Import & Auto-Sync Bar */}
+      {/* 1-Click Master Google Drive Folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-) Import & Auto-Sync Bar */}
       {activeSubTab !== 'drive' && (
         <div className="ice-glass-strong rounded-2xl p-3.5 sm:p-4 border-2 border-emerald-300/90 dark:border-emerald-700/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
           <div className="flex items-start sm:items-center gap-3">
@@ -3399,7 +3410,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             <div className="text-xs sm:text-sm">
               <div className="font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
                 <span>
-                  Google Drive Master Folder Linked (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+                  Google Drive Master Folder Linked (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
                 </span>
                 <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-extrabold">
                   {tests.length} Tests Live · {folders.length} Folders
@@ -3412,7 +3423,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <a
-              href="https://drive.google.com/drive/folders/1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr"
+              href="https://drive.google.com/drive/folders/1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-extrabold shadow-sm transition"
@@ -5700,10 +5711,24 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
                 if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
                   return a.isPinned ? -1 : 1;
                 }
-                if (a.isPinned && b.isPinned) {
+                if (a.isPinned && b.isPinned && (b.pinnedAt || 0) !== (a.pinnedAt || 0)) {
                   return (b.pinnedAt || 0) - (a.pinnedAt || 0);
                 }
-                return (b.createdAt || 0) - (a.createdAt || 0);
+                const aTime = Number(a.updatedAt || a.createdAt || 0);
+                const bTime = Number(b.updatedAt || b.createdAt || 0);
+                if (Math.abs(bTime - aTime) > 1500) {
+                  return bTime - aTime;
+                }
+                const titleDesc = String(b.title || '').localeCompare(
+                  String(a.title || ''),
+                  undefined,
+                  { numeric: true, sensitivity: 'base' }
+                );
+                if (titleDesc !== 0 && Math.abs(bTime - aTime) <= 50) {
+                  return titleDesc;
+                }
+                if (bTime !== aTime) return bTime - aTime;
+                return titleDesc;
               })
               .map((test) => {
                 const isScheduledFuture = Boolean(

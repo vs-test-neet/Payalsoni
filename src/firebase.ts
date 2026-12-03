@@ -597,7 +597,7 @@ function buildFirestoreTestDoc(meta: CbtTestMeta, includeBanner = true): Record<
     htmlChunkCount: Math.max(0, Number(meta.htmlChunkCount) || 0),
     scheduledAt: meta.scheduledAt && Number(meta.scheduledAt) > 0 ? Number(meta.scheduledAt) : 0,
     createdAt: Number(meta.createdAt) || Date.now(),
-    updatedAt: Date.now(),
+    updatedAt: Number(meta.updatedAt) > 0 ? Number(meta.updatedAt) : Number(meta.createdAt) || Date.now(),
   };
   if (includeBanner && meta.bannerUrl !== undefined) {
     const b = meta.bannerUrl ? String(meta.bannerUrl) : '';

@@ -260,7 +260,7 @@ const DUPLICATE_TEST_FILE_ALIASES: Record<string, string> = {
   test_mwc4heg5: 'test_mwdrmtnf_0_v02j',
 };
 
-const ROOT_DRIVE_FOLDER_ID_SERVER = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
+const ROOT_DRIVE_FOLDER_ID_SERVER = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
 const SAFE_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{8,120}$/;
 let activeDriveAccessTokenInRam = '';
 const verifiedPublicDriveIds = new Set<string>();
@@ -707,7 +707,7 @@ const diskPackWaiters: Array<() => void> = [];
 
 async function writeTestJsonToDisk(safeId: string, _jsonStr: string): Promise<void> {
   // Zero Server Disk Policy: Never write .bin or .json test payloads to server disk;
-  // all test papers live in Google Drive (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) while server disk remains 0 B.
+  // all test papers live in Google Drive (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-) while server disk remains 0 B.
   for (const ext of ['bin', 'json', 'html.gz']) {
     const p = path.join(TESTS_DIR, `${safeId}.${ext}`);
     if (fs.existsSync(p)) {
@@ -1058,10 +1058,35 @@ function getBootstrapBuffer(): Buffer {
   if (cachedBootstrapBuffer && cachedBootstrapVersion === memoryStore.version) {
     return cachedBootstrapBuffer;
   }
-  const enrichedTests = memoryStore.tests.map((t) => ({
-    ...t,
-    hasPlayablePaper: hasPlayableLocalPaper(t),
-  }));
+  const enrichedTests = memoryStore.tests
+    .map(
+      (t): Record<string, unknown> => ({
+        ...t,
+        hasPlayablePaper: hasPlayableLocalPaper(t),
+      })
+    )
+    .sort((a, b) => {
+      if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
+        return a.isPinned ? -1 : 1;
+      }
+      if (a.isPinned && b.isPinned && Number(b.pinnedAt || 0) !== Number(a.pinnedAt || 0)) {
+        return Number(b.pinnedAt || 0) - Number(a.pinnedAt || 0);
+      }
+      const aTime = Number(a.updatedAt || a.createdAt || 0);
+      const bTime = Number(b.updatedAt || b.createdAt || 0);
+      if (Math.abs(bTime - aTime) > 1500) {
+        return bTime - aTime;
+      }
+      const titleDesc = String(b.title || '').localeCompare(String(a.title || ''), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
+      if (titleDesc !== 0 && Math.abs(bTime - aTime) <= 50) {
+        return titleDesc;
+      }
+      if (bTime !== aTime) return bTime - aTime;
+      return titleDesc;
+    });
   const sanitizedPublicStudents = memoryStore.students.slice(0, 10000).map((s) => {
     const copy = { ...s };
     delete copy.passwordPlain;
@@ -2261,6 +2286,8 @@ async function startServer() {
     name: string;
     mimeType: string;
     size?: string;
+    modifiedTime?: string;
+    createdTime?: string;
     webViewLink?: string;
     shortcutDetails?: { targetId?: string; targetMimeType?: string };
   };
@@ -2339,7 +2366,16 @@ async function startServer() {
     maxDepth: number,
     headers: Record<string, string>,
     visited = new Set<string>()
-  ): Promise<Array<{ id: string; name: string; mimeType: string; size?: string }> | null> {
+  ): Promise<
+    Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+      createdTime?: string;
+    }> | null
+  > {
     if (!folderId || visited.has(folderId)) return [];
     visited.add(folderId);
 
@@ -2347,14 +2383,24 @@ async function startServer() {
     const [rawFiles, childSubs] = await Promise.all([
       fetchDrivePaginatedServer(
         filesQ,
-        'files(id,name,mimeType,size,shortcutDetails(targetId,targetMimeType))',
+        'files(id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType))',
         headers
       ),
       maxDepth > 0 ? listDriveSubfoldersServer(folderId, headers) : Promise.resolve([]),
     ]);
     if (!rawFiles) return null;
 
-    const map = new Map<string, { id: string; name: string; mimeType: string; size?: string }>();
+    const map = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        mimeType: string;
+        size?: string;
+        modifiedTime?: string;
+        createdTime?: string;
+      }
+    >();
     for (const f of rawFiles) {
       const rawMime = String(f.mimeType || 'application/octet-stream');
       const isShortcut =
@@ -2381,6 +2427,8 @@ async function startServer() {
           name: fileName,
           mimeType: effectiveMime,
           size: f.size,
+          modifiedTime: f.modifiedTime,
+          createdTime: f.createdTime,
         });
       }
     }
@@ -2547,7 +2595,14 @@ async function startServer() {
 
       const upsertDriveFilesIntoFolder = (
         folder: Record<string, unknown>,
-        files: Array<{ id: string; name: string; mimeType: string; size?: string }>
+        files: Array<{
+          id: string;
+          name: string;
+          mimeType: string;
+          size?: string;
+          modifiedTime?: string;
+          createdTime?: string;
+        }>
       ) => {
         const htmlFiles = files.filter(
           (f) =>
@@ -2599,6 +2654,8 @@ async function startServer() {
         ];
 
         for (const file of testFiles) {
+          const rawModMs = Date.parse(String(file.modifiedTime || file.createdTime || ''));
+          const driveModMs = Number.isFinite(rawModMs) && rawModMs > 0 ? rawModMs : 0;
           const existingTest = memoryStore.tests.find(
             (t) =>
               String(t.driveFileId || '') === file.id ||
@@ -2615,7 +2672,10 @@ async function startServer() {
               );
               changed = true;
             }
+            const modChanged =
+              driveModMs > 0 && Number(existingTest.updatedAt || 0) !== driveModMs;
             if (
+              modChanged ||
               String(existingTest.driveFileName || '') !== file.name ||
               String(existingTest.folderId || '') !== String(folder.id) ||
               String(existingTest.folderName || '') !== String(folder.name)
@@ -2626,7 +2686,12 @@ async function startServer() {
               }
               existingTest.folderId = String(folder.id);
               existingTest.folderName = String(folder.name);
-              existingTest.updatedAt = Date.now();
+              if (driveModMs > 0) {
+                existingTest.createdAt = driveModMs;
+                existingTest.updatedAt = driveModMs;
+              } else {
+                existingTest.updatedAt = Date.now();
+              }
               changed = true;
             }
           } else {
@@ -2636,6 +2701,7 @@ async function startServer() {
             memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter(
               (id) => id !== newTestId
             );
+            const effectiveTs = driveModMs > 0 ? driveModMs : Date.now();
             const newCard: Record<string, unknown> = isPdf
               ? {
                   id: newTestId,
@@ -2664,7 +2730,8 @@ async function startServer() {
                   storageSource: 'google-drive',
                   hasPlayablePaper: true,
                   scheduledAt: 0,
-                  createdAt: Date.now(),
+                  createdAt: effectiveTs,
+                  updatedAt: effectiveTs,
                 }
               : {
                   id: newTestId,
@@ -2698,7 +2765,8 @@ async function startServer() {
                   storageSource: 'google-drive',
                   hasPlayablePaper: true,
                   scheduledAt: 0,
-                  createdAt: Date.now(),
+                  createdAt: effectiveTs,
+                  updatedAt: effectiveTs,
                 };
             memoryStore.tests.push(newCard);
             changed = true;
@@ -4891,7 +4959,7 @@ async function startServer() {
           ...(prevTest || {}),
           ...meta,
           id: safeId,
-          updatedAt: Date.now(),
+          updatedAt: Number(meta?.updatedAt) > 0 ? Number(meta.updatedAt) : Date.now(),
         };
 
         if (meta && Object.prototype.hasOwnProperty.call(meta, 'bannerUrl')) {
@@ -5027,7 +5095,7 @@ async function startServer() {
       ...(prevTest || {}),
       ...meta,
       id: safeId,
-      updatedAt: Date.now(),
+      updatedAt: Number(meta?.updatedAt) > 0 ? Number(meta.updatedAt) : Date.now(),
     };
     if (Object.prototype.hasOwnProperty.call(meta, 'bannerUrl')) {
       updatedMeta.bannerUrl = meta.bannerUrl ? String(meta.bannerUrl) : '';
@@ -6485,6 +6553,7 @@ async function startServer() {
       driveFileName?: string;
       driveFileSize?: number;
       storageSource?: 'local' | 'google-drive';
+      updatedAt?: number;
     };
     const driveFileId = typeof body.driveFileId === 'string' ? body.driveFileId.trim() : '';
     const drivePdfFileId =
@@ -6511,7 +6580,12 @@ async function startServer() {
     target.storageSource = body.storageSource || 'google-drive';
     target.driveSyncedAt = Date.now();
     target.hasPlayablePaper = true;
-    target.updatedAt = Date.now();
+    if (Number(body.updatedAt) > 0) {
+      target.updatedAt = Number(body.updatedAt);
+      target.createdAt = Number(body.updatedAt);
+    } else if (!target.updatedAt) {
+      target.updatedAt = Date.now();
+    }
 
     patchedPaperCache.delete(rawId);
     patchedPaperCache.delete(`${rawId}::offline`);

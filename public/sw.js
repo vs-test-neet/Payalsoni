@@ -1,4 +1,4 @@
-const APP_CACHE_NAME = 'vs-test-app-v25';
+const APP_CACHE_NAME = 'vs-test-app-v28';
 const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const VALID_CACHES = [APP_CACHE_NAME, PAPERS_CACHE_NAME];
 

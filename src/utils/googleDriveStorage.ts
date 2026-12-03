@@ -29,8 +29,12 @@ const INTERACTIVE_DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive',
 ] as const;
 
-export const VS_DRIVE_FOLDER_NAME = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
-export const DEFAULT_VS_DRIVE_ROOT_FOLDER_ID = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
+export const VS_DRIVE_FOLDER_NAME = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
+export const DEFAULT_VS_DRIVE_ROOT_FOLDER_ID = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
+const LEGACY_VS_DRIVE_ROOT_FOLDER_IDS = new Set([
+  '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr',
+  'VS_TEST_NEET_STORAGE',
+]);
 const CUSTOM_ROOT_FOLDER_STORAGE_KEY = 'vs_custom_drive_root_folder_id_v1';
 const DELETED_DRIVE_FILE_IDS_KEY = 'vs_deleted_drive_file_ids_v1';
 
@@ -96,12 +100,16 @@ export function getConfiguredRootDriveFolderId(): string {
   try {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem(CUSTOM_ROOT_FOLDER_STORAGE_KEY);
-      if (
-        saved &&
-        /^[a-zA-Z0-9_-]{10,120}$/.test(saved.trim()) &&
-        saved.trim() !== 'VS_TEST_NEET_STORAGE'
-      ) {
-        return saved.trim();
+      const trimmed = saved ? saved.trim() : '';
+      if (trimmed && LEGACY_VS_DRIVE_ROOT_FOLDER_IDS.has(trimmed)) {
+        window.localStorage.setItem(
+          CUSTOM_ROOT_FOLDER_STORAGE_KEY,
+          DEFAULT_VS_DRIVE_ROOT_FOLDER_ID
+        );
+        return DEFAULT_VS_DRIVE_ROOT_FOLDER_ID;
+      }
+      if (trimmed && /^[a-zA-Z0-9_-]{10,120}$/.test(trimmed)) {
+        return trimmed;
       }
     }
   } catch {
@@ -706,7 +714,7 @@ export async function listFilesInDriveFolder(folderId: string): Promise<DriveFil
   do {
     const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
     const res = await driveFetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&supportsAllDrives=true&includeItemsFromAllDrives=true&orderBy=createdTime desc&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,parents,shared,shortcutDetails(targetId,targetMimeType))${tokenParam}`
+      `https://www.googleapis.com/drive/v3/files?q=${q}&supportsAllDrives=true&includeItemsFromAllDrives=true&orderBy=modifiedTime desc&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,parents,shared,shortcutDetails(targetId,targetMimeType))${tokenParam}`
     );
     if (!res.ok) {
       throw await parseDriveErrorResponse(res, 'Could not list files inside Google Drive folder');
@@ -962,7 +970,7 @@ export async function listDriveFiles(options?: {
   searchQuery?: string;
   pageSize?: number;
 }): Promise<DriveFileEntry[]> {
-  // Strictly list files ONLY inside the linked root Google Drive folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+  // Strictly list files ONLY inside the linked root Google Drive folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
   const rootId = await ensureVsTestStorageFolder();
   const allInRoot = await listFilesInDriveFolderRecursive(rootId, 5);
   const search = (options?.searchQuery || '').trim().toLowerCase();
@@ -973,7 +981,7 @@ export async function listDriveFiles(options?: {
 }
 
 export async function listAllDriveTestFiles(maxFiles = 2000): Promise<DriveFileEntry[]> {
-  // Strictly restrict test discovery ONLY to the configured root folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+  // Strictly restrict test discovery ONLY to the configured root folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
   const rootId = await ensureVsTestStorageFolder();
   const allInRoot = await listFilesInDriveFolderRecursive(rootId, 5);
   return allInRoot.slice(0, maxFiles);
@@ -1015,7 +1023,7 @@ export async function deleteDriveFile(fileId: string, parentFolderId?: string): 
     return;
   }
 
-  // Fallback 2: remove file from the root Drive folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+  // Fallback 2: remove file from the root Drive folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
   const targetParent = parentFolderId || getConfiguredRootDriveFolderId();
   const unlinkRes = await driveFetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?supportsAllDrives=true&removeParents=${encodeURIComponent(targetParent)}`,

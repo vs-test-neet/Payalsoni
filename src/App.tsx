@@ -691,7 +691,7 @@ function AppContent() {
   const [studentTab, setStudentTab] = useState<StudentPortalTab>('tests');
   const [showQuickMenu, setShowQuickMenu] = useState(false);
 
-  // Direct Live Opening Animation (starts at 0ms in continuous motion with zero static logo hold, then zooms straight into the app)
+  // 0ms Lightweight Opening Animation (Zero Logo, Zero Lag)
   const [showOpeningSplash, setShowOpeningSplash] = useState<boolean>(true);
   const [isClosingSplash, setIsClosingSplash] = useState(false);
 
@@ -699,10 +699,10 @@ function AppContent() {
     if (!showOpeningSplash) return;
     const closeTimer = window.setTimeout(() => {
       setIsClosingSplash(true);
-    }, 1050);
+    }, 520);
     const removeTimer = window.setTimeout(() => {
       setShowOpeningSplash(false);
-    }, 1320);
+    }, 700);
     return () => {
       window.clearTimeout(closeTimer);
       window.clearTimeout(removeTimer);
@@ -1091,7 +1091,28 @@ function AppContent() {
           });
         }
       }
-      return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      return Array.from(map.values()).sort((a, b) => {
+        if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
+          return a.isPinned ? -1 : 1;
+        }
+        if (a.isPinned && b.isPinned && (b.pinnedAt || 0) !== (a.pinnedAt || 0)) {
+          return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+        }
+        const aTime = Number(a.updatedAt || a.createdAt || 0);
+        const bTime = Number(b.updatedAt || b.createdAt || 0);
+        if (Math.abs(bTime - aTime) > 1500) {
+          return bTime - aTime;
+        }
+        const titleDesc = String(b.title || '').localeCompare(String(a.title || ''), undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+        if (titleDesc !== 0 && Math.abs(bTime - aTime) <= 50) {
+          return titleDesc;
+        }
+        if (bTime !== aTime) return bTime - aTime;
+        return titleDesc;
+      });
     } catch {
       return [];
     }
@@ -2146,12 +2167,20 @@ function AppContent() {
         if (a.isPinned && b.isPinned && (b.pinnedAt || 0) !== (a.pinnedAt || 0)) {
           return (b.pinnedAt || 0) - (a.pinnedAt || 0);
         }
-        const titleCmp = String(a.title || '').localeCompare(String(b.title || ''), undefined, {
+        const aTime = Number(a.updatedAt || a.createdAt || 0);
+        const bTime = Number(b.updatedAt || b.createdAt || 0);
+        if (Math.abs(bTime - aTime) > 1500) {
+          return bTime - aTime;
+        }
+        const titleDesc = String(b.title || '').localeCompare(String(a.title || ''), undefined, {
           numeric: true,
           sensitivity: 'base',
         });
-        if (titleCmp !== 0) return titleCmp;
-        return (a.createdAt || 0) - (b.createdAt || 0);
+        if (titleDesc !== 0 && Math.abs(bTime - aTime) <= 50) {
+          return titleDesc;
+        }
+        if (bTime !== aTime) return bTime - aTime;
+        return titleDesc;
       });
       saveTestsMetaToLocalStorageSafe(finalTests);
       return finalTests;
@@ -4308,12 +4337,20 @@ function AppContent() {
         if (a.isPinned && b.isPinned && (b.pinnedAt || 0) !== (a.pinnedAt || 0)) {
           return (b.pinnedAt || 0) - (a.pinnedAt || 0);
         }
-        const titleCmp = String(a.title || '').localeCompare(String(b.title || ''), undefined, {
+        const aTime = Number(a.updatedAt || a.createdAt || 0);
+        const bTime = Number(b.updatedAt || b.createdAt || 0);
+        if (Math.abs(bTime - aTime) > 1500) {
+          return bTime - aTime;
+        }
+        const titleDesc = String(b.title || '').localeCompare(String(a.title || ''), undefined, {
           numeric: true,
           sensitivity: 'base',
         });
-        if (titleCmp !== 0) return titleCmp;
-        return (a.createdAt || 0) - (b.createdAt || 0);
+        if (titleDesc !== 0 && Math.abs(bTime - aTime) <= 50) {
+          return titleDesc;
+        }
+        if (bTime !== aTime) return bTime - aTime;
+        return titleDesc;
       });
   }, [tests, folders, selectedFolderFilter, subjectFilter, searchQuery]);
 
@@ -4459,103 +4496,22 @@ function AppContent() {
         </div>
       )}
 
-      {/* Direct Live Opening Animation (Zero Static Logo — Multi-Layer GPU Motion) */}
+      {/* 0ms Lightweight Opening Animation (Zero Logo, Zero Lag) */}
       {showOpeningSplash && !activeDomainRedirect && (
         <div
           onClick={() => {
             setIsClosingSplash(true);
-            window.setTimeout(() => setShowOpeningSplash(false), 180);
+            window.setTimeout(() => setShowOpeningSplash(false), 140);
           }}
-          className={`fixed inset-0 z-[120] flex items-center justify-center p-6 select-none cursor-pointer transition-all duration-300 ${
-            isClosingSplash ? 'opacity-0 scale-125 pointer-events-none' : 'opacity-100 scale-100'
+          className={`fixed inset-0 z-[120] flex items-center justify-center p-6 select-none cursor-pointer transition-opacity duration-200 ${
+            isClosingSplash ? 'opacity-0 pointer-events-none' : 'opacity-100'
           } bg-[#f0f6fc] dark:bg-[#060d1a]`}
         >
-          <div className="relative flex items-center justify-center w-72 h-72 sm:w-80 sm:h-80">
-            {/* Continuous Expanding Radar Energy Ripple */}
-            <div className="absolute w-52 h-52 sm:w-60 sm:h-60 rounded-[3.4rem] border-2 border-emerald-400/55 dark:border-emerald-400/45 vs-ripple-wave pointer-events-none" />
-
-            {/* Outer Counter-Rotating 3D Energy Orbit Rings */}
-            <div className="absolute w-64 h-64 sm:w-72 sm:h-72 rounded-full border-[2.5px] border-dashed border-[#181b70]/25 dark:border-sky-400/35 vs-orbit-ring-cw pointer-events-none" />
-            <div className="absolute w-60 h-60 sm:w-68 sm:h-68 rounded-full border-[2.5px] border-transparent border-t-emerald-500 border-b-sky-500 vs-orbit-ring-ccw pointer-events-none" />
-
-            {/* 3D Animated Stage Container (Never static — continuous 3D motion) */}
-            <div className="relative w-52 h-52 sm:w-60 sm:h-60 rounded-[3.2rem] overflow-hidden shadow-[0_24px_60px_-12px_rgba(24,27,112,0.48)] vs-logo-squircle-anim">
-              {/* Layer 1: Royal Navy Base + Live Laser-Drawing Perimeter Border */}
-              <svg
-                viewBox="0 0 240 240"
-                className="absolute inset-0 w-full h-full block"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <defs>
-                  <linearGradient id="vsBaseGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#1e228a" />
-                    <stop offset="55%" stopColor="#181b70" />
-                    <stop offset="100%" stopColor="#0f1254" />
-                  </linearGradient>
-                  <linearGradient id="vsLaserGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#38bdf8" />
-                    <stop offset="50%" stopColor="#12b855" />
-                    <stop offset="100%" stopColor="#ffffff" />
-                  </linearGradient>
-                </defs>
-                <rect width="240" height="240" rx="54" fill="url(#vsBaseGrad)" />
-                <rect
-                  x="5"
-                  y="5"
-                  width="230"
-                  height="230"
-                  rx="50"
-                  fill="none"
-                  stroke="url(#vsLaserGrad)"
-                  strokeWidth="4.5"
-                  className="vs-border-laser-anim"
-                />
-              </svg>
-
-              {/* Layer 2: Standalone GPU-Animated 'V' Letter Layer */}
-              <div className="absolute inset-0 w-full h-full vs-logo-v-anim pointer-events-none">
-                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
-                  <path
-                    d="M 22 52 L 50 52 L 75 135 L 101 52 L 128 52 L 88 172 L 62 172 Z"
-                    fill="#ffffff"
-                    stroke="#38bdf8"
-                    strokeWidth="2.5"
-                    className="vs-letter-trace-path"
-                  />
-                </svg>
-              </div>
-
-              {/* Layer 3: Standalone GPU-Animated 'S' Letter Layer */}
-              <div className="absolute inset-0 w-full h-full vs-logo-s-anim pointer-events-none">
-                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
-                  <path
-                    d="M 173 49 C 194 49 211 55 219 63 L 208 87 C 199 80 186 75 173 75 C 159 75 152 81 152 89 C 152 98 162 101 180 106 C 205 113 221 124 221 147 C 221 173 200 191 167 191 C 144 191 125 182 116 173 L 128 148 C 138 157 153 165 168 165 C 183 165 192 158 192 149 C 192 139 182 135 163 129 C 139 122 124 111 124 90 C 124 65 144 49 173 49 Z"
-                    fill="#ffffff"
-                    stroke="#38bdf8"
-                    strokeWidth="2.5"
-                    className="vs-letter-trace-path"
-                  />
-                </svg>
-              </div>
-
-              {/* Layer 4: Standalone GPU-Animated Rising Emerald-Green Swoosh Arrow */}
-              <div className="absolute inset-0 w-full h-full vs-logo-arrow-anim pointer-events-none">
-                <svg viewBox="0 0 240 240" className="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
-                  <path
-                    d="M 32 204 C 66 196 105 168 126 112 L 114 109 L 136 82 L 151 119 L 139 116 C 117 177 77 201 32 204 Z"
-                    fill="#12b855"
-                    stroke="#6ee7b7"
-                    strokeWidth="2"
-                  />
-                </svg>
-              </div>
-
-              {/* Layer 5: Continuous Diagonal Glossy Light Sweep */}
-              <div
-                className="absolute inset-0 w-1/2 h-full bg-gradient-to-r from-transparent via-white/35 to-transparent pointer-events-none vs-logo-gloss-sheen"
-                style={{ transform: 'translateX(-150%) skewX(-24deg)' }}
-              />
-            </div>
+          <div className="relative flex items-center justify-center w-64 h-64">
+            <div className="absolute w-44 h-44 rounded-full border-[3px] border-sky-500/55 vs-pure-shockwave-1 pointer-events-none" />
+            <div className="absolute w-52 h-52 rounded-full border-4 border-transparent border-t-sky-500 border-b-emerald-500 vs-pure-ring-1 pointer-events-none" />
+            <div className="absolute w-44 h-44 rounded-full border-4 border-transparent border-l-blue-600 border-r-emerald-400 vs-pure-ring-2 pointer-events-none" />
+            <div className="relative w-16 h-16 rounded-full bg-gradient-to-tr from-sky-500 via-emerald-500 to-blue-600 vs-pure-plasma-core pointer-events-none" />
           </div>
         </div>
       )}

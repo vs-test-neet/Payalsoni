@@ -468,6 +468,10 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         file.name.replace(/\.(html?|pdf|gz)$/i, '').replace(/[_-]+/g, ' ').trim() || file.name;
       const newTestId = `drv_${file.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 22)}`;
 
+      const parsedDriveModMs = file.modifiedTime ? Date.parse(file.modifiedTime) : 0;
+      const effectiveModTime =
+        Number.isFinite(parsedDriveModMs) && parsedDriveModMs > 0 ? parsedDriveModMs : Date.now();
+
       if (isPdf) {
         const resolvedAttachmentPdfId = `pdf_${newTestId}`;
 
@@ -499,7 +503,8 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
           storageSource: 'google-drive',
           hasPlayablePaper: true,
           scheduledAt: 0,
-          createdAt: Date.now(),
+          createdAt: effectiveModTime,
+          updatedAt: effectiveModTime,
         };
         await Promise.all([
           onSaveTest(pdfMeta, [], undefined, {
@@ -515,6 +520,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
               driveFileName: file.name,
               driveFileSize: file.size,
               storageSource: 'google-drive',
+              updatedAt: effectiveModTime,
             }),
           }).catch(() => {}),
         ]);
@@ -558,7 +564,8 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         storageSource: 'google-drive',
         hasPlayablePaper: true,
         scheduledAt: 0,
-        createdAt: Date.now(),
+        createdAt: effectiveModTime,
+        updatedAt: effectiveModTime,
       };
       await Promise.all([
         onSaveTest(htmlMeta, [], undefined, {
@@ -574,6 +581,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
             driveFileName: file.name,
             driveFileSize: file.size,
             storageSource: 'google-drive',
+            updatedAt: effectiveModTime,
           }),
         }).catch(() => {}),
       ]);
@@ -828,9 +836,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         for (const { folder, filesInFolder, ok } of folderFilesResults) {
           if (!ok) continue;
           scannedFolderIds.add(folder.id);
-          filesInFolder.sort((a, b) =>
-            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-          );
+          filesInFolder.sort((a, b) => {
+            const aMod = a.modifiedTime ? Date.parse(a.modifiedTime) : 0;
+            const bMod = b.modifiedTime ? Date.parse(b.modifiedTime) : 0;
+            if (bMod !== aMod) return bMod - aMod;
+            return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+          });
           for (const f of filesInFolder) {
             allSeenDriveFileIds.add(f.id);
             if (!f.shared) {
@@ -928,7 +939,13 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
                   !existingTest.isPdfOnly &&
                   existingTest.drivePdfFileId !== folder.drivePdfFileId);
 
-              if (folderOrMetaChanged || !existsOnServer) {
+              const parsedModMs = file.modifiedTime ? Date.parse(file.modifiedTime) : 0;
+              const validDriveModMs =
+                Number.isFinite(parsedModMs) && parsedModMs > 0 ? parsedModMs : 0;
+              const modTimeNeedsSync =
+                validDriveModMs > 0 && Number(existingTest.updatedAt || 0) !== validDriveModMs;
+
+              if (folderOrMetaChanged || modTimeNeedsSync || !existsOnServer) {
                 const updatedMeta: CbtTestMeta = {
                   ...existingTest,
                   title: fileWasRenamedInDrive ? cleanTitle : existingTest.title,
@@ -939,6 +956,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
                   folderName: folder.name,
                   hasPlayablePaper: true,
                   storageSource: 'google-drive',
+                  ...(validDriveModMs > 0
+                    ? {
+                        createdAt: validDriveModMs,
+                        updatedAt: validDriveModMs,
+                      }
+                    : {}),
                   ...(folder.attachmentPdfId && !existingTest.isPdfOnly
                     ? {
                         attachmentPdfId: folder.attachmentPdfId,
@@ -964,6 +987,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
                       driveFileName: file.name,
                       driveFileSize: file.size,
                       storageSource: 'google-drive',
+                      ...(validDriveModMs > 0 ? { updatedAt: validDriveModMs } : {}),
                     }),
                   }).catch(() => {}),
                 ]);
@@ -977,7 +1001,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
           }
         }
 
-        // Also check any direct HTML or PDF files sitting right in the root folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
+        // Also check any direct HTML or PDF files sitting right in the root folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
         const rootDirectFiles = isFullSync
           ? await listFilesInDriveFolder(verifiedRootId).catch(() => [])
           : [];
@@ -1011,9 +1035,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
             metadataUpdatedCount++;
           }
 
-          rootDirectFiles.sort((a, b) =>
-            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-          );
+          rootDirectFiles.sort((a, b) => {
+            const aMod = a.modifiedTime ? Date.parse(a.modifiedTime) : 0;
+            const bMod = b.modifiedTime ? Date.parse(b.modifiedTime) : 0;
+            if (bMod !== aMod) return bMod - aMod;
+            return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+          });
           for (const file of rootDirectFiles) {
             const targetFolder =
               guessPortalFolderForRootFile(file.name, workingFolders) || workingFolders[0];
@@ -1713,7 +1740,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         )}
       </div>
 
-      {/* Direct Upload -> Auto-Publish Portal Folders in Google Drive (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) */}
+      {/* Direct Upload -> Auto-Publish Portal Folders in Google Drive (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-) */}
       <div className="ice-glass rounded-3xl p-5 sm:p-6 border border-emerald-200/80 dark:border-emerald-800/60 shadow-lg space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
@@ -1782,7 +1809,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
             type="text"
             value={rootDriveFolderInput}
             onChange={(e) => setRootDriveFolderInput(e.target.value)}
-            placeholder="https://drive.google.com/drive/folders/1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr"
+            placeholder="https://drive.google.com/drive/folders/1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-"
             className="flex-1 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100"
           />
           <button
@@ -1943,7 +1970,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         </div>
       </div>
 
-      {/* Drive File Browser & Direct Import (Strictly Folder 1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) */}
+      {/* Drive File Browser & Direct Import (Strictly Folder 1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-) */}
       {!needsAuth && (
         <div className="ice-glass rounded-3xl p-5 sm:p-6 border border-white/60 dark:border-slate-700/60 shadow-lg space-y-4">
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">

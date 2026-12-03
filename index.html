@@ -60,59 +60,38 @@
     </script>
     <style>
       body { margin: 0; background: #f0f6fc; }
-      @keyframes vsPreOrbitCw { 0% { transform: rotate(0deg) scale(0.75); } 100% { transform: rotate(360deg) scale(1.08); } }
-      @keyframes vsPreOrbitCcw { 0% { transform: rotate(360deg) scale(1.15); } 100% { transform: rotate(0deg) scale(0.92); } }
-      @keyframes vsPreStage3d {
-        0% { transform: perspective(900px) scale(0.15) rotateX(35deg) rotateY(-30deg) rotateZ(-15deg); opacity: 0; }
-        55% { transform: perspective(900px) scale(1.06) rotateX(-8deg) rotateY(10deg) rotateZ(3deg); opacity: 1; }
-        100% { transform: perspective(900px) scale(1.02) rotateX(-2deg) rotateY(3deg) rotateZ(0deg); opacity: 1; }
+      @keyframes vsPreQuantum1 {
+        0% { transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(0deg) scale(0.84); }
+        50% { transform: perspective(900px) rotateX(44deg) rotateY(22deg) rotateZ(180deg) scale(1.08); }
+        100% { transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(360deg) scale(0.84); }
       }
-      @keyframes vsPreLetterV {
-        0% { transform: translate3d(-85px,-75px,0) scale(0.2) rotate(-28deg); opacity: 0; }
-        70% { transform: translate3d(7px,6px,0) scale(1.12) rotate(4deg); opacity: 1; }
-        100% { transform: translate3d(0,-3px,0) scale(1.03) rotate(0deg); opacity: 1; }
+      @keyframes vsPreQuantum2 {
+        0% { transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(360deg) scale(1.06); }
+        50% { transform: perspective(900px) rotateX(-38deg) rotateY(-25deg) rotateZ(180deg) scale(0.84); }
+        100% { transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(0deg) scale(1.06); }
       }
-      @keyframes vsPreLetterS {
-        0% { transform: translate3d(85px,75px,0) scale(0.2) rotate(28deg); opacity: 0; }
-        70% { transform: translate3d(-7px,-6px,0) scale(1.12) rotate(-4deg); opacity: 1; }
-        100% { transform: translate3d(0,3px,0) scale(1.03) rotate(0deg); opacity: 1; }
+      @keyframes vsPreGyro {
+        0% { transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(0deg) scale(0.92); }
+        50% { transform: perspective(900px) rotateY(-58deg) rotateX(-18deg) rotateZ(180deg) scale(1.1); }
+        100% { transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(360deg) scale(0.92); }
       }
-      @keyframes vsPreArrowLaunch {
-        0% { transform: translate3d(-105px,110px,0) scale(0.15) rotate(32deg); opacity: 0; }
-        70% { transform: translate3d(10px,-12px,0) scale(1.18) rotate(-5deg); opacity: 1; }
-        100% { transform: translate3d(5px,-7px,0) scale(1.07) rotate(-2deg); opacity: 1; }
+      @keyframes vsPreShock {
+        0% { transform: scale(0.25); opacity: 0.92; }
+        100% { transform: scale(2.15); opacity: 0; }
       }
-      @keyframes vsPreLaser {
-        0% { stroke-dashoffset: 860; }
-        100% { stroke-dashoffset: -860; }
+      @keyframes vsPrePlasma {
+        0% { transform: scale(0.6) rotate(0deg); border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%; }
+        50% { transform: scale(1.18) rotate(180deg); border-radius: 62% 38% 37% 63% / 56% 59% 41% 44%; }
+        100% { transform: scale(0.6) rotate(360deg); border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%; }
       }
     </style>
     <div id="root">
       <div style="position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;background:#f0f6fc;overflow:hidden;">
-        <div style="position:relative;width:288px;height:288px;display:flex;align-items:center;justify-content:center;">
-          <div style="position:absolute;width:256px;height:256px;border-radius:9999px;border:2.5px dashed rgba(24,27,112,0.25);animation:vsPreOrbitCw 1.2s linear infinite;"></div>
-          <div style="position:absolute;width:236px;height:236px;border-radius:9999px;border:2.5px solid transparent;border-top-color:#12b855;border-bottom-color:#0ea5e9;animation:vsPreOrbitCcw 1.4s linear infinite;"></div>
-          <div style="position:relative;width:208px;height:208px;border-radius:48px;overflow:hidden;box-shadow:0 24px 60px -12px rgba(24,27,112,0.45);animation:vsPreStage3d 0.85s cubic-bezier(0.16,1,0.3,1) both;">
-            <svg viewBox="0 0 240 240" style="position:absolute;inset:0;width:100%;height:100%;display:block;">
-              <rect width="240" height="240" rx="54" fill="#181b70" />
-              <rect x="5" y="5" width="230" height="230" rx="50" fill="none" stroke="#12b855" stroke-width="4.5" stroke-dasharray="860" style="animation:vsPreLaser 1.15s linear infinite;" />
-            </svg>
-            <div style="position:absolute;inset:0;opacity:0;animation:vsPreLetterV 0.55s cubic-bezier(0.16,1,0.3,1) 0.15s forwards;">
-              <svg viewBox="0 0 240 240" style="width:100%;height:100%;display:block;">
-                <path d="M 22 52 L 50 52 L 75 135 L 101 52 L 128 52 L 88 172 L 62 172 Z" fill="#ffffff" stroke="#38bdf8" stroke-width="2" />
-              </svg>
-            </div>
-            <div style="position:absolute;inset:0;opacity:0;animation:vsPreLetterS 0.55s cubic-bezier(0.16,1,0.3,1) 0.32s forwards;">
-              <svg viewBox="0 0 240 240" style="width:100%;height:100%;display:block;">
-                <path d="M 173 49 C 194 49 211 55 219 63 L 208 87 C 199 80 186 75 173 75 C 159 75 152 81 152 89 C 152 98 162 101 180 106 C 205 113 221 124 221 147 C 221 173 200 191 167 191 C 144 191 125 182 116 173 L 128 148 C 138 157 153 165 168 165 C 183 165 192 158 192 149 C 192 139 182 135 163 129 C 139 122 124 111 124 90 C 124 65 144 49 173 49 Z" fill="#ffffff" stroke="#38bdf8" stroke-width="2" />
-              </svg>
-            </div>
-            <div style="position:absolute;inset:0;opacity:0;animation:vsPreArrowLaunch 0.58s cubic-bezier(0.16,1,0.3,1) 0.48s forwards;">
-              <svg viewBox="0 0 240 240" style="width:100%;height:100%;display:block;">
-                <path d="M 32 204 C 66 196 105 168 126 112 L 114 109 L 136 82 L 151 119 L 139 116 C 117 177 77 201 32 204 Z" fill="#12b855" stroke="#6ee7b7" stroke-width="2" />
-              </svg>
-            </div>
-          </div>
+        <div style="position:relative;width:240px;height:240px;display:flex;align-items:center;justify-content:center;">
+          <div style="position:absolute;width:176px;height:176px;border-radius:9999px;border:3px solid rgba(14,165,233,0.5);animation:vsPreShock 0.72s cubic-bezier(0.16,1,0.3,1) infinite;"></div>
+          <div style="position:absolute;width:208px;height:208px;border-radius:9999px;border:4px solid transparent;border-top-color:#0ea5e9;border-bottom-color:#12b855;animation:vsPreQuantum1 0.88s linear infinite;"></div>
+          <div style="position:absolute;width:176px;height:176px;border-radius:9999px;border:4px solid transparent;border-left-color:#2563eb;border-right-color:#10b981;animation:vsPreQuantum2 0.96s linear infinite;"></div>
+          <div style="position:relative;width:64px;height:64px;border-radius:9999px;background:linear-gradient(135deg,#0ea5e9,#12b855,#2563eb);animation:vsPrePlasma 0.9s ease-in-out infinite;"></div>
         </div>
       </div>
     </div>
