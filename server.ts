@@ -1731,6 +1731,8 @@ async function startServer() {
     if (f.drivePdfFileId) out.drivePdfFileId = String(f.drivePdfFileId);
     if (f.driveFolderId) out.driveFolderId = String(f.driveFolderId);
     if (f.driveFolderWebUrl) out.driveFolderWebUrl = String(f.driveFolderWebUrl);
+    if (f.parentId) out.parentId = String(f.parentId);
+    if (f.parentDriveFolderId) out.parentDriveFolderId = String(f.parentDriveFolderId);
     if (typeof f.order === 'number' && Number.isFinite(f.order)) out.order = Number(f.order);
     return out;
   };
@@ -1795,6 +1797,8 @@ async function startServer() {
       d.description,
       d.subject,
       d.driveFolderId,
+      d.parentId,
+      d.parentDriveFolderId,
       d.drivePdfFileId,
       d.attachmentPdfId,
       d.attachmentPdfName,
@@ -2472,447 +2476,7 @@ async function startServer() {
     return activeRootDriveFolderIdServer || ROOT_DRIVE_FOLDER_ID_SERVER;
   }
 
-  async function runServerSideDriveMirrorSync() {
-    if (!activeDriveAccessTokenInRam || isServerDriveSyncRunning) return;
-    isServerDriveSyncRunning = true;
-    try {
-      const headers = { Authorization: `Bearer ${activeDriveAccessTokenInRam}` };
-      const effectiveRootId = await resolveVsTestRootFolderServer(headers);
-      const rawSubs = await listDriveSubfoldersServer(effectiveRootId, headers);
-      if (!rawSubs) return;
-
-      const allSubsMap = new Map<string, { id: string; name: string; webViewLink?: string }>();
-      for (const s of rawSubs) {
-        const sNorm = s.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
-        if (
-          s.name === 'VS_Test_Storage' ||
-          s.name === effectiveRootId ||
-          sNorm === 'vstest'
-        ) {
-          const nestedSubs = await listDriveSubfoldersServer(s.id, headers);
-          if (nestedSubs) {
-            for (const ns of nestedSubs) {
-              if (!allSubsMap.has(ns.id)) allSubsMap.set(ns.id, ns);
-            }
-          }
-        } else if (!allSubsMap.has(s.id)) {
-          allSubsMap.set(s.id, s);
-        }
-      }
-      const allSubs = Array.from(allSubsMap.values());
-
-      let changed = false;
-      if (allSubs.length > 0 && Number(memoryStore.hardPurgeTestsBefore || 0) > 0) {
-        memoryStore.hardPurgeTestsBefore = 0;
-        changed = true;
-      }
-
-      const activeSubIds = new Set(allSubs.map((s) => s.id));
-      const normKey = (v: string) =>
-        String(v || '')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '');
-
-      for (let i = 0; i < allSubs.length; i++) {
-        const sub = allSubs[i];
-        let matched = memoryStore.folders.find((f) => String(f.driveFolderId || '') === sub.id);
-        if (!matched) {
-          matched = memoryStore.folders.find(
-            (f) => !f.driveFolderId && normKey(String(f.name || '')) === normKey(sub.name)
-          );
-        }
-        if (matched) {
-          const matchedId = String(matched.id);
-          if (memoryStore.deletedFolderIds.includes(matchedId)) {
-            memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter(
-              (id) => id !== matchedId
-            );
-            changed = true;
-          }
-          const prevName = String(matched.name || '');
-          const rawDesc = String(matched.description || '').trim();
-          const cleanDesc =
-            !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
-              ? 'NEET & Paramedical Bilingual Test Series'
-              : rawDesc;
-          if (
-            prevName !== sub.name ||
-            matched.description !== cleanDesc ||
-            matched.driveFolderId !== sub.id
-          ) {
-            matched.name = sub.name;
-            matched.description = cleanDesc;
-            matched.driveFolderId = sub.id;
-            matched.driveFolderWebUrl =
-              sub.webViewLink || `https://drive.google.com/drive/folders/${sub.id}`;
-            matched.updatedAt = Date.now();
-            for (const t of memoryStore.tests) {
-              if (String(t.folderId || '') === matchedId) {
-                t.folderName = sub.name;
-                t.updatedAt = Date.now();
-              }
-            }
-            changed = true;
-          }
-        } else {
-          const cleanSubId = sub.id.replace(/[^a-zA-Z0-9_-]/g, '');
-          const fId = `folder_drv_${cleanSubId}`;
-          memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter((id) => id !== fId);
-          memoryStore.folders.push({
-            id: fId,
-            name: sub.name,
-            description: 'NEET & Paramedical Bilingual Test Series',
-            subject: 'NEET Full Syllabus',
-            driveFolderId: sub.id,
-            driveFolderWebUrl:
-              sub.webViewLink || `https://drive.google.com/drive/folders/${sub.id}`,
-            createdAt: Date.now() + i,
-          });
-          changed = true;
-        }
-      }
-
-      // Strictly keep ONLY folders that exist in Google Drive — delete any extra or removed folder
-      if (allSubs.length > 0) {
-        const deletedFolders = memoryStore.folders.filter(
-          (f) =>
-            String(f.driveFolderId || '') !== effectiveRootId &&
-            (!f.driveFolderId || !activeSubIds.has(String(f.driveFolderId)))
-        );
-        if (deletedFolders.length > 0) {
-          const delIds = new Set(deletedFolders.map((f) => String(f.id)));
-          memoryStore.folders = memoryStore.folders.filter((f) => !delIds.has(String(f.id)));
-          for (const df of deletedFolders) {
-            const fid = String(df.id);
-            if (!memoryStore.deletedFolderIds.includes(fid)) {
-              memoryStore.deletedFolderIds.push(fid);
-            }
-            const testsInF = memoryStore.tests.filter((t) => String(t.folderId || '') === fid);
-            memoryStore.tests = memoryStore.tests.filter((t) => String(t.folderId || '') !== fid);
-            for (const tf of testsInF) {
-              const tid = String(tf.id || '');
-              if (tid && !memoryStore.deletedTestIds.includes(tid)) {
-                memoryStore.deletedTestIds.push(tid);
-              }
-            }
-          }
-          changed = true;
-        }
-      }
-
-      // Check files inside each linked folder IN PARALLEL (depth 5 recursive + pagination) + root direct files
-      const seenDriveFileIds = new Set<string>();
-      const scannedPortalFolderIds = new Set<string>();
-      const isSyllabusPdfName = (fileName: string) =>
-        /\b(syllabus|schedule|planner|curriculum|timetable|time[-_\s]*table|brochure|calendar|scheme|symbols|formula)\b/i.test(
-          fileName
-        );
-
-      const linkedFoldersToScan = memoryStore.folders.filter(
-        (f) => f.driveFolderId && String(f.driveFolderId) !== effectiveRootId
-      );
-
-      const [folderScanResults, rootDirectFiles] = await Promise.all([
-        Promise.all(
-          linkedFoldersToScan.map(async (folder) => {
-            const dFolderId = String(folder.driveFolderId || '');
-            const files = await listDriveFilesRecursiveServer(dFolderId, 5, headers);
-            return { folder, files };
-          })
-        ),
-        listDriveFilesRecursiveServer(effectiveRootId, 0, headers),
-      ]);
-
-      const upsertDriveFilesIntoFolder = (
-        folder: Record<string, unknown>,
-        files: Array<{
-          id: string;
-          name: string;
-          mimeType: string;
-          size?: string;
-          modifiedTime?: string;
-          createdTime?: string;
-        }>
-      ) => {
-        const htmlFiles = files.filter(
-          (f) =>
-            f.mimeType === 'text/html' ||
-            f.mimeType === 'application/xhtml+xml' ||
-            /\.html?(\.gz)?$/i.test(f.name)
-        );
-        const pdfFiles = files.filter(
-          (f) => f.mimeType === 'application/pdf' || /\.pdf$/i.test(f.name)
-        );
-        const syllabusPdfs = pdfFiles.filter(
-          (pdf) => isSyllabusPdfName(pdf.name) || (htmlFiles.length > 0 && pdfFiles.length === 1)
-        );
-        const syllabusIdSet = new Set(syllabusPdfs.map((p) => p.id));
-
-        for (const f of files) {
-          seenDriveFileIds.add(f.id);
-        }
-
-        if (syllabusPdfs.length > 0) {
-          const syl = syllabusPdfs[0];
-          const resolvedPdfId = String(folder.attachmentPdfId || `pdf_folder_${folder.id}`);
-          if (
-            String(folder.drivePdfFileId || '') !== syl.id ||
-            String(folder.attachmentPdfName || '') !== syl.name
-          ) {
-            folder.drivePdfFileId = syl.id;
-            folder.attachmentPdfId = resolvedPdfId;
-            folder.attachmentPdfName = syl.name;
-            for (const t of memoryStore.tests) {
-              if (!t.isPdfOnly && String(t.folderId || '') === String(folder.id)) {
-                t.attachmentPdfId = resolvedPdfId;
-                t.attachmentPdfName = syl.name;
-                t.drivePdfFileId = syl.id;
-              }
-            }
-            changed = true;
-          }
-        } else if (folder.drivePdfFileId && String(folder.driveFolderId || '') !== ROOT_DRIVE_FOLDER_ID_SERVER) {
-          folder.drivePdfFileId = '';
-          folder.attachmentPdfId = '';
-          folder.attachmentPdfName = '';
-          changed = true;
-        }
-
-        const testFiles = [
-          ...htmlFiles,
-          ...pdfFiles.filter((pdf) => !syllabusIdSet.has(pdf.id)),
-        ];
-
-        for (const file of testFiles) {
-          const rawModMs = Date.parse(String(file.modifiedTime || file.createdTime || ''));
-          const driveModMs = Number.isFinite(rawModMs) && rawModMs > 0 ? rawModMs : 0;
-          const existingTest = memoryStore.tests.find(
-            (t) =>
-              String(t.driveFileId || '') === file.id ||
-              (Boolean(t.isPdfOnly) && String(t.drivePdfFileId || '') === file.id)
-          );
-          const cleanTitle =
-            file.name.replace(/\.(html?|pdf|gz)$/i, '').replace(/[_-]+/g, ' ').trim() ||
-            file.name;
-          if (existingTest) {
-            const existingId = String(existingTest.id || '');
-            if (existingId && memoryStore.deletedTestIds.includes(existingId)) {
-              memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter(
-                (id) => id !== existingId
-              );
-              changed = true;
-            }
-            const modChanged =
-              driveModMs > 0 && Number(existingTest.updatedAt || 0) !== driveModMs;
-            if (
-              modChanged ||
-              String(existingTest.driveFileName || '') !== file.name ||
-              String(existingTest.folderId || '') !== String(folder.id) ||
-              String(existingTest.folderName || '') !== String(folder.name)
-            ) {
-              if (String(existingTest.driveFileName || '') !== file.name) {
-                existingTest.title = cleanTitle;
-                existingTest.driveFileName = file.name;
-              }
-              existingTest.folderId = String(folder.id);
-              existingTest.folderName = String(folder.name);
-              if (driveModMs > 0) {
-                existingTest.createdAt = driveModMs;
-                existingTest.updatedAt = driveModMs;
-              } else {
-                existingTest.updatedAt = Date.now();
-              }
-              changed = true;
-            }
-          } else {
-            const isPdf =
-              file.mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-            const newTestId = `drv_${file.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 22)}`;
-            memoryStore.deletedTestIds = memoryStore.deletedTestIds.filter(
-              (id) => id !== newTestId
-            );
-            const effectiveTs = driveModMs > 0 ? driveModMs : Date.now();
-            const newCard: Record<string, unknown> = isPdf
-              ? {
-                  id: newTestId,
-                  title: cleanTitle,
-                  subTitle: `${folder.name} · PDF Test / Document`,
-                  chapter: file.name,
-                  subject: String(folder.subject || 'Normal PDF Document'),
-                  difficulty: 'Medium',
-                  folderId: String(folder.id),
-                  folderName: String(folder.name),
-                  totalQuestions: 0,
-                  maxMarks: 0,
-                  correctMarks: 4,
-                  negativeMarks: 1,
-                  durationMinutes: 180,
-                  openCount: 0,
-                  playCount: 0,
-                  completionCount: 0,
-                  isPdfOnly: true,
-                  attachmentPdfId: `pdf_${newTestId}`,
-                  attachmentPdfName: file.name,
-                  drivePdfFileId: file.id,
-                  driveFileName: file.name,
-                  driveFileSize: Number(file.size || 0),
-                  driveSyncedAt: Date.now(),
-                  storageSource: 'google-drive',
-                  hasPlayablePaper: true,
-                  scheduledAt: 0,
-                  createdAt: effectiveTs,
-                  updatedAt: effectiveTs,
-                }
-              : {
-                  id: newTestId,
-                  title: cleanTitle,
-                  subTitle: `${folder.name} · NEET CBT Test`,
-                  chapter: 'Complete Syllabus',
-                  subject: String(folder.subject || 'NEET Full Syllabus'),
-                  difficulty: 'Medium',
-                  folderId: String(folder.id),
-                  folderName: String(folder.name),
-                  ...(folder.attachmentPdfId
-                    ? {
-                        attachmentPdfId: folder.attachmentPdfId,
-                        attachmentPdfName:
-                          folder.attachmentPdfName || `${folder.name} Syllabus.pdf`,
-                        drivePdfFileId: folder.drivePdfFileId,
-                      }
-                    : {}),
-                  totalQuestions: 180,
-                  maxMarks: 720,
-                  correctMarks: 4,
-                  negativeMarks: 1,
-                  durationMinutes: 180,
-                  openCount: 0,
-                  playCount: 0,
-                  completionCount: 0,
-                  driveFileId: file.id,
-                  driveFileName: file.name,
-                  driveFileSize: Number(file.size || 0),
-                  driveSyncedAt: Date.now(),
-                  storageSource: 'google-drive',
-                  hasPlayablePaper: true,
-                  scheduledAt: 0,
-                  createdAt: effectiveTs,
-                  updatedAt: effectiveTs,
-                };
-            memoryStore.tests.push(newCard);
-            changed = true;
-          }
-        }
-      };
-
-      for (const { folder, files } of folderScanResults) {
-        if (!files) continue;
-        scannedPortalFolderIds.add(String(folder.id));
-        upsertDriveFilesIntoFolder(folder, files);
-      }
-
-      if (rootDirectFiles && rootDirectFiles.length > 0) {
-        if (memoryStore.folders.length === 0) {
-          const rootFId = `folder_drv_root_${effectiveRootId}`;
-          memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter((id) => id !== rootFId);
-          memoryStore.folders.push({
-            id: rootFId,
-            name: 'NEET CBT Test Series',
-            description: 'NEET & Paramedical Bilingual Test Series',
-            subject: 'NEET Full Syllabus',
-            driveFolderId: effectiveRootId,
-            driveFolderWebUrl: `https://drive.google.com/drive/folders/${effectiveRootId}`,
-            createdAt: Date.now(),
-          });
-          changed = true;
-        }
-        const fallbackRootFolder = memoryStore.folders[0];
-        if (fallbackRootFolder) {
-          scannedPortalFolderIds.add(String(fallbackRootFolder.id));
-          upsertDriveFilesIntoFolder(fallbackRootFolder, rootDirectFiles);
-        }
-      }
-
-      if (scannedPortalFolderIds.size > 0 && seenDriveFileIds.size > 0) {
-        const removedTests = memoryStore.tests.filter((t) => {
-          if (!t.folderId || !scannedPortalFolderIds.has(String(t.folderId))) return false;
-          const pId = t.isPdfOnly
-            ? String(t.drivePdfFileId || t.driveFileId || '')
-            : String(t.driveFileId || '');
-          return Boolean(pId) && !seenDriveFileIds.has(pId);
-        });
-        if (removedTests.length > 0) {
-          const remSet = new Set(removedTests.map((t) => String(t.id)));
-          memoryStore.tests = memoryStore.tests.filter((t) => !remSet.has(String(t.id)));
-          for (const rt of removedTests) {
-            const tid = String(rt.id || '');
-            if (tid && !memoryStore.deletedTestIds.includes(tid)) {
-              memoryStore.deletedTestIds.push(tid);
-            }
-          }
-          changed = true;
-        }
-      }
-
-      if (changed) {
-        persistTombstonesSync();
-        await markStoreUpdated(true);
-        broadcastStoreUpdate('folder_saved', { source: 'drive_auto_mirror' });
-      }
-      void ensureDrivePublicReaderBatchServer(headers);
-    } catch {
-      // ignore transient network errors
-    } finally {
-      isServerDriveSyncRunning = false;
-    }
-  }
-
-  setInterval(() => {
-    void runServerSideDriveMirrorSync();
-  }, 8000);
-
-  app.post('/api/store/drive-token', (req, res) => {
-    const tok = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
-    const incomingRoot =
-      typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
-    if (
-      incomingRoot &&
-      SAFE_DRIVE_ID_RE.test(incomingRoot) &&
-      incomingRoot !== '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-'
-    ) {
-      activeRootDriveFolderIdServer = incomingRoot;
-    } else {
-      activeRootDriveFolderIdServer = ROOT_DRIVE_FOLDER_ID_SERVER;
-    }
-    activeDriveAccessTokenInRam = tok;
-    if (tok) {
-      failedDriveFetchIds.clear();
-      const headers = { Authorization: `Bearer ${tok}` };
-      void ensureDrivePublicReaderBatchServer(headers);
-      void runServerSideDriveMirrorSync();
-    }
-    res.json({
-      ok: true,
-      rootFolderId: activeRootDriveFolderIdServer,
-      storageEmail: DEFAULT_DRIVE_STORAGE_EMAIL_SERVER,
-    });
-  });
-
-  app.post('/api/store/drive-clear-tombstones', async (_req, res) => {
-    const hadAny =
-      Number(memoryStore.hardPurgeTestsBefore || 0) > 0 ||
-      memoryStore.deletedFolderIds.length > 0 ||
-      memoryStore.deletedTestIds.length > 0;
-    memoryStore.hardPurgeTestsBefore = 0;
-    memoryStore.deletedFolderIds = [];
-    memoryStore.deletedTestIds = [];
-    if (hadAny) {
-      persistTombstonesSync();
-      await markStoreUpdated(true);
-    }
-    res.json({ ok: true, version: memoryStore.version });
-  });
-
-  // Zero-OAuth Public Google Drive Folder Sync (bypasses OAuth 403 testing mode when folder is shared "Anyone with the link")
+  // Zero-OAuth Public Google Drive Folder Sync + OAuth Mirror Sync (Unified Recursive Tree Engine)
   function getPublicFirebaseApiKeyServer(): string {
     try {
       const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
@@ -2931,80 +2495,92 @@ async function startServer() {
   ): Promise<{
     accessDenied: boolean;
     folders: Array<{ id: string; name: string; webViewLink: string }>;
-    files: Array<{ id: string; name: string; mimeType: string; size?: string; modifiedTime?: string }>;
-  }> {
-    const url = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#list`;
-    const resp = await fetch(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml',
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-    });
-    const html = await resp.text();
-    if (
-      !resp.ok ||
-      html.includes('show-login-page') ||
-      html.includes('accounts.google.com/v3/signin') ||
-      html.includes('accounts.google.com/ServiceLogin') ||
-      html.includes('show-error')
-    ) {
-      return { accessDenied: true, folders: [], files: [] };
-    }
-
-    const decodeEntities = (str: string) =>
-      str
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&#x27;/g, "'")
-        .trim();
-
-    const folders: Array<{ id: string; name: string; webViewLink: string }> = [];
-    const files: Array<{
+    files: Array<{
       id: string;
       name: string;
       mimeType: string;
       size?: string;
       modifiedTime?: string;
-    }> = [];
-    const seenIds = new Set<string>();
+      createdTime?: string;
+    }>;
+  }> {
+    try {
+      const url = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#list`;
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+      const html = await resp.text();
+      if (
+        !resp.ok ||
+        html.includes('show-login-page') ||
+        html.includes('accounts.google.com/v3/signin') ||
+        html.includes('accounts.google.com/ServiceLogin') ||
+        html.includes('show-error')
+      ) {
+        return { accessDenied: true, folders: [], files: [] };
+      }
 
-    const entryRe =
-      /<div[^>]+class="flip-entry"[^>]*id="entry-([^"]+)"[\s\S]*?<a[^>]+href="([^"]+)"[\s\S]*?<div[^>]+class="flip-entry-title"[^>]*>([\s\S]*?)<\/div>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = entryRe.exec(html)) !== null) {
-      const id = String(m[1] || '').trim();
-      const href = String(m[2] || '').trim();
-      const rawTitle = decodeEntities(String(m[3] || '').replace(/<[^>]+>/g, ''));
-      if (!id || !SAFE_DRIVE_ID_RE.test(id) || seenIds.has(id)) continue;
-      seenIds.add(id);
+      const decodeEntities = (str: string) =>
+        str
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&#39;/g, "'")
+          .replace(/&#x27;/g, "'")
+          .trim();
 
-      if (href.includes('/folders/') || href.includes('folderview')) {
-        folders.push({
-          id,
-          name: rawTitle || 'Untitled Folder',
-          webViewLink: `https://drive.google.com/drive/folders/${id}`,
-        });
-      } else {
-        const lower = rawTitle.toLowerCase();
-        const isHtml = /\.html?(\.gz)?$/i.test(lower);
-        const isPdf = /\.pdf$/i.test(lower);
-        if (isHtml || isPdf) {
-          files.push({
+      const folders: Array<{ id: string; name: string; webViewLink: string }> = [];
+      const files: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        size?: string;
+        modifiedTime?: string;
+        createdTime?: string;
+      }> = [];
+      const seenIds = new Set<string>();
+
+      const entryRe =
+        /<div[^>]+class="flip-entry"[^>]*id="entry-([^"]+)"[\s\S]*?<a[^>]+href="([^"]+)"[\s\S]*?<div[^>]+class="flip-entry-title"[^>]*>([\s\S]*?)<\/div>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = entryRe.exec(html)) !== null) {
+        const id = String(m[1] || '').trim();
+        const href = String(m[2] || '').trim();
+        const rawTitle = decodeEntities(String(m[3] || '').replace(/<[^>]+>/g, ''));
+        if (!id || !SAFE_DRIVE_ID_RE.test(id) || seenIds.has(id)) continue;
+        seenIds.add(id);
+
+        if (href.includes('/folders/') || href.includes('folderview')) {
+          folders.push({
             id,
-            name: rawTitle,
-            mimeType: isPdf ? 'application/pdf' : 'text/html',
+            name: rawTitle || 'Untitled Folder',
+            webViewLink: `https://drive.google.com/drive/folders/${id}`,
           });
+        } else {
+          const lower = rawTitle.toLowerCase();
+          const isHtml = /\.html?(\.gz)?$/i.test(lower);
+          const isPdf = /\.pdf$/i.test(lower);
+          if (isHtml || isPdf) {
+            files.push({
+              id,
+              name: rawTitle,
+              mimeType: isPdf ? 'application/pdf' : 'text/html',
+            });
+          }
         }
       }
-    }
 
-    return { accessDenied: false, folders, files };
+      return { accessDenied: false, folders, files };
+    } catch {
+      return { accessDenied: true, folders: [], files: [] };
+    }
   }
 
   async function listPublicDriveChildrenViaApiKey(
@@ -3088,50 +2664,167 @@ async function startServer() {
     }
   }
 
-  app.post('/api/store/drive-sync-public', async (req, res) => {
+  async function listDriveChildrenUnifiedServer(
+    folderId: string,
+    apiKey: string,
+    authHeaders?: Record<string, string>
+  ): Promise<{
+    accessDenied: boolean;
+    folders: Array<{ id: string; name: string; webViewLink: string }>;
+    files: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+      createdTime?: string;
+    }>;
+  }> {
+    if (authHeaders && authHeaders.Authorization) {
+      const items = await fetchDrivePaginatedServer(
+        `'${folderId}' in parents and trashed = false`,
+        'id,name,mimeType,size,modifiedTime,createdTime,webViewLink,shortcutDetails(targetId,targetMimeType)',
+        authHeaders
+      );
+      if (items !== null) {
+        const folders: Array<{ id: string; name: string; webViewLink: string }> = [];
+        const files: Array<{
+          id: string;
+          name: string;
+          mimeType: string;
+          size?: string;
+          modifiedTime?: string;
+          createdTime?: string;
+        }> = [];
+        const seenIds = new Set<string>();
+        for (const item of items) {
+          const isShortcut = item.mimeType === 'application/vnd.google-apps.shortcut';
+          const effectiveId =
+            isShortcut && item.shortcutDetails?.targetId
+              ? String(item.shortcutDetails.targetId)
+              : String(item.id || '');
+          const effectiveMime =
+            isShortcut && item.shortcutDetails?.targetMimeType
+              ? String(item.shortcutDetails.targetMimeType)
+              : String(item.mimeType || '');
+          if (!effectiveId || seenIds.has(effectiveId)) continue;
+          seenIds.add(effectiveId);
+          if (effectiveMime === 'application/vnd.google-apps.folder') {
+            folders.push({
+              id: effectiveId,
+              name: String(item.name || 'Untitled Folder').trim(),
+              webViewLink:
+                item.webViewLink || `https://drive.google.com/drive/folders/${effectiveId}`,
+            });
+          } else {
+            const fname = String(item.name || '').trim();
+            const isSupported =
+              effectiveMime === 'text/html' ||
+              effectiveMime === 'application/xhtml+xml' ||
+              effectiveMime === 'application/pdf' ||
+              /\.(html?|pdf)(\.gz)?$/i.test(fname);
+            if (isSupported) {
+              files.push({
+                id: effectiveId,
+                name: fname,
+                mimeType: effectiveMime,
+                size: item.size,
+                modifiedTime: item.modifiedTime,
+                createdTime: item.createdTime,
+              });
+            }
+          }
+        }
+        return { accessDenied: false, folders, files };
+      }
+    }
+
+    const apiResult = await listPublicDriveChildrenViaApiKey(folderId, apiKey);
+    if (apiResult.ok && (apiResult.folders.length > 0 || apiResult.files.length > 0)) {
+      return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
+    }
+    const htmlResult = await listPublicDriveChildrenViaEmbeddedHtml(folderId);
+    if (!htmlResult.accessDenied) return htmlResult;
+    if (apiResult.ok) {
+      return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
+    }
+    return htmlResult;
+  }
+
+  type DiscoveredDriveTreeFolder = {
+    driveFolderId: string;
+    portalFolderId: string;
+    name: string;
+    webViewLink: string;
+    parentId?: string;
+    parentDriveFolderId?: string;
+    orderIndex: number;
+    directFiles: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+      createdTime?: string;
+    }>;
+  };
+
+  async function runAuthoritativeDriveTreeSync(targetRootIdOverride?: string): Promise<{
+    ok: boolean;
+    accessDenied?: boolean;
+    rootFolderId: string;
+    foldersSynced: number;
+    testsSynced: number;
+    error?: string;
+  }> {
+    if (isServerDriveSyncRunning) {
+      return {
+        ok: true,
+        rootFolderId:
+          targetRootIdOverride || activeRootDriveFolderIdServer || ROOT_DRIVE_FOLDER_ID_SERVER,
+        foldersSynced: memoryStore.folders.length,
+        testsSynced: memoryStore.tests.length,
+      };
+    }
+    isServerDriveSyncRunning = true;
     try {
-      const rawInput = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
-      const extractedMatch = rawInput.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
       const targetRootId =
-        (extractedMatch && extractedMatch[1]) ||
-        (SAFE_DRIVE_ID_RE.test(rawInput) ? rawInput : '') ||
+        (targetRootIdOverride && SAFE_DRIVE_ID_RE.test(targetRootIdOverride)
+          ? targetRootIdOverride
+          : '') ||
         activeRootDriveFolderIdServer ||
         ROOT_DRIVE_FOLDER_ID_SERVER;
-
       activeRootDriveFolderIdServer = targetRootId;
+
       const apiKey = getPublicFirebaseApiKeyServer();
+      const authHeaders = activeDriveAccessTokenInRam
+        ? { Authorization: `Bearer ${activeDriveAccessTokenInRam}` }
+        : undefined;
 
-      const listChildrenPublic = async (folderId: string) => {
-        const apiResult = await listPublicDriveChildrenViaApiKey(folderId, apiKey);
-        if (apiResult.ok && (apiResult.folders.length > 0 || apiResult.files.length > 0)) {
-          return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
-        }
-        const htmlResult = await listPublicDriveChildrenViaEmbeddedHtml(folderId);
-        if (!htmlResult.accessDenied) return htmlResult;
-        if (apiResult.ok) {
-          return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
-        }
-        return htmlResult;
-      };
-
-      const rootListing = await listChildrenPublic(targetRootId);
+      const rootListing = await listDriveChildrenUnifiedServer(targetRootId, apiKey, authHeaders);
       if (rootListing.accessDenied) {
-        res.status(403).json({
+        return {
           ok: false,
           accessDenied: true,
+          rootFolderId: targetRootId,
+          foldersSynced: 0,
+          testsSynced: 0,
           error:
-            'Google Drive folder abhi Private (Restricted) hai! Google Drive me "vstest" folder par Right-Click -> Share -> General access ko "Anyone with the link (Viewer)" karein, phir dobara "Sync vstest Folder (Without Login)" dabayein.',
-        });
-        return;
+            'Google Drive folder abhi Private (Restricted) hai! Google Drive me folder par Right-Click -> Share -> General access ko "Anyone with the link (Viewer)" karein.',
+        };
       }
 
-      // Unwrap nested vstest wrapper folder if present
+      // Unwrap single vstest wrapper folder if present
       let topSubfolders = rootListing.folders;
       let rootDirectFiles = rootListing.files;
       if (topSubfolders.length === 1) {
         const onlyNorm = topSubfolders[0].name.toLowerCase().replace(/[^a-z0-9]+/g, '');
         if (onlyNorm === 'vstest' || topSubfolders[0].name === 'VS_Test_Storage') {
-          const inner = await listChildrenPublic(topSubfolders[0].id);
+          const inner = await listDriveChildrenUnifiedServer(
+            topSubfolders[0].id,
+            apiKey,
+            authHeaders
+          );
           if (!inner.accessDenied) {
             topSubfolders = inner.folders;
             rootDirectFiles = [...rootDirectFiles, ...inner.files];
@@ -3139,64 +2832,161 @@ async function startServer() {
         }
       }
 
-      memoryStore.hardPurgeTestsBefore = 0;
-      memoryStore.deletedFolderIds = [];
-      memoryStore.deletedTestIds = [];
+      const discoveredFolders: DiscoveredDriveTreeFolder[] = [];
+      const visitedDriveFolderIds = new Set<string>([targetRootId]);
+      let orderCounter = 0;
+
+      const walkSubfoldersRecursive = async (
+        subfolders: Array<{ id: string; name: string; webViewLink: string }>,
+        parentPortalId: string | undefined,
+        parentDriveId: string | undefined,
+        depth: number
+      ) => {
+        if (depth > 4 || subfolders.length === 0) return;
+        const sortedSubs = [...subfolders].sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        );
+
+        const listings = await Promise.all(
+          sortedSubs.map(async (sub) => {
+            if (visitedDriveFolderIds.has(sub.id)) return null;
+            visitedDriveFolderIds.add(sub.id);
+            const listing = await listDriveChildrenUnifiedServer(sub.id, apiKey, authHeaders);
+            return { sub, listing };
+          })
+        );
+
+        for (const entry of listings) {
+          if (!entry || entry.listing.accessDenied) continue;
+          const { sub, listing } = entry;
+          const cleanSubId = sub.id.replace(/[^a-zA-Z0-9_-]/g, '');
+          const portalFolderId = `folder_drv_${cleanSubId}`;
+          const myOrder = orderCounter++;
+          discoveredFolders.push({
+            driveFolderId: sub.id,
+            portalFolderId,
+            name: sub.name,
+            webViewLink: sub.webViewLink || `https://drive.google.com/drive/folders/${sub.id}`,
+            parentId: parentPortalId,
+            parentDriveFolderId: parentDriveId,
+            orderIndex: myOrder,
+            directFiles: listing.files,
+          });
+          if (listing.folders.length > 0 && depth < 4) {
+            await walkSubfoldersRecursive(
+              listing.folders,
+              portalFolderId,
+              sub.id,
+              depth + 1
+            );
+          }
+        }
+      };
+
+      await walkSubfoldersRecursive(topSubfolders, undefined, undefined, 0);
+
+      // If nothing was returned at all (transient network hiccup), do not wipe existing store
+      if (discoveredFolders.length === 0 && rootDirectFiles.length === 0) {
+        return {
+          ok: true,
+          rootFolderId: targetRootId,
+          foldersSynced: memoryStore.folders.length,
+          testsSynced: memoryStore.tests.length,
+        };
+      }
+
+      // Build existing lookup maps to preserve banners, stats, openCount, playCount, etc.
+      const prevFoldersByDriveId = new Map<string, Record<string, unknown>>();
+      const prevFoldersById = new Map<string, Record<string, unknown>>();
+      for (const f of memoryStore.folders) {
+        const fid = String(f.id || '');
+        const dfid = String(f.driveFolderId || '');
+        if (fid) prevFoldersById.set(fid, f);
+        if (dfid && !prevFoldersByDriveId.has(dfid)) prevFoldersByDriveId.set(dfid, f);
+      }
+
+      // Index existing tests by driveFileId / drivePdfFileId, merging stats across any legacy duplicate records
+      const prevTestsByDriveFileId = new Map<string, Record<string, unknown>>();
+      for (const t of memoryStore.tests) {
+        const dId = String(t.driveFileId || (t.isPdfOnly ? t.drivePdfFileId : '') || '').trim();
+        if (!dId) continue;
+        const existing = prevTestsByDriveFileId.get(dId);
+        if (!existing) {
+          prevTestsByDriveFileId.set(dId, { ...t });
+        } else {
+          // Merge stats from duplicate record so no student attempts/counts are lost
+          existing.openCount = Math.max(Number(existing.openCount || 0), Number(t.openCount || 0));
+          existing.playCount = Math.max(Number(existing.playCount || 0), Number(t.playCount || 0));
+          existing.completionCount = Math.max(
+            Number(existing.completionCount || 0),
+            Number(t.completionCount || 0)
+          );
+          existing.highScore = Math.max(Number(existing.highScore || 0), Number(t.highScore || 0));
+          existing.totalScoreSum = Math.max(
+            Number(existing.totalScoreSum || 0),
+            Number(t.totalScoreSum || 0)
+          );
+          if (!existing.bannerUrl && t.bannerUrl) existing.bannerUrl = t.bannerUrl;
+          if (!existing.isPinned && t.isPinned) {
+            existing.isPinned = t.isPinned;
+            existing.pinnedAt = t.pinnedAt;
+          }
+        }
+      }
 
       const isSyllabusPdfName = (fileName: string) =>
         /\b(syllabus|schedule|planner|curriculum|timetable|time[-_\s]*table|brochure|calendar|scheme|symbols|formula)\b/i.test(
           fileName
         );
 
-      const collectFilesRecursivePublic = async (
-        folderId: string,
-        depth = 0,
-        visited = new Set<string>()
-      ): Promise<
-        Array<{
-          id: string;
-          name: string;
-          mimeType: string;
-          size?: string;
-          modifiedTime?: string;
-          createdTime?: string;
-        }>
-      > => {
-        if (depth > 4 || visited.has(folderId)) return [];
-        visited.add(folderId);
-        const child = await listChildrenPublic(folderId);
-        if (child.accessDenied) return [];
-        const all = [...child.files];
-        if (depth < 4 && child.folders.length > 0) {
-          const nested = await Promise.all(
-            child.folders.map((sub) => collectFilesRecursivePublic(sub.id, depth + 1, visited))
-          );
-          for (const arr of nested) all.push(...arr);
+      const nextFolders: Array<Record<string, unknown>> = [];
+      const nextTests: Array<Record<string, unknown>> = [];
+      const nextFolderIds = new Set<string>();
+      const nextTestIds = new Set<string>();
+      const globalSeenDriveFileIds = new Set<string>();
+      const baseNow = Date.now();
+
+      const processFolderNode = (node: DiscoveredDriveTreeFolder) => {
+        const prev =
+          prevFoldersByDriveId.get(node.driveFolderId) ||
+          prevFoldersById.get(node.portalFolderId);
+
+        const rawDesc = String(prev?.description || '').trim();
+        const cleanDesc =
+          !rawDesc || /google\s*drive|live\s*from/i.test(rawDesc)
+            ? 'NEET & Paramedical Bilingual Test Series'
+            : rawDesc;
+
+        const folderObj: Record<string, unknown> = {
+          ...(prev || {}),
+          id: node.portalFolderId,
+          name: node.name,
+          description: cleanDesc,
+          subject: String(prev?.subject || 'NEET Full Syllabus'),
+          driveFolderId: node.driveFolderId,
+          driveFolderWebUrl: node.webViewLink,
+          order: node.orderIndex,
+          createdAt: Number(prev?.createdAt) || baseNow + node.orderIndex,
+          updatedAt: baseNow,
+        };
+        if (node.parentId) {
+          folderObj.parentId = node.parentId;
+        } else {
+          delete folderObj.parentId;
         }
-        return all;
-      };
+        if (node.parentDriveFolderId) {
+          folderObj.parentDriveFolderId = node.parentDriveFolderId;
+        } else {
+          delete folderObj.parentDriveFolderId;
+        }
 
-      let foldersSynced = 0;
-      let testsSynced = 0;
-
-      const upsertFolderAndFiles = (
-        folderObj: Record<string, unknown>,
-        files: Array<{
-          id: string;
-          name: string;
-          mimeType: string;
-          size?: string;
-          modifiedTime?: string;
-          createdTime?: string;
-        }>
-      ) => {
-        const htmlFiles = files.filter(
+        const htmlFiles = node.directFiles.filter(
           (f) =>
             f.mimeType === 'text/html' ||
             f.mimeType === 'application/xhtml+xml' ||
             /\.html?(\.gz)?$/i.test(f.name)
         );
-        const pdfFiles = files.filter(
+        const pdfFiles = node.directFiles.filter(
           (f) => f.mimeType === 'application/pdf' || /\.pdf$/i.test(f.name)
         );
         const syllabusPdfs = pdfFiles.filter(
@@ -3207,168 +2997,314 @@ async function startServer() {
         if (syllabusPdfs.length > 0) {
           const syl = syllabusPdfs[0];
           folderObj.drivePdfFileId = syl.id;
-          folderObj.attachmentPdfId = `pdf_drv_${syl.id}`;
+          folderObj.attachmentPdfId = `pdf_folder_${node.portalFolderId}`;
           folderObj.attachmentPdfName = syl.name;
+        } else {
+          delete folderObj.drivePdfFileId;
+          delete folderObj.attachmentPdfId;
+          delete folderObj.attachmentPdfName;
         }
 
+        nextFolders.push(folderObj);
+        nextFolderIds.add(node.portalFolderId);
+
         const testFiles = [...htmlFiles, ...pdfFiles.filter((p) => !syllabusIds.has(p.id))];
-        testFiles.sort((a, b) => {
-          const aMod = a.modifiedTime ? Date.parse(a.modifiedTime) : 0;
-          const bMod = b.modifiedTime ? Date.parse(b.modifiedTime) : 0;
-          if (bMod !== aMod) return bMod - aMod;
-          return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
-        });
+        testFiles.sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        );
+
+        const seenFolderTitleKeys = new Set<string>();
 
         for (let idx = 0; idx < testFiles.length; idx++) {
           const file = testFiles[idx];
+          if (!file.id || globalSeenDriveFileIds.has(file.id)) continue;
+
           const isPdf =
             file.mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
           const cleanTitle =
-            file.name.replace(/\.(html?|pdf|gz)$/i, '').replace(/[_-]+/g, ' ').trim() || file.name;
-          const parsedMod = file.modifiedTime ? Date.parse(file.modifiedTime) : 0;
-          const effectiveTs =
-            Number.isFinite(parsedMod) && parsedMod > 0 ? parsedMod : Date.now() - idx * 1000;
+            file.name
+              .replace(/\.(html?|pdf|gz)$/i, '')
+              .replace(/[_-]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim() || file.name;
 
-          const existing = memoryStore.tests.find(
-            (t) =>
-              String(t.driveFileId || '') === file.id ||
-              (t.isPdfOnly && String(t.drivePdfFileId || '') === file.id)
-          );
-          if (existing) {
-            existing.title = cleanTitle;
-            existing.folderId = String(folderObj.id);
-            existing.folderName = String(folderObj.name);
-            existing.driveFileName = file.name;
-            existing.driveFileSize = Number(file.size || existing.driveFileSize || 0);
-            existing.storageSource = 'google-drive';
-            existing.hasPlayablePaper = true;
-            if (folderObj.drivePdfFileId && !existing.isPdfOnly) {
-              existing.drivePdfFileId = folderObj.drivePdfFileId;
-              existing.attachmentPdfId = folderObj.attachmentPdfId;
-              existing.attachmentPdfName = folderObj.attachmentPdfName;
-            }
-            if (parsedMod > 0) {
-              existing.createdAt = parsedMod;
-              existing.updatedAt = parsedMod;
-            }
+          // Prevent duplicate test cards inside the same folder if identical filename appears twice
+          const titleKey = `${node.portalFolderId}::${cleanTitle.toLowerCase()}`;
+          if (seenFolderTitleKeys.has(titleKey)) continue;
+          seenFolderTitleKeys.add(titleKey);
+          globalSeenDriveFileIds.add(file.id);
+
+          const cleanDriveKey = file.id.replace(/[^a-zA-Z0-9_-]/g, '');
+          const canonicalTestId = `drv_${cleanDriveKey.slice(0, 22)}`;
+          const prevTest = prevTestsByDriveFileId.get(file.id);
+
+          const parsedMod = file.modifiedTime
+            ? Date.parse(file.modifiedTime)
+            : file.createdTime
+              ? Date.parse(file.createdTime)
+              : 0;
+          const effectiveTs =
+            Number.isFinite(parsedMod) && parsedMod > 0
+              ? parsedMod
+              : Number(prevTest?.createdAt) || baseNow - idx * 1000;
+
+          const card: Record<string, unknown> = {
+            ...(prevTest || {}),
+            id: canonicalTestId,
+            title: cleanTitle,
+            subTitle: isPdf
+              ? `${node.name} · PDF Test / Document`
+              : `${node.name} · NEET CBT Test`,
+            chapter: String(prevTest?.chapter || (isPdf ? file.name : 'Complete Syllabus')),
+            subject: String(
+              prevTest?.subject ||
+                (isPdf ? 'Normal PDF Document' : 'Physics · Chemistry · Biology')
+            ),
+            difficulty:
+              prevTest?.difficulty === 'Easy' ||
+              prevTest?.difficulty === 'Medium' ||
+              prevTest?.difficulty === 'Hard'
+                ? prevTest.difficulty
+                : 'Medium',
+            folderId: node.portalFolderId,
+            folderName: node.name,
+            totalQuestions: isPdf ? 0 : Math.max(1, Number(prevTest?.totalQuestions || 180)),
+            maxMarks: isPdf ? 0 : Math.max(4, Number(prevTest?.maxMarks || 720)),
+            correctMarks: Number(prevTest?.correctMarks ?? 4),
+            negativeMarks: Number(prevTest?.negativeMarks ?? 1),
+            durationMinutes: isPdf ? 0 : Math.max(15, Number(prevTest?.durationMinutes || 180)),
+            openCount: Math.max(0, Number(prevTest?.openCount || 0)),
+            playCount: Math.max(0, Number(prevTest?.playCount || 0)),
+            completionCount: Math.max(0, Number(prevTest?.completionCount || 0)),
+            totalScoreSum: Math.max(0, Number(prevTest?.totalScoreSum || 0)),
+            highScore: Math.max(0, Number(prevTest?.highScore || 0)),
+            isPdfOnly: isPdf,
+            driveFileName: file.name,
+            driveFileSize: Number(file.size || prevTest?.driveFileSize || 0),
+            driveSyncedAt: baseNow,
+            storageSource: 'google-drive',
+            hasPlayablePaper: true,
+            scheduledAt: Number(prevTest?.scheduledAt || 0),
+            createdAt: effectiveTs,
+            updatedAt: effectiveTs,
+          };
+
+          if (isPdf) {
+            card.drivePdfFileId = file.id;
+            card.attachmentPdfId = `pdf_${canonicalTestId}`;
+            card.attachmentPdfName = file.name;
+            delete card.driveFileId;
           } else {
-            const safeDriveKey = file.id.replace(/[^a-zA-Z0-9_-]/g, '');
-            memoryStore.tests.push({
-              id: isPdf ? `test_drv_pdf_${safeDriveKey}` : `test_drv_${safeDriveKey}`,
-              title: cleanTitle,
-              subTitle: `${String(folderObj.name)} · NEET CBT Test`,
-              chapter: 'Complete Syllabus',
-              subject: 'Physics · Chemistry · Biology',
-              difficulty: 'Medium',
-              folderId: String(folderObj.id),
-              folderName: String(folderObj.name),
-              totalQuestions: isPdf ? 0 : 180,
-              maxMarks: isPdf ? 0 : 720,
-              correctMarks: 4,
-              negativeMarks: 1,
-              durationMinutes: isPdf ? 0 : 180,
-              openCount: 0,
-              playCount: 0,
-              completionCount: 0,
-              isPdfOnly: isPdf,
-              ...(isPdf
-                ? {
-                    drivePdfFileId: file.id,
-                    attachmentPdfId: `pdf_drv_${file.id}`,
-                    attachmentPdfName: file.name,
-                  }
-                : {
-                    driveFileId: file.id,
-                    ...(folderObj.drivePdfFileId
-                      ? {
-                          drivePdfFileId: folderObj.drivePdfFileId,
-                          attachmentPdfId: folderObj.attachmentPdfId,
-                          attachmentPdfName: folderObj.attachmentPdfName,
-                        }
-                      : {}),
-                  }),
-              driveFileName: file.name,
-              driveFileSize: Number(file.size || 0),
-              driveSyncedAt: Date.now(),
-              storageSource: 'google-drive',
-              hasPlayablePaper: true,
-              scheduledAt: 0,
-              createdAt: effectiveTs,
-              updatedAt: effectiveTs,
-            });
+            card.driveFileId = file.id;
+            if (folderObj.drivePdfFileId) {
+              card.drivePdfFileId = folderObj.drivePdfFileId;
+              card.attachmentPdfId = folderObj.attachmentPdfId;
+              card.attachmentPdfName = folderObj.attachmentPdfName;
+            }
           }
-          testsSynced++;
+
+          nextTests.push(card);
+          nextTestIds.add(canonicalTestId);
         }
       };
 
-      const activeSubIds = new Set(topSubfolders.map((s) => s.id));
-      const scannedResults = await Promise.all(
-        topSubfolders.map(async (sub, i) => {
-          const cleanSubId = sub.id.replace(/[^a-zA-Z0-9_-]/g, '');
-          let folderObj = memoryStore.folders.find(
-            (f) => String(f.driveFolderId || '') === sub.id
-          );
-          if (!folderObj) {
-            folderObj = {
-              id: `folder_drv_${cleanSubId}`,
-              name: sub.name,
-              description: 'NEET & Paramedical Bilingual Test Series',
-              subject: 'NEET Full Syllabus',
-              driveFolderId: sub.id,
-              driveFolderWebUrl: sub.webViewLink,
-              createdAt: Date.now() + i,
-            };
-            memoryStore.folders.push(folderObj);
-          } else {
-            folderObj.name = sub.name;
-            folderObj.driveFolderId = sub.id;
-            folderObj.driveFolderWebUrl = sub.webViewLink;
-            folderObj.updatedAt = Date.now();
-          }
-          foldersSynced++;
-          const files = await collectFilesRecursivePublic(sub.id, 0);
-          return { folderObj, files };
-        })
-      );
-
-      for (const { folderObj, files } of scannedResults) {
-        upsertFolderAndFiles(folderObj, files);
+      for (const node of discoveredFolders) {
+        processFolderNode(node);
       }
 
       if (rootDirectFiles.length > 0) {
-        let targetFolder = memoryStore.folders[0];
-        if (!targetFolder) {
-          targetFolder = {
-            id: `folder_drv_root_${targetRootId}`,
-            name: 'NEET CBT Test Series',
-            description: 'NEET & Paramedical Bilingual Test Series',
-            subject: 'NEET Full Syllabus',
+        let rootTargetNode = discoveredFolders[0];
+        if (!rootTargetNode) {
+          rootTargetNode = {
             driveFolderId: targetRootId,
-            driveFolderWebUrl: `https://drive.google.com/drive/folders/${targetRootId}`,
-            createdAt: Date.now(),
+            portalFolderId: `folder_drv_root_${targetRootId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+            name: 'NEET CBT Test Series',
+            webViewLink: `https://drive.google.com/drive/folders/${targetRootId}`,
+            orderIndex: 0,
+            directFiles: rootDirectFiles,
           };
-          memoryStore.folders.push(targetFolder);
-          foldersSynced++;
+          processFolderNode(rootTargetNode);
+        } else {
+          processFolderNode({
+            ...rootTargetNode,
+            directFiles: rootDirectFiles,
+          });
         }
-        upsertFolderAndFiles(targetFolder, rootDirectFiles);
       }
 
-      if (topSubfolders.length > 0) {
-        memoryStore.folders = memoryStore.folders.filter(
-          (f) =>
-            String(f.driveFolderId || '') === targetRootId ||
-            (f.driveFolderId && activeSubIds.has(String(f.driveFolderId)))
-        );
+      // Record any removed/legacy duplicate folder or test IDs in tombstones so clients & Firestore purge them cleanly
+      const nextDeletedFolderIds = new Set<string>(memoryStore.deletedFolderIds || []);
+      for (const fId of nextFolderIds) nextDeletedFolderIds.delete(fId);
+      for (const oldF of memoryStore.folders) {
+        const oldFId = String(oldF.id || '');
+        if (oldFId && !nextFolderIds.has(oldFId)) {
+          nextDeletedFolderIds.add(oldFId);
+        }
       }
 
-      persistTombstonesSync();
-      await markStoreUpdated(true);
-      broadcastStoreUpdate('folder_saved', { source: 'drive_public_sync' });
-      res.json({
+      const nextDeletedTestIds = new Set<string>(memoryStore.deletedTestIds || []);
+      for (const tId of nextTestIds) nextDeletedTestIds.delete(tId);
+      for (const oldT of memoryStore.tests) {
+        const oldTId = String(oldT.id || '');
+        if (oldTId && !nextTestIds.has(oldTId)) {
+          nextDeletedTestIds.add(oldTId);
+        }
+      }
+
+      // Check if catalog actually changed before bumping version
+      const prevFolderSummary = JSON.stringify(
+        memoryStore.folders.map((f) => [
+          f.id,
+          f.name,
+          f.parentId || '',
+          f.driveFolderId || '',
+          f.drivePdfFileId || '',
+        ])
+      );
+      const nextFolderSummary = JSON.stringify(
+        nextFolders.map((f) => [
+          f.id,
+          f.name,
+          f.parentId || '',
+          f.driveFolderId || '',
+          f.drivePdfFileId || '',
+        ])
+      );
+      const prevTestSummary = JSON.stringify(
+        memoryStore.tests.map((t) => [t.id, t.title, t.folderId, t.driveFileId || t.drivePdfFileId || ''])
+      );
+      const nextTestSummary = JSON.stringify(
+        nextTests.map((t) => [t.id, t.title, t.folderId, t.driveFileId || t.drivePdfFileId || ''])
+      );
+
+      memoryStore.hardPurgeTestsBefore = 0;
+      memoryStore.folders = nextFolders;
+      memoryStore.tests = nextTests;
+      memoryStore.deletedFolderIds = Array.from(nextDeletedFolderIds);
+      memoryStore.deletedTestIds = Array.from(nextDeletedTestIds);
+
+      if (prevFolderSummary !== nextFolderSummary || prevTestSummary !== nextTestSummary) {
+        persistTombstonesSync();
+        await markStoreUpdated(true);
+        broadcastStoreUpdate('folder_saved', { source: 'drive_authoritative_tree_sync' });
+        // Force Firestore alignment so any stale/duplicate docs in Firestore are removed
+        fsBridgeInitialized = false;
+        void runFirestoreCatalogSync('init');
+      }
+
+      if (authHeaders) {
+        void ensureDrivePublicReaderBatchServer(authHeaders);
+      }
+
+      return {
         ok: true,
         rootFolderId: targetRootId,
-        foldersSynced,
-        testsSynced,
+        foldersSynced: nextFolders.length,
+        testsSynced: nextTests.length,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        rootFolderId:
+          targetRootIdOverride || activeRootDriveFolderIdServer || ROOT_DRIVE_FOLDER_ID_SERVER,
+        foldersSynced: memoryStore.folders.length,
+        testsSynced: memoryStore.tests.length,
+        error: err instanceof Error ? err.message : 'Drive sync failed.',
+      };
+    } finally {
+      isServerDriveSyncRunning = false;
+    }
+  }
+
+  async function runServerSideDriveMirrorSync() {
+    await runAuthoritativeDriveTreeSync();
+  }
+
+  // Run automatic zero-OAuth Drive tree sync on server startup + every 25 seconds
+  setTimeout(() => {
+    void runAuthoritativeDriveTreeSync();
+  }, 1200);
+  setTimeout(() => {
+    void runAuthoritativeDriveTreeSync();
+  }, 4500);
+  setInterval(() => {
+    void runAuthoritativeDriveTreeSync();
+  }, 25000);
+
+  app.post('/api/store/drive-token', (req, res) => {
+    const tok = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    const incomingRoot =
+      typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+    if (
+      incomingRoot &&
+      SAFE_DRIVE_ID_RE.test(incomingRoot) &&
+      incomingRoot !== '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-'
+    ) {
+      activeRootDriveFolderIdServer = incomingRoot;
+    } else {
+      activeRootDriveFolderIdServer = ROOT_DRIVE_FOLDER_ID_SERVER;
+    }
+    activeDriveAccessTokenInRam = tok;
+    if (tok) {
+      failedDriveFetchIds.clear();
+      const headers = { Authorization: `Bearer ${tok}` };
+      void ensureDrivePublicReaderBatchServer(headers);
+    }
+    void runAuthoritativeDriveTreeSync(activeRootDriveFolderIdServer);
+    res.json({
+      ok: true,
+      rootFolderId: activeRootDriveFolderIdServer,
+      storageEmail: DEFAULT_DRIVE_STORAGE_EMAIL_SERVER,
+    });
+  });
+
+  app.post('/api/store/drive-clear-tombstones', async (_req, res) => {
+    const hadAny =
+      Number(memoryStore.hardPurgeTestsBefore || 0) > 0 ||
+      memoryStore.deletedFolderIds.length > 0 ||
+      memoryStore.deletedTestIds.length > 0;
+    memoryStore.hardPurgeTestsBefore = 0;
+    memoryStore.deletedFolderIds = [];
+    memoryStore.deletedTestIds = [];
+    if (hadAny) {
+      persistTombstonesSync();
+      await markStoreUpdated(true);
+    }
+    res.json({ ok: true, version: memoryStore.version });
+  });
+
+  app.post('/api/store/drive-sync-public', async (req, res) => {
+    try {
+      const rawInput = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+      const extractedMatch = rawInput.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+      const targetRootId =
+        (extractedMatch && extractedMatch[1]) ||
+        (SAFE_DRIVE_ID_RE.test(rawInput) ? rawInput : '') ||
+        activeRootDriveFolderIdServer ||
+        ROOT_DRIVE_FOLDER_ID_SERVER;
+
+      const result = await runAuthoritativeDriveTreeSync(targetRootId);
+      if (!result.ok && result.accessDenied) {
+        res.status(403).json({
+          ok: false,
+          accessDenied: true,
+          error: result.error,
+        });
+        return;
+      }
+      if (!result.ok) {
+        res.status(500).json({
+          ok: false,
+          error: result.error || 'Public Drive folder sync failed.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        rootFolderId: result.rootFolderId,
+        foldersSynced: result.foldersSynced,
+        testsSynced: result.testsSynced,
         version: memoryStore.version,
       });
     } catch (err) {
@@ -4120,11 +4056,10 @@ async function startServer() {
     var earlyReadySent = false;
     function sendEarlyReady() {
       if (earlyReadySent) return;
-      if (document.body && document.body.children && document.body.children.length > 0) {
-        earlyReadySent = true;
-        try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
-      }
+      earlyReadySent = true;
+      try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
     }
+    sendEarlyReady();
     document.addEventListener('DOMContentLoaded', sendEarlyReady);
     document.addEventListener('readystatechange', function() {
       if (document.readyState === 'interactive' || document.readyState === 'complete') {
@@ -4791,66 +4726,22 @@ async function startServer() {
   // Zero-RAM direct streaming HTML endpoint for 100% crash-free opening of ANY size or format HTML test
   const patchedPaperCache = new Map<string, { version: number; gz: Buffer; rawLen: number }>();
 
-  // Non-blocking background pre-warmer: builds patchedPaperCache for local tests so first click is <1ms
-  const prewarmSingleLocalTestPaper = async (rawId: string): Promise<void> => {
+  // Zero-disk-storage mode: all HTML papers & PDFs stream directly from Google Drive (pure RAM LRU only, 0 bytes on server disk).
+  // Automatically clear any leftover HTML/PDF files from data/tests & data/pdfs on startup so server disk stays empty.
+  void (async () => {
     try {
-      if (patchedPaperCache.has(rawId) || patchedPaperCache.size >= 140) return;
-      const targetMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<string, unknown>;
-      const cacheVer = Number(targetMeta.updatedAt || targetMeta.createdAt || memoryStore.version || 1);
-      const aliasId = DUPLICATE_TEST_FILE_ALIASES[rawId] || rawId;
-      let sourceHtml = '';
-      if (hasExternalHtmlGz(aliasId)) {
-        sourceHtml = (await readExternalHtmlString(aliasId)) || '';
-      } else {
-        const buf = await resolveTestBufferForServe(rawId);
-        if (buf) {
-          const parsed = JSON.parse(buf.toString('utf-8')) as {
-            meta?: Record<string, unknown>;
-            questions?: Record<string, unknown>[];
-            rawHtml?: string;
-          };
-          const qs = Array.isArray(parsed.questions) ? parsed.questions : [];
-          const rawHtml = typeof parsed.rawHtml === 'string' ? parsed.rawHtml : '';
-          sourceHtml =
-            rawHtml.trim().length > 20
-              ? rawHtml
-              : qs.length > 0
-                ? buildServerStandaloneCbtHtml({ ...(parsed.meta || {}), ...targetMeta, id: rawId }, qs)
-                : '';
+      ensureDataDirs();
+      for (const dir of [TESTS_DIR, PDFS_DIR]) {
+        if (!fs.existsSync(dir)) continue;
+        const entries = await fs.promises.readdir(dir).catch(() => [] as string[]);
+        for (const f of entries) {
+          await fs.promises.unlink(path.join(dir, f)).catch(() => {});
         }
       }
-      if (sourceHtml && sourceHtml.trim().length > 20 && sourceHtml.length <= 36 * 1024 * 1024) {
-        const totalQ = Number(targetMeta.totalQuestions) || 90;
-        const rawDur = Number(targetMeta.durationMinutes) || 90;
-        const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
-        const patched = patchHtmlForPortalIframe(sourceHtml, {
-          testId: rawId,
-          title: String(targetMeta.title || 'VS Test'),
-          totalQuestions: totalQ,
-          durationSeconds: durSecs,
-        });
-        const gz = await gzipAsync(Buffer.from(patched, 'utf-8'), { level: 4 });
-        patchedPaperCache.set(rawId, { version: cacheVer, gz, rawLen: patched.length });
-      }
     } catch {
-      // ignore prewarm error
+      // ignore disk cleanup errors
     }
-  };
-
-  setTimeout(() => {
-    const queue = memoryStore.tests
-      .map((t) => String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_'))
-      .filter(Boolean);
-    let idx = 0;
-    const step = () => {
-      if (idx >= queue.length || patchedPaperCache.size >= 140) return;
-      const nextId = queue[idx++];
-      void prewarmSingleLocalTestPaper(nextId).finally(() => {
-        setTimeout(step, 90);
-      });
-    };
-    step();
-  }, 1500);
+  })();
 
   // Ultra-fast <1ms HEAD route so iframe readiness checks NEVER trigger a 12MB decompression/gzip pass
   // Uses exact same playable resolution as GET (including aliases, .html.gz, and >4KB .bin checks)
@@ -4915,10 +4806,10 @@ async function startServer() {
       res.setHeader('X-VS-Paper-Version', String(cacheVer));
       if (htmlStr.length > 1024) {
         try {
-          const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 4 });
-          // Keep compressed papers (<= 36MB raw) in RAM LRU (up to 150 tests) for instant <1ms test launch
+          const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 1 });
+          // Keep compressed papers (<= 36MB raw) in lean RAM LRU (up to 40 tests) — zero server disk used
           if (htmlStr.length <= 36 * 1024 * 1024) {
-            if (patchedPaperCache.size >= 150) {
+            if (patchedPaperCache.size >= 40) {
               const firstKey = patchedPaperCache.keys().next().value;
               if (firstKey) patchedPaperCache.delete(firstKey);
             }
@@ -5041,8 +4932,7 @@ async function startServer() {
             totalQuestions: totalQ,
             durationSeconds: durSecs,
           });
-          // Persist downloaded Google Drive HTML to local disk in background so all future opens are <2ms local hits
-          void writeExternalHtmlGzFromString(rawId, patched).catch(() => {});
+          // Stream directly from Google Drive (zero server disk writes — RAM LRU handles instant repeat opens)
           await sendHtmlResponse(patched);
           return;
         }
@@ -5291,7 +5181,6 @@ async function startServer() {
           const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
           if (driveBuf && driveBuf.byteLength > 100) {
             driveHtml = driveBuf.toString('utf-8');
-            void writeExternalHtmlGzFromString(rawId, driveHtml).catch(() => {});
             if (!extractedQs) {
               extractedQs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
               if (extractedQs.length > 0) {

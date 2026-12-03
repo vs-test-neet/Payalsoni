@@ -2180,7 +2180,34 @@ function AppContent() {
           pinnedAt: t.pinnedAt ? Number(t.pinnedAt) : undefined,
         });
       }
-      const finalTests = Array.from(map.values()).sort((a, b) => {
+      const dedupedByDriveAndTitle: CbtTestMeta[] = [];
+      const seenDriveKeys = new Set<string>();
+      const seenFolderTitleKeys = new Set<string>();
+      const candidateTests = Array.from(map.values()).sort((a, b) => {
+        const aCanon = a.id.startsWith('drv_') ? 1 : 0;
+        const bCanon = b.id.startsWith('drv_') ? 1 : 0;
+        if (bCanon !== aCanon) return bCanon - aCanon;
+        return Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0);
+      });
+      for (const item of candidateTests) {
+        const primaryDriveId = item.isPdfOnly
+          ? String(item.drivePdfFileId || '').trim()
+          : String(item.driveFileId || '').trim();
+        if (primaryDriveId) {
+          if (seenDriveKeys.has(primaryDriveId)) continue;
+          seenDriveKeys.add(primaryDriveId);
+        }
+        const normTitle = String(item.title || '')
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, ' ');
+        const folderTitleKey = `${String(item.folderId || '')}::${normTitle}`;
+        if (normTitle && seenFolderTitleKeys.has(folderTitleKey)) continue;
+        if (normTitle) seenFolderTitleKeys.add(folderTitleKey);
+        dedupedByDriveAndTitle.push(item);
+      }
+
+      const finalTests = dedupedByDriveAndTitle.sort((a, b) => {
         if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
           return a.isPinned ? -1 : 1;
         }
@@ -4322,6 +4349,98 @@ function AppContent() {
     showToast('Completed test record deleted from your homepage.', 'info');
   };
 
+  // Hierarchical folder tree helpers (supports folders inside folders, e.g., PCB Chapter Wise -> Biology -> 11th/12th)
+  const folderByIdMap = useMemo(() => {
+    const map = new Map<string, TestFolder>();
+    for (const f of folders) {
+      if (f && f.id) map.set(f.id, f);
+    }
+    return map;
+  }, [folders]);
+
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string, TestFolder[]>();
+    for (const f of folders) {
+      if (!f || !f.id || !f.parentId || !folderByIdMap.has(f.parentId)) continue;
+      const list = map.get(f.parentId) || [];
+      list.push(f);
+      map.set(f.parentId, list);
+    }
+    return map;
+  }, [folders, folderByIdMap]);
+
+  const topLevelFolders = useMemo(
+    () => folders.filter((f) => f && f.id && (!f.parentId || !folderByIdMap.has(f.parentId))),
+    [folders, folderByIdMap]
+  );
+
+  const getDescendantFolderIds = useCallback(
+    (rootFolderId: string): Set<string> => {
+      const result = new Set<string>([rootFolderId]);
+      const queue = [rootFolderId];
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        const kids = childrenByParentId.get(curr) || [];
+        for (const kid of kids) {
+          if (!result.has(kid.id)) {
+            result.add(kid.id);
+            queue.push(kid.id);
+          }
+        }
+      }
+      return result;
+    },
+    [childrenByParentId]
+  );
+
+  const getFolderSubtreeTests = useCallback(
+    (rootFolderId: string): CbtTestMeta[] => {
+      const descIds = getDescendantFolderIds(rootFolderId);
+      const knownIds = new Set(folders.map((f) => f.id));
+      const rootFolder = folderByIdMap.get(rootFolderId);
+      const rootNameLower = String(rootFolder?.name || '').trim().toLowerCase();
+      return tests.filter((t) => {
+        if (!t || !t.id) return false;
+        if (t.folderId && knownIds.has(t.folderId)) {
+          return descIds.has(t.folderId);
+        }
+        const tFolderNameLower = String(t.folderName || '').trim().toLowerCase();
+        return Boolean(rootNameLower && tFolderNameLower === rootNameLower);
+      });
+    },
+    [getDescendantFolderIds, folders, folderByIdMap, tests]
+  );
+
+  const currentOpenedFolder = useMemo(
+    () => (selectedFolderFilter === 'ALL' ? null : folderByIdMap.get(selectedFolderFilter) || null),
+    [selectedFolderFilter, folderByIdMap]
+  );
+
+  const currentChildSubfolders = useMemo(() => {
+    if (!currentOpenedFolder) return [];
+    const kids = childrenByParentId.get(currentOpenedFolder.id) || [];
+    const qLower = String(searchQuery || '').trim().toLowerCase();
+    if (!qLower) return kids;
+    return kids.filter((kid) => {
+      if (kid.name.toLowerCase().includes(qLower)) return true;
+      return getFolderSubtreeTests(kid.id).some((t) =>
+        `${t.title} ${t.chapter} ${t.subject}`.toLowerCase().includes(qLower)
+      );
+    });
+  }, [currentOpenedFolder, childrenByParentId, searchQuery, getFolderSubtreeTests]);
+
+  const currentFolderBreadcrumbs = useMemo(() => {
+    const trail: TestFolder[] = [];
+    const seen = new Set<string>();
+    let cursor: TestFolder | undefined = currentOpenedFolder || undefined;
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      trail.unshift(cursor);
+      cursor = cursor.parentId ? folderByIdMap.get(cursor.parentId) : undefined;
+    }
+    return trail;
+  }, [currentOpenedFolder, folderByIdMap]);
+
   // Filtered tests for Student Portal (by Folder, Subject, and Search query — Pinned tests ALWAYS at the top!)
   const filteredTests = useMemo(() => {
     const qLower = String(searchQuery || '').trim().toLowerCase();
@@ -4330,6 +4449,10 @@ function AppContent() {
     const folderIdByNameLower = new Map(
       folders.map((f) => [String(f.name || '').trim().toLowerCase(), f.id])
     );
+    const activeSubtreeIds =
+      selectedFolderFilter !== 'ALL' && qLower
+        ? getDescendantFolderIds(selectedFolderFilter)
+        : null;
 
     return tests
       .filter((t) => {
@@ -4342,7 +4465,9 @@ function AppContent() {
             ? t.folderId
             : nameMatchedFolderId || t.folderId || '__unassigned__';
         const matchesFolder =
-          selectedFolderFilter === 'ALL' || effectiveFolderId === selectedFolderFilter;
+          selectedFolderFilter === 'ALL' ||
+          effectiveFolderId === selectedFolderFilter ||
+          Boolean(activeSubtreeIds && activeSubtreeIds.has(effectiveFolderId));
         const tSubj = String(t.subject || '').toLowerCase();
         const tTitle = String(t.title || '').toLowerCase();
         const tChap = String(t.chapter || '').toLowerCase();
@@ -4373,7 +4498,7 @@ function AppContent() {
         if (bTime !== aTime) return bTime - aTime;
         return titleDesc;
       });
-  }, [tests, folders, selectedFolderFilter, subjectFilter, searchQuery]);
+  }, [tests, folders, selectedFolderFilter, subjectFilter, searchQuery, getDescendantFolderIds]);
 
   // Map latest attempt by testId for quick "Analyze Completed Test" lookup on Homepage cards
   const latestAttemptByTestId = useMemo(() => {
@@ -6094,7 +6219,7 @@ function AppContent() {
                         Total Tests: <span className="font-mono-tabular text-sky-600 dark:text-sky-400">{tests.length}</span>
                       </h3>
                       <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
-                        {folders.length} Folders · Tap to open
+                        {topLevelFolders.length} Folders · Tap to open
                       </p>
                     </div>
                   </div>
@@ -6241,7 +6366,7 @@ function AppContent() {
                     </button>
                     <div>
                       <h3 className="text-lg sm:text-xl font-black text-black dark:text-white">
-                        Test Folders ({folders.length})
+                        Test Folders ({topLevelFolders.length})
                       </h3>
                       <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                         {isAdminUnlocked
@@ -6266,16 +6391,9 @@ function AppContent() {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {folders.map((folder, folderIdx) => {
-                    const knownIds = new Set(folders.map((f) => f.id));
-                    const folderNameLower = String(folder.name || '').trim().toLowerCase();
-                    const folderTests = tests.filter((t) => {
-                      if (t.folderId && knownIds.has(t.folderId)) {
-                        return t.folderId === folder.id;
-                      }
-                      const tFolderNameLower = String(t.folderName || '').trim().toLowerCase();
-                      return Boolean(folderNameLower && tFolderNameLower === folderNameLower);
-                    });
+                  {topLevelFolders.map((folder, folderIdx) => {
+                    const folderTests = getFolderSubtreeTests(folder.id);
+                    const subFolderCount = (childrenByParentId.get(folder.id) || []).length;
                     const count = folderTests.length;
                     const isDragTarget =
                       isAdminUnlocked &&
@@ -6314,28 +6432,36 @@ function AppContent() {
                           setDragOverFolderId(null);
                         }}
                         onMouseEnter={() => {
-                          if (folderTests[0]) {
+                          if (folderTests[0] && !folderTests[0].isPdfOnly) {
                             prefetchTestPaper(
                               folderTests[0].id,
-                              folderTests[0].updatedAt || folderTests[0].createdAt
+                              folderTests[0].updatedAt || folderTests[0].createdAt,
+                              folderTests[0].driveFileId
                             );
                           }
                         }}
                         onTouchStart={() => {
-                          if (folderTests[0]) {
+                          if (folderTests[0] && !folderTests[0].isPdfOnly) {
                             prefetchTestPaper(
                               folderTests[0].id,
-                              folderTests[0].updatedAt || folderTests[0].createdAt
+                              folderTests[0].updatedAt || folderTests[0].createdAt,
+                              folderTests[0].driveFileId
                             );
                           }
                         }}
                         onClick={() => {
-                          if (folderTests[0]) {
-                            prefetchTestPaper(
-                              folderTests[0].id,
-                              folderTests[0].updatedAt || folderTests[0].createdAt
-                            );
-                          }
+                          folderTests
+                            .filter((ft) => !ft.isPdfOnly)
+                            .slice(0, 3)
+                            .forEach((ft, idx) => {
+                              window.setTimeout(() => {
+                                prefetchTestPaper(
+                                  ft.id,
+                                  ft.updatedAt || ft.createdAt,
+                                  ft.driveFileId
+                                );
+                              }, idx * 120);
+                            });
                           setSelectedFolderFilter(folder.id);
                           setSearchQuery('');
                           setHomeViewStep('folder_tests');
@@ -6383,7 +6509,7 @@ function AppContent() {
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={folderIdx === folders.length - 1}
+                                    disabled={folderIdx === topLevelFolders.length - 1}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleMoveFolder(folder.id, 'down');
@@ -6406,7 +6532,7 @@ function AppContent() {
                                       ⏫ Top
                                     </button>
                                   )}
-                                  {folders.length > 2 && (
+                                  {topLevelFolders.length > 2 && (
                                     <select
                                       aria-label={`Move ${folder.name} to position`}
                                       value={folderIdx}
@@ -6418,7 +6544,7 @@ function AppContent() {
                                       className="px-2 py-1 rounded-lg ice-glass border border-sky-300/70 dark:border-slate-700 text-black dark:text-white text-[11px] font-extrabold cursor-pointer focus:outline-none"
                                       title="Move Folder directly to position (Admin Only)"
                                     >
-                                      {folders.map((_, idxOption) => (
+                                      {topLevelFolders.map((_, idxOption) => (
                                         <option
                                           key={idxOption}
                                           value={idxOption}
@@ -6430,6 +6556,11 @@ function AppContent() {
                                     </select>
                                   )}
                                 </>
+                              )}
+                              {subFolderCount > 0 && (
+                                <span className="px-2.5 py-1 rounded-xl bg-indigo-500/15 dark:bg-indigo-950 border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-mono-tabular text-xs font-black">
+                                  {subFolderCount} {subFolderCount === 1 ? 'Folder' : 'Folders'}
+                                </span>
                               )}
                               <span className="px-2.5 py-1 rounded-xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 text-sky-700 dark:text-sky-300 font-mono-tabular text-xs font-black">
                                 {count} {count === 1 ? 'Test' : 'Tests'}
@@ -6449,19 +6580,29 @@ function AppContent() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (folderTests[0]) {
-                              prefetchTestPaper(
-                                folderTests[0].id,
-                                folderTests[0].updatedAt || folderTests[0].createdAt
-                              );
-                            }
+                            folderTests
+                              .filter((ft) => !ft.isPdfOnly)
+                              .slice(0, 3)
+                              .forEach((ft, idx) => {
+                                window.setTimeout(() => {
+                                  prefetchTestPaper(
+                                    ft.id,
+                                    ft.updatedAt || ft.createdAt,
+                                    ft.driveFileId
+                                  );
+                                }, idx * 120);
+                              });
                             setSelectedFolderFilter(folder.id);
                             setSearchQuery('');
                             setHomeViewStep('folder_tests');
                           }}
                           className="w-full min-h-[42px] py-2.5 px-4 rounded-xl ice-glow-btn font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5"
                         >
-                          <span>Open Folder ({count})</span>
+                          <span>
+                            {subFolderCount > 0
+                              ? `Open Folder (${subFolderCount} Subfolders · ${count} Tests)`
+                              : `Open Folder (${count})`}
+                          </span>
                           <ChevronRight className="w-4 h-4" />
                         </button>
                       </div>
@@ -6470,139 +6611,287 @@ function AppContent() {
                 </div>
               </div>
             ) : (
-              /* STEP 3: OPENED FOLDER IN LIQUID GLASS EFFECT & FULL DISPLAY */
+              /* STEP 3: OPENED FOLDER IN LIQUID GLASS EFFECT & FULL DISPLAY (SUPPORTS NESTED SUBFOLDERS!) */
               <div className="liquid-glass-folder-shell rounded-3xl p-4 sm:p-6 min-h-[calc(100dvh-110px)] space-y-5">
-                <div className="liquid-glass-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setHomeViewStep('folders');
-                      }}
-                      className="min-h-[40px] px-3.5 py-2 rounded-xl liquid-glass-item text-xs sm:text-sm font-extrabold text-black dark:text-white transition"
-                    >
-                      ← Back to Folders
-                    </button>
-                    <div>
-                      <div className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-sky-600 dark:text-sky-400">
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        <span>Liquid Glass Folder</span>
+                {(() => {
+                  const parentOfCurrent = currentOpenedFolder?.parentId
+                    ? folderByIdMap.get(currentOpenedFolder.parentId) || null
+                    : null;
+                  const offlineScopeTests =
+                    selectedFolderFilter === 'ALL'
+                      ? filteredTests
+                      : currentOpenedFolder && currentChildSubfolders.length > 0 && filteredTests.length === 0
+                        ? getFolderSubtreeTests(currentOpenedFolder.id)
+                        : filteredTests;
+                  const headerTotalCount =
+                    selectedFolderFilter === 'ALL'
+                      ? filteredTests.length
+                      : currentOpenedFolder
+                        ? getFolderSubtreeTests(currentOpenedFolder.id).length
+                        : filteredTests.length;
+
+                  return (
+                    <>
+                      <div className="liquid-glass-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchQuery('');
+                              if (parentOfCurrent) {
+                                setSelectedFolderFilter(parentOfCurrent.id);
+                              } else {
+                                setHomeViewStep('folders');
+                              }
+                            }}
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl liquid-glass-item text-xs sm:text-sm font-extrabold text-black dark:text-white transition"
+                          >
+                            {parentOfCurrent
+                              ? `← Back to ${parentOfCurrent.name}`
+                              : '← Back to Folders'}
+                          </button>
+                          <div>
+                            {currentFolderBreadcrumbs.length > 1 ? (
+                              <div className="flex items-center gap-1 flex-wrap text-[11px] font-extrabold text-sky-600 dark:text-sky-400">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSearchQuery('');
+                                    setHomeViewStep('folders');
+                                  }}
+                                  className="hover:underline cursor-pointer"
+                                >
+                                  Folders
+                                </button>
+                                {currentFolderBreadcrumbs.map((crumb, idx) => (
+                                  <React.Fragment key={crumb.id}>
+                                    <span>›</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSearchQuery('');
+                                        setSelectedFolderFilter(crumb.id);
+                                      }}
+                                      className={
+                                        idx === currentFolderBreadcrumbs.length - 1
+                                          ? 'text-slate-800 dark:text-slate-200 cursor-default'
+                                          : 'hover:underline cursor-pointer'
+                                      }
+                                    >
+                                      {crumb.name}
+                                    </button>
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                                <FolderOpen className="w-3.5 h-3.5" />
+                                <span>Liquid Glass Folder</span>
+                              </div>
+                            )}
+                            <h3 className="text-lg sm:text-xl font-black text-black dark:text-white">
+                              {selectedFolderFilter === 'ALL'
+                                ? `All Tests (${filteredTests.length})`
+                                : `${currentOpenedFolder?.name || 'Folder Tests'} (${headerTotalCount})`}
+                            </h3>
+                          </div>
+                        </div>
+
+                        {/* Folder Offline Download + Search Input */}
+                        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+                          {offlineBatchProgress.active ? (
+                            <button
+                              type="button"
+                              onClick={handlePauseOfflineDownload}
+                              className="min-h-[40px] px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+                            >
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>
+                                Saving {offlineBatchProgress.done}/{offlineBatchProgress.total} · Pause
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!isOnline || offlineScopeTests.length === 0}
+                              onClick={() =>
+                                void handleDownloadTestsOffline(
+                                  offlineScopeTests,
+                                  selectedFolderFilter === 'ALL'
+                                    ? 'all tests'
+                                    : currentOpenedFolder?.name || 'this folder'
+                                )
+                              }
+                              className="min-h-[40px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+                              title="Save all tests in this folder for Offline Mode"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>
+                                Save Offline (
+                                {offlineScopeTests.filter((t) => offlineCachedIds.has(t.id)).length}/
+                                {offlineScopeTests.length})
+                              </span>
+                            </button>
+                          )}
+
+                          <div className="relative flex-1 sm:w-60">
+                            <Search className="w-4 h-4 text-sky-600 dark:text-sky-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={searchQuery}
+                              onChange={(e) => {
+                                const val = sanitizeInput(e.target.value, 100);
+                                setSearchQuery(val);
+                              }}
+                              placeholder="Search folder or test..."
+                              className="w-full min-h-[40px] pl-9 pr-4 py-2 rounded-xl liquid-glass-item text-xs sm:text-sm font-bold text-black dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            />
+                          </div>
+                        </div>
                       </div>
-                      <h3 className="text-lg sm:text-xl font-black text-black dark:text-white">
-                        {selectedFolderFilter === 'ALL'
-                          ? `All Tests (${filteredTests.length})`
-                          : `${folders.find((f) => f.id === selectedFolderFilter)?.name || 'Folder Tests'} (${filteredTests.length})`}
-                      </h3>
-                    </div>
-                  </div>
 
-                  {/* Folder Offline Download + Search Input */}
-                  <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
-                    {offlineBatchProgress.active ? (
-                      <button
-                        type="button"
-                        onClick={handlePauseOfflineDownload}
-                        className="min-h-[40px] px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
-                      >
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>
-                          Saving {offlineBatchProgress.done}/{offlineBatchProgress.total} · Pause
-                        </span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={!isOnline}
-                        onClick={() =>
-                          void handleDownloadTestsOffline(
-                            filteredTests,
-                            selectedFolderFilter === 'ALL' ? 'all tests' : 'this folder'
-                          )
-                        }
-                        className="min-h-[40px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
-                        title="Save all tests in this folder for Offline Mode"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>
-                          Save Offline (
-                          {filteredTests.filter((t) => offlineCachedIds.has(t.id)).length}/
-                          {filteredTests.length})
-                        </span>
-                      </button>
-                    )}
+                      {/* NESTED SUBFOLDERS INSIDE THIS FOLDER ("folder ke under bhi folder ho") */}
+                      {currentChildSubfolders.length > 0 && (
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between px-1">
+                            <span className="text-xs font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-300 inline-flex items-center gap-1.5">
+                              <FolderOpen className="w-4 h-4" />
+                              <span>Subfolders ({currentChildSubfolders.length})</span>
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                            {currentChildSubfolders.map((subFolder, subIdx) => {
+                              const subTests = getFolderSubtreeTests(subFolder.id);
+                              const grandChildCount = (childrenByParentId.get(subFolder.id) || []).length;
+                              return (
+                                <div
+                                  key={subFolder.id}
+                                  onClick={() => {
+                                    subTests
+                                      .filter((ft) => !ft.isPdfOnly)
+                                      .slice(0, 3)
+                                      .forEach((ft, idx) => {
+                                        window.setTimeout(() => {
+                                          prefetchTestPaper(
+                                            ft.id,
+                                            ft.updatedAt || ft.createdAt,
+                                            ft.driveFileId
+                                          );
+                                        }, idx * 120);
+                                      });
+                                    setSelectedFolderFilter(subFolder.id);
+                                    setSearchQuery('');
+                                  }}
+                                  className="liquid-glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 cursor-pointer touch-manipulation transition overflow-hidden"
+                                >
+                                  <div className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <div className="flex items-center gap-2">
+                                        <div className="w-10 h-10 rounded-2xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 flex items-center justify-center">
+                                          <FolderOpen className="w-5 h-5 text-sky-600 dark:text-sky-400" />
+                                        </div>
+                                        <span className="px-2 py-0.5 rounded-lg bg-slate-900/10 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-mono-tabular text-xs font-black">
+                                          #{subIdx + 1}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        {grandChildCount > 0 && (
+                                          <span className="px-2.5 py-1 rounded-xl bg-indigo-500/15 dark:bg-indigo-950 border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-mono-tabular text-xs font-black">
+                                            {grandChildCount} {grandChildCount === 1 ? 'Folder' : 'Folders'}
+                                          </span>
+                                        )}
+                                        <span className="px-2.5 py-1 rounded-xl bg-sky-500/15 dark:bg-sky-950 border border-sky-500/40 text-sky-700 dark:text-sky-300 font-mono-tabular text-xs font-black">
+                                          {subTests.length} {subTests.length === 1 ? 'Test' : 'Tests'}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <h4 className="text-lg font-black text-black dark:text-white leading-snug">
+                                      {subFolder.name}
+                                    </h4>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedFolderFilter(subFolder.id);
+                                      setSearchQuery('');
+                                    }}
+                                    className="w-full min-h-[40px] py-2 px-4 rounded-xl ice-glow-btn font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5"
+                                  >
+                                    <span>
+                                      {grandChildCount > 0
+                                        ? `Open (${grandChildCount} Folders · ${subTests.length} Tests)`
+                                        : `Open (${subTests.length} Tests)`}
+                                    </span>
+                                    <ChevronRight className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
-                    <div className="relative flex-1 sm:w-60">
-                      <Search className="w-4 h-4 text-sky-600 dark:text-sky-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => {
-                          const val = sanitizeInput(e.target.value, 100);
-                          setSearchQuery(val);
-                        }}
-                        placeholder="Search test or chapter..."
-                        className="w-full min-h-[40px] pl-9 pr-4 py-2 rounded-xl liquid-glass-item text-xs sm:text-sm font-bold text-black dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                      />
-                    </div>
-                  </div>
-                </div>
+                      {/* COMPLETED TEST TRACKER & FILTER BAR FOR STUDENTS */}
+                      {filteredTests.length > 0 && (
+                        <div className="liquid-glass-card rounded-2xl p-3 sm:p-4 flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {[
+                              {
+                                id: 'all',
+                                label: `📋 All Tests (${filteredTests.length})`,
+                              },
+                              {
+                                id: 'completed',
+                                label: `✅ Completed / Ticked (${
+                                  filteredTests.filter(
+                                    (t) =>
+                                      Boolean(latestAttemptByTestId[t.id]) ||
+                                      Boolean(studentTickedTests[t.id])
+                                  ).length
+                                })`,
+                              },
+                              {
+                                id: 'pending',
+                                label: `⏳ Pending (${
+                                  filteredTests.filter(
+                                    (t) =>
+                                      !latestAttemptByTestId[t.id] && !studentTickedTests[t.id]
+                                  ).length
+                                })`,
+                              },
+                            ].map((fBtn) => {
+                              const active = studentCompletionFilter === fBtn.id;
+                              return (
+                                <button
+                                  key={fBtn.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setStudentCompletionFilter(
+                                      fBtn.id as 'all' | 'completed' | 'pending'
+                                    )
+                                  }
+                                  className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
+                                    active
+                                      ? 'bg-emerald-600 text-white shadow-sm'
+                                      : 'liquid-glass-item text-black dark:text-white'
+                                  }`}
+                                >
+                                  {fBtn.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                            Tap <strong>☑️ Done</strong> on any test card to tick/track completed tests
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
-                {/* COMPLETED TEST TRACKER & FILTER BAR FOR STUDENTS ("Students jo test de chuke h unko trick/track krne ka option") */}
-                <div className="liquid-glass-card rounded-2xl p-3 sm:p-4 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {[
-                      {
-                        id: 'all',
-                        label: `📋 All Tests (${filteredTests.length})`,
-                      },
-                      {
-                        id: 'completed',
-                        label: `✅ Completed / Ticked (${
-                          filteredTests.filter(
-                            (t) =>
-                              Boolean(latestAttemptByTestId[t.id]) ||
-                              Boolean(studentTickedTests[t.id])
-                          ).length
-                        })`,
-                      },
-                      {
-                        id: 'pending',
-                        label: `⏳ Pending (${
-                          filteredTests.filter(
-                            (t) =>
-                              !latestAttemptByTestId[t.id] && !studentTickedTests[t.id]
-                          ).length
-                        })`,
-                      },
-                    ].map((fBtn) => {
-                      const active = studentCompletionFilter === fBtn.id;
-                      return (
-                        <button
-                          key={fBtn.id}
-                          type="button"
-                          onClick={() =>
-                            setStudentCompletionFilter(
-                              fBtn.id as 'all' | 'completed' | 'pending'
-                            )
-                          }
-                          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
-                            active
-                              ? 'bg-emerald-600 text-white shadow-sm'
-                              : 'liquid-glass-item text-black dark:text-white'
-                          }`}
-                        >
-                          {fBtn.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                    Tap <strong>☑️ Done</strong> on any test card to tick/track completed tests
-                  </span>
-                </div>
-
-                {filteredTests.length === 0 ? (
+                {filteredTests.length === 0 && currentChildSubfolders.length === 0 ? (
                   <div className="liquid-glass-card rounded-2xl p-10 text-center space-y-3">
                     <BookOpen className="w-10 h-10 text-sky-600 dark:text-sky-400 mx-auto" />
                     <h3 className="text-lg sm:text-xl font-extrabold text-black dark:text-white">
@@ -6610,13 +6899,19 @@ function AppContent() {
                     </h3>
                     <button
                       type="button"
-                      onClick={() => setHomeViewStep('folders')}
+                      onClick={() => {
+                        if (currentOpenedFolder?.parentId) {
+                          setSelectedFolderFilter(currentOpenedFolder.parentId);
+                        } else {
+                          setHomeViewStep('folders');
+                        }
+                      }}
                       className="min-h-[42px] px-5 py-2 rounded-xl ice-glow-btn text-xs sm:text-sm font-extrabold"
                     >
-                      ← Back to All Folders
+                      {currentOpenedFolder?.parentId ? '← Back to Parent Folder' : '← Back to All Folders'}
                     </button>
                   </div>
-                ) : (
+                ) : filteredTests.length === 0 ? null : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {filteredTests
                       .filter((test) => {

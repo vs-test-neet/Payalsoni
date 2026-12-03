@@ -2062,11 +2062,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     if (!isOffline) {
       setVerifiedStreamUrl(serverHtmlPaperUrl);
+      return;
     }
     let cancelled = false;
-    if (isOffline) {
-      setIsLoadingFallbackHtml(true);
-    }
+    setIsLoadingFallbackHtml(true);
     void (async () => {
       try {
         const swCached = await readCachedTestHtmlFromSwCache(testMeta.id);
@@ -2084,15 +2083,13 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           setLocalFallbackHtml(vaultHtml);
           return;
         }
-        if (isOffline) {
-          setVerifiedStreamUrl(serverHtmlPaperUrl);
-        }
+        setVerifiedStreamUrl(serverHtmlPaperUrl);
       } catch {
-        if (!cancelled && isOffline) {
+        if (!cancelled) {
           setVerifiedStreamUrl(serverHtmlPaperUrl);
         }
       } finally {
-        if (!cancelled && isOffline) {
+        if (!cancelled) {
           setIsLoadingFallbackHtml(false);
         }
       }
@@ -2278,11 +2275,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
     var earlyReadySent = false;
     function sendEarlyReady() {
       if (earlyReadySent) return;
-      if (document.body && document.body.children && document.body.children.length > 0) {
-        earlyReadySent = true;
-        try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
-      }
+      earlyReadySent = true;
+      try { window.parent.postMessage({ type: 'VS_CBT_HTML_BRIDGE_READY' }, '*'); } catch(e) {}
     }
+    sendEarlyReady();
     document.addEventListener('DOMContentLoaded', sendEarlyReady);
     document.addEventListener('readystatechange', function() {
       if (document.readyState === 'interactive' || document.readyState === 'complete') {

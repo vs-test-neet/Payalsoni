@@ -49,6 +49,8 @@ export interface TestFolder {
   drivePdfFileId?: string;
   driveFolderId?: string;
   driveFolderWebUrl?: string;
+  parentId?: string;
+  parentDriveFolderId?: string;
   order?: number;
   createdAt: number;
 }

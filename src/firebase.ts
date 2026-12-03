@@ -1378,6 +1378,10 @@ export async function saveFolderToFirestore(folder: TestFolder): Promise<void> {
     ...(folder.drivePdfFileId ? { drivePdfFileId: String(folder.drivePdfFileId) } : {}),
     ...(folder.driveFolderId ? { driveFolderId: String(folder.driveFolderId) } : {}),
     ...(folder.driveFolderWebUrl ? { driveFolderWebUrl: String(folder.driveFolderWebUrl) } : {}),
+    ...(folder.parentId ? { parentId: String(folder.parentId) } : {}),
+    ...(folder.parentDriveFolderId
+      ? { parentDriveFolderId: String(folder.parentDriveFolderId) }
+      : {}),
     createdAt: Number(folder.createdAt) || Date.now(),
   };
 
@@ -2357,7 +2361,7 @@ export async function reconcilePermanentTestsWithServer(
   if (serverIds.size > 0) {
     try {
       const CLIENT_BUNDLE_REV_KEY = 'vs_client_store_rev';
-      const TARGET_CLIENT_BUNDLE_REV = '20261130_v13';
+      const TARGET_CLIENT_BUNDLE_REV = '20261203_v14';
       if (localStorage.getItem(CLIENT_BUNDLE_REV_KEY) !== TARGET_CLIENT_BUNDLE_REV) {
         ramTestBundleCache.clear();
         const playableServerIds = serverTests
@@ -2583,7 +2587,33 @@ export async function reconcilePermanentTestsWithServer(
     }, 5000);
   }
 
-  return Array.from(mergedMap.values());
+  const dedupedList: CbtTestMeta[] = [];
+  const seenDriveIds = new Set<string>();
+  const seenFolderTitleKeys = new Set<string>();
+  const rawValues = Array.from(mergedMap.values()).sort((a, b) => {
+    const aCanon = a.id.startsWith('drv_') ? 1 : 0;
+    const bCanon = b.id.startsWith('drv_') ? 1 : 0;
+    if (bCanon !== aCanon) return bCanon - aCanon;
+    return Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0);
+  });
+  for (const item of rawValues) {
+    const primaryDriveKey = item.isPdfOnly
+      ? String(item.drivePdfFileId || '').trim()
+      : String(item.driveFileId || '').trim();
+    if (primaryDriveKey) {
+      if (seenDriveIds.has(primaryDriveKey)) continue;
+      seenDriveIds.add(primaryDriveKey);
+    }
+    const normTitle = String(item.title || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    const fTitleKey = `${String(item.folderId || '')}::${normTitle}`;
+    if (normTitle && seenFolderTitleKeys.has(fTitleKey)) continue;
+    if (normTitle) seenFolderTitleKeys.add(fTitleKey);
+    dedupedList.push(item);
+  }
+  return dedupedList;
 }
 
 /**
@@ -2893,7 +2923,7 @@ export function prefetchTestPaper(
   if (typeof window === 'undefined' || !testId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const safeId = testId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
-  if (!safeId || prefetchedPaperIds.has(safeId) || activePrefetchCount >= 1) return;
+  if (!safeId || prefetchedPaperIds.has(safeId) || activePrefetchCount >= 2) return;
   prefetchedPaperIds.add(safeId);
 
   const canonicalPath = `/api/store/test/${encodeURIComponent(safeId)}/paper.html`;
