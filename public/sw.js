@@ -1,4 +1,4 @@
-const APP_CACHE_NAME = 'vs-test-app-v28';
+const APP_CACHE_NAME = 'vs-test-app-v31';
 const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const VALID_CACHES = [APP_CACHE_NAME, PAPERS_CACHE_NAME];
 
@@ -93,8 +93,19 @@ self.addEventListener('fetch', (event) => {
   if (method !== 'GET' && method !== 'HEAD') return;
   const url = new URL(event.request.url);
 
-  // Never intercept Server-Sent Events streams or Live 1v1 Battle APIs
-  if (url.pathname === '/api/store/stream' || url.pathname.startsWith('/api/battle/')) {
+  // Never intercept Firebase Auth / Google OAuth handler routes or cross-origin requests (except Google Fonts)
+  const isGoogleFont =
+    url.hostname.includes('fonts.googleapis.com') ||
+    url.hostname.includes('fonts.gstatic.com');
+  if (url.origin !== self.location.origin && !isGoogleFont) {
+    return;
+  }
+  if (
+    url.pathname.startsWith('/__/auth/') ||
+    url.pathname.startsWith('/__/firebase/') ||
+    url.pathname === '/api/store/stream' ||
+    url.pathname.startsWith('/api/battle/')
+  ) {
     return;
   }
 

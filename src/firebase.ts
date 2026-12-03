@@ -62,6 +62,11 @@ const configuredFirestoreDbId =
   'ai-studio-neeticeglasscbts-86989c8c-974a-441c-92b3-0712a15ed764';
 export const db = getFirestore(app, configuredFirestoreDbId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('email');
+googleProvider.addScope('profile');
+googleProvider.setCustomParameters({
+  prompt: 'select_account',
+});
 
 const FIRESTORE_QUOTA_COOLDOWN_KEY = 'vs_firestore_quota_cooldown_until_v2';
 const FIRESTORE_WRITE_QUOTA_COOLDOWN_KEY = 'vs_firestore_write_quota_cooldown_until_v1';
@@ -3763,15 +3768,42 @@ export async function findStudentByEmailInFirestore(
   emailOrRoll: string
 ): Promise<StudentAccount | null> {
   const cleanEmail = String(emailOrRoll || '').trim().toLowerCase();
-  if (!cleanEmail || isFirestoreInQuotaCooldown()) return null;
+  if (!cleanEmail) return null;
+
+  // 1. Fast Express RAM/disk lookup first (0ms latency, never blocked by Firestore quota)
+  if (!isStaticStoreHost) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch(
+        `/api/store/student/lookup?email=${encodeURIComponent(cleanEmail)}`,
+        { cache: 'no-store', signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('json')) {
+        const parsed = (await res.json()) as { student?: StudentAccount | null };
+        if (parsed?.student && parsed.student.id) {
+          return parsed.student;
+        }
+      }
+    } catch {
+      // Fall through to Firestore lookup
+    }
+  }
+
+  // 2. Targeted 1-read Firestore lookup with 3.5s timeout so login never hangs
+  if (isFirestoreInQuotaCooldown()) return null;
   try {
     const q = query(
       collection(db, 'students'),
       where('emailOrRoll', '==', cleanEmail),
       limit(1)
     );
-    const snap = await getDocs(q);
-    if (snap.empty) return null;
+    const snap = await Promise.race([
+      getDocs(q),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+    ]);
+    if (!snap || snap.empty) return null;
     const d = snap.docs[0];
     const data = d.data() as Record<string, unknown>;
     if (!data || data.isDeletedTombstone) return null;

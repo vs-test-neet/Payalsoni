@@ -29,10 +29,12 @@ const INTERACTIVE_DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive',
 ] as const;
 
-export const VS_DRIVE_FOLDER_NAME = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
-export const DEFAULT_VS_DRIVE_ROOT_FOLDER_ID = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
+export const DEFAULT_VS_DRIVE_STORAGE_EMAIL = 'rahulyadav89762@gmail.com';
+export const DEFAULT_VS_DRIVE_FOLDER_NAME = 'VS_TEST_NEET_STORAGE';
+export const VS_DRIVE_FOLDER_NAME = 'VS_TEST_NEET_STORAGE';
+export const DEFAULT_VS_DRIVE_ROOT_FOLDER_ID = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
 const LEGACY_VS_DRIVE_ROOT_FOLDER_IDS = new Set([
-  '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr',
+  '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-',
   'VS_TEST_NEET_STORAGE',
 ]);
 const CUSTOM_ROOT_FOLDER_STORAGE_KEY = 'vs_custom_drive_root_folder_id_v1';
@@ -121,6 +123,7 @@ export function getConfiguredRootDriveFolderId(): string {
 export function setConfiguredRootDriveFolderId(inputOrId: string): string {
   const cleanId = extractDriveFolderIdFromInput(inputOrId);
   cachedDriveFolderId = cleanId;
+  verifiedRootFolderInSession = null;
   cachedSubfolderMap.clear();
   try {
     if (typeof window !== 'undefined') {
@@ -129,6 +132,7 @@ export function setConfiguredRootDriveFolderId(inputOrId: string): string {
   } catch {
     // ignore storage errors
   }
+  syncDriveTokenToServerRam(cachedDriveAccessToken, cleanId);
   return cleanId;
 }
 
@@ -160,34 +164,51 @@ driveProvider.setCustomParameters({
   include_granted_scopes: 'true',
 });
 
-const DRIVE_OAUTH_TOKEN_STORAGE_KEY = 'vs_drive_oauth_token_v2';
-const DRIVE_OAUTH_EXPIRY_STORAGE_KEY = 'vs_drive_oauth_expiry_v2';
+const DRIVE_OAUTH_TOKEN_STORAGE_KEY = 'vs_drive_oauth_token_v4';
+const DRIVE_OAUTH_EXPIRY_STORAGE_KEY = 'vs_drive_oauth_expiry_v4';
+const DRIVE_OAUTH_EMAIL_STORAGE_KEY = 'vs_drive_oauth_email_v4';
 
 let isSigningInDrive = false;
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveTokenExpiry = 0;
 let cachedDriveUser: User | null = null;
 let cachedDriveFolderId: string | null = null;
+let verifiedRootFolderInSession: string | null = null;
 const cachedSubfolderMap = new Map<string, { id: string; name: string; webViewLink?: string }>();
 const tokenListeners = new Set<(user: User | null, token: string | null) => void>();
 
+export function isSigningInGoogleDrive(): boolean {
+  return isSigningInDrive;
+}
+
 function clearDriveFolderCaches() {
   cachedDriveFolderId = null;
+  verifiedRootFolderInSession = null;
   cachedSubfolderMap.clear();
 }
 
-function syncDriveTokenToServerRam(token: string | null) {
+function syncDriveTokenToServerRam(token: string | null, rootFolderId?: string) {
   if (typeof window === 'undefined') return;
+  const effectiveRoot = rootFolderId || cachedDriveFolderId || getConfiguredRootDriveFolderId();
   fetch('/api/store/drive-token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ accessToken: token || '' }),
+    body: JSON.stringify({
+      accessToken: token || '',
+      rootFolderId: effectiveRoot,
+      storageEmail: cachedDriveUser?.email || DEFAULT_VS_DRIVE_STORAGE_EMAIL,
+    }),
   }).catch(() => {});
 }
 
-// Rehydrate cached Drive OAuth token on module load so auto-sync works immediately without re-prompting
+// Rehydrate cached Drive OAuth token on module load (and purge legacy v2/v3 tokens)
 if (typeof window !== 'undefined') {
   try {
+    window.localStorage.removeItem('vs_drive_oauth_token_v2');
+    window.localStorage.removeItem('vs_drive_oauth_expiry_v2');
+    window.localStorage.removeItem('vs_drive_oauth_token_v3');
+    window.localStorage.removeItem('vs_drive_oauth_expiry_v3');
+    window.localStorage.removeItem('vs_drive_oauth_email_v3');
     const savedTok = window.localStorage.getItem(DRIVE_OAUTH_TOKEN_STORAGE_KEY);
     const savedExp = Number(window.localStorage.getItem(DRIVE_OAUTH_EXPIRY_STORAGE_KEY) || '0');
     if (savedTok && savedExp > Date.now() + 60000) {
@@ -200,15 +221,19 @@ if (typeof window !== 'undefined') {
   }
 }
 
-function saveDriveTokenToLocal(token: string | null, expiryMs = 0) {
+function saveDriveTokenToLocal(token: string | null, expiryMs = 0, email?: string | null) {
   if (typeof window === 'undefined') return;
   try {
     if (token && expiryMs > Date.now()) {
       window.localStorage.setItem(DRIVE_OAUTH_TOKEN_STORAGE_KEY, token);
       window.localStorage.setItem(DRIVE_OAUTH_EXPIRY_STORAGE_KEY, String(expiryMs));
+      if (email) {
+        window.localStorage.setItem(DRIVE_OAUTH_EMAIL_STORAGE_KEY, String(email).trim().toLowerCase());
+      }
     } else {
       window.localStorage.removeItem(DRIVE_OAUTH_TOKEN_STORAGE_KEY);
       window.localStorage.removeItem(DRIVE_OAUTH_EXPIRY_STORAGE_KEY);
+      window.localStorage.removeItem(DRIVE_OAUTH_EMAIL_STORAGE_KEY);
     }
   } catch {
     // ignore
@@ -314,7 +339,17 @@ export async function signInWithGoogleDrive(): Promise<{
     cachedDriveTokenExpiry = Date.now() + 55 * 60 * 1000;
     cachedDriveUser = result.user;
     cachedDriveFolderId = null;
-    saveDriveTokenToLocal(cachedDriveAccessToken, cachedDriveTokenExpiry);
+    verifiedRootFolderInSession = null;
+    saveDriveTokenToLocal(cachedDriveAccessToken, cachedDriveTokenExpiry, result.user.email);
+    // Immediately resolve the "vstest" folder inside this Gmail's Drive before notifying server
+    try {
+      const resolvedId = await ensureVsTestStorageFolder();
+      if (resolvedId) {
+        cachedDriveFolderId = resolvedId;
+      }
+    } catch {
+      // Fall back to configured root folder ID
+    }
     notifyDriveAuthListeners();
     return { user: result.user, accessToken: credential.accessToken };
   } finally {
@@ -518,13 +553,99 @@ export async function fetchDriveAbout(): Promise<DriveAboutInfo> {
   };
 }
 
+function normalizeSimpleFolderName(name: string): string {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+export async function findVsTestFolderInSignedInDrive(): Promise<{
+  id: string;
+  name: string;
+  webViewLink: string;
+} | null> {
+  if (!getDriveAccessToken()) return null;
+  try {
+    const q = encodeURIComponent(
+      `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains 'vstest'`
+    );
+    const res = await driveFetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=50&fields=files(id,name,webViewLink,ownedByMe,parents,owners(emailAddress))`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      files?: Array<{
+        id?: string;
+        name?: string;
+        webViewLink?: string;
+        ownedByMe?: boolean;
+        owners?: Array<{ emailAddress?: string }>;
+      }>;
+    };
+    const candidates = (data.files || []).filter((f) => Boolean(f.id));
+    if (candidates.length === 0) return null;
+
+    const targetEmail = DEFAULT_VS_DRIVE_STORAGE_EMAIL.toLowerCase();
+    const scoreFolder = (f: (typeof candidates)[number]): number => {
+      const norm = normalizeSimpleFolderName(f.name || '');
+      const ownedByTarget = Boolean(
+        f.ownedByMe ||
+          (f.owners || []).some((o) => String(o.emailAddress || '').toLowerCase() === targetEmail)
+      );
+      let score = 0;
+      if (norm === 'vstest') score += 100;
+      else if (norm.startsWith('vstest')) score += 40;
+      else score += 10;
+      if (ownedByTarget) score += 50;
+      if (f.id === DEFAULT_VS_DRIVE_ROOT_FOLDER_ID) score += 5;
+      return score;
+    };
+
+    candidates.sort((a, b) => scoreFolder(b) - scoreFolder(a));
+    const best = candidates[0];
+    if (!best?.id) return null;
+    return {
+      id: best.id,
+      name: String(best.name || DEFAULT_VS_DRIVE_FOLDER_NAME).trim(),
+      webViewLink: best.webViewLink || `https://drive.google.com/drive/folders/${best.id}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureVsTestStorageFolder(preferredRootFolderId?: string): Promise<string> {
   const targetRootId = preferredRootFolderId
     ? extractDriveFolderIdFromInput(preferredRootFolderId)
     : getConfiguredRootDriveFolderId();
-  const effectiveId = targetRootId || DEFAULT_VS_DRIVE_ROOT_FOLDER_ID;
-  cachedDriveFolderId = effectiveId;
-  return effectiveId;
+  const effectiveRootId = targetRootId || DEFAULT_VS_DRIVE_ROOT_FOLDER_ID;
+
+  if (verifiedRootFolderInSession === effectiveRootId) {
+    cachedDriveFolderId = effectiveRootId;
+    return effectiveRootId;
+  }
+
+  if (getDriveAccessToken()) {
+    try {
+      const metaRes = await driveFetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(effectiveRootId)}?supportsAllDrives=true&fields=id,name,mimeType,trashed`
+      );
+      if (metaRes.ok) {
+        const info = (await metaRes.json()) as { id?: string; trashed?: boolean };
+        if (info.id && !info.trashed) {
+          cachedDriveFolderId = info.id;
+          verifiedRootFolderInSession = info.id;
+          syncDriveTokenToServerRam(cachedDriveAccessToken, info.id);
+          return info.id;
+        }
+      }
+    } catch {
+      // ignore and fall back to configured root folder ID
+    }
+  }
+
+  cachedDriveFolderId = effectiveRootId;
+  return effectiveRootId;
 }
 
 export interface DriveSubfolderEntry {
@@ -970,7 +1091,7 @@ export async function listDriveFiles(options?: {
   searchQuery?: string;
   pageSize?: number;
 }): Promise<DriveFileEntry[]> {
-  // Strictly list files ONLY inside the linked root Google Drive folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
+  // Strictly list files ONLY inside the linked root Google Drive folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
   const rootId = await ensureVsTestStorageFolder();
   const allInRoot = await listFilesInDriveFolderRecursive(rootId, 5);
   const search = (options?.searchQuery || '').trim().toLowerCase();
@@ -981,7 +1102,7 @@ export async function listDriveFiles(options?: {
 }
 
 export async function listAllDriveTestFiles(maxFiles = 2000): Promise<DriveFileEntry[]> {
-  // Strictly restrict test discovery ONLY to the configured root folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
+  // Strictly restrict test discovery ONLY to the configured root folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr)
   const rootId = await ensureVsTestStorageFolder();
   const allInRoot = await listFilesInDriveFolderRecursive(rootId, 5);
   return allInRoot.slice(0, maxFiles);

@@ -84,6 +84,10 @@ import {
   fetchDomainRedirectConfig,
 } from './firebase';
 import {
+  DEFAULT_VS_DRIVE_STORAGE_EMAIL,
+  isSigningInGoogleDrive,
+} from './utils/googleDriveStorage';
+import {
   CbtQuestion,
   CbtTestMeta,
   DomainRedirectConfig,
@@ -921,9 +925,13 @@ function AppContent() {
   const [authSecurityQuestionAnswer, setAuthSecurityQuestionAnswer] = useState('');
   const [authError, setAuthError] = useState('');
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
   const [showGoogleQuickForm, setShowGoogleQuickForm] = useState(false);
   const [googleQuickEmail, setGoogleQuickEmail] = useState('');
   const [googleQuickName, setGoogleQuickName] = useState('');
+  const [googleQuickNotice, setGoogleQuickNotice] = useState('');
+  const isStudentGoogleAuthInFlightRef = useRef(false);
+  const googleQuickFormRef = useRef<HTMLDivElement | null>(null);
 
   // Post-Login Student Profile Modal State (Update Photo, Name, Phone, Batch, City, Password, Security Question)
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -1658,8 +1666,19 @@ function AppContent() {
   // Listen to Firebase Auth for Google Sign-In students & push login data to Admin Store (subscribes ONCE on mount)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser && !fbUser.isAnonymous && fbUser.email) {
-        const cleanEmail = String(fbUser.email || '').trim().toLowerCase();
+      if (isStudentGoogleAuthInFlightRef.current || isSigningInGoogleDrive()) {
+        return;
+      }
+      const resolvedFbEmail =
+        fbUser?.email ||
+        fbUser?.providerData?.find((p) => p && p.email)?.email ||
+        '';
+      if (fbUser && !fbUser.isAnonymous && resolvedFbEmail) {
+        const cleanEmail = String(resolvedFbEmail).trim().toLowerCase();
+        // Never hijack the Admin's Drive storage Gmail (vstest9762@gmail.com) as a student session
+        if (cleanEmail === DEFAULT_VS_DRIVE_STORAGE_EMAIL.toLowerCase()) {
+          return;
+        }
         const authKey = `${fbUser.uid}::${cleanEmail}`;
         if (syncedFirebaseUidRef.current === authKey) return;
         syncedFirebaseUidRef.current = authKey;
@@ -1674,7 +1693,7 @@ function AppContent() {
             fullName:
               existing?.fullName ||
               fbUser.displayName ||
-              fbUser.email?.split('@')[0] ||
+              cleanEmail.split('@')[0] ||
               'NEET Student',
             emailOrRoll: cleanEmail,
             phone: existing?.phone || fbUser.phoneNumber || '',
@@ -1690,6 +1709,7 @@ function AppContent() {
             lastLoginAt: Date.now(),
           };
           setCurrentStudent(googleStudent);
+          setShowStudentAuthModal(false);
           setStudents((prev) => [
             googleStudent,
             ...prev.filter(
@@ -3116,9 +3136,13 @@ function AppContent() {
           return;
         }
 
+        const isOAuthAccount =
+          !matched.passwordHash ||
+          matched.passwordHash === 'google_oauth' ||
+          matched.passwordHash === 'oauth_student';
+
         if (
-          matched.passwordHash &&
-          matched.passwordHash !== 'google_oauth' &&
+          !isOAuthAccount &&
           matched.passwordHash !== encodedPass &&
           matched.passwordHash !== cleanPass &&
           matched.passwordPlain !== cleanPass
@@ -3140,10 +3164,7 @@ function AppContent() {
 
         const studentRecord: StudentAccount = {
           ...matched,
-          passwordHash:
-            matched.passwordHash && matched.passwordHash !== 'google_oauth'
-              ? matched.passwordHash
-              : encodedPass,
+          passwordHash: !isOAuthAccount ? matched.passwordHash : encodedPass,
           passwordPlain: cleanPass,
           loginCount: (matched.loginCount || 1) + 1,
           lastLoginAt: Date.now(),
@@ -4496,23 +4517,25 @@ function AppContent() {
         </div>
       )}
 
-      {/* 0ms Lightweight Opening Animation (Zero Logo, Zero Lag) */}
+      {/* 0ms Kinetic Spectrum Wave Opening Animation (Zero Logo, Zero Lag) */}
       {showOpeningSplash && !activeDomainRedirect && (
         <div
           onClick={() => {
             setIsClosingSplash(true);
             window.setTimeout(() => setShowOpeningSplash(false), 140);
           }}
-          className={`fixed inset-0 z-[120] flex items-center justify-center p-6 select-none cursor-pointer transition-opacity duration-200 ${
+          className={`fixed inset-0 z-[120] flex flex-col items-center justify-center gap-5 p-6 select-none cursor-pointer transition-opacity duration-200 ${
             isClosingSplash ? 'opacity-0 pointer-events-none' : 'opacity-100'
           } bg-[#f0f6fc] dark:bg-[#060d1a]`}
         >
-          <div className="relative flex items-center justify-center w-64 h-64">
-            <div className="absolute w-44 h-44 rounded-full border-[3px] border-sky-500/55 vs-pure-shockwave-1 pointer-events-none" />
-            <div className="absolute w-52 h-52 rounded-full border-4 border-transparent border-t-sky-500 border-b-emerald-500 vs-pure-ring-1 pointer-events-none" />
-            <div className="absolute w-44 h-44 rounded-full border-4 border-transparent border-l-blue-600 border-r-emerald-400 vs-pure-ring-2 pointer-events-none" />
-            <div className="relative w-16 h-16 rounded-full bg-gradient-to-tr from-sky-500 via-emerald-500 to-blue-600 vs-pure-plasma-core pointer-events-none" />
+          <div className="flex items-center justify-center gap-2.5 h-[84px] pointer-events-none">
+            <span className="w-3 h-14 rounded-full bg-gradient-to-b from-blue-600 to-sky-500 origin-center vs-wave-bar-1" />
+            <span className="w-3 h-[76px] rounded-full bg-gradient-to-b from-sky-500 to-cyan-500 origin-center vs-wave-bar-2" />
+            <span className="w-3 h-[84px] rounded-full bg-gradient-to-b from-cyan-500 to-emerald-500 origin-center vs-wave-bar-3" />
+            <span className="w-3 h-[76px] rounded-full bg-gradient-to-b from-emerald-500 to-green-500 origin-center vs-wave-bar-4" />
+            <span className="w-3 h-14 rounded-full bg-gradient-to-b from-blue-600 to-indigo-500 origin-center vs-wave-bar-5" />
           </div>
+          <div className="w-[116px] h-1 rounded-full bg-gradient-to-r from-blue-600 via-sky-500 to-emerald-500 origin-center vs-wave-track pointer-events-none" />
         </div>
       )}
 
@@ -7534,22 +7557,39 @@ function AppContent() {
 
               <button
                 type="button"
+                disabled={isGoogleSigningIn || isSubmittingAuth}
                 onClick={() => {
+                  if (isGoogleSigningIn) return;
                   setAuthError('');
+                  setGoogleQuickNotice('');
+                  setIsGoogleSigningIn(true);
+                  isStudentGoogleAuthInFlightRef.current = true;
+
+                  const isOAuthOnlyHash = (hash?: string) =>
+                    !hash || hash === 'google_oauth' || hash === 'oauth_student';
+
                   signInWithGoogle()
                     .then(async (cred) => {
                       const fbUser = cred.user;
-                      const cleanEmail = String(fbUser.email || fbUser.uid || '').toLowerCase();
-                      const existing = students.find(
-                        (s) => String(s?.emailOrRoll || '').toLowerCase() === cleanEmail
+                      const resolvedEmail =
+                        fbUser.email ||
+                        fbUser.providerData?.find((p) => p && p.email)?.email ||
+                        '';
+                      const cleanEmail = String(resolvedEmail || fbUser.uid || '')
+                        .trim()
+                        .toLowerCase();
+                      let existing = studentsRef.current.find(
+                        (s) => String(s?.emailOrRoll || '').trim().toLowerCase() === cleanEmail
                       );
+                      if (!existing && cleanEmail.includes('@')) {
+                        existing = (await findStudentByEmailInFirestore(cleanEmail).catch(() => null)) || undefined;
+                      }
                       const googleStudent: StudentAccount = {
                         id: existing?.id || `stu_${fbUser.uid.slice(0, 16)}`,
                         fullName:
                           existing?.fullName ||
                           fbUser.displayName ||
-                          fbUser.email?.split('@')[0] ||
-                          'NEET Student',
+                          (cleanEmail.includes('@') ? cleanEmail.split('@')[0] : 'NEET Student'),
                         emailOrRoll: cleanEmail,
                         phone: existing?.phone || fbUser.phoneNumber || '',
                         photoUrl: existing?.photoUrl || fbUser.photoURL || undefined,
@@ -7564,7 +7604,7 @@ function AppContent() {
                         lastLoginAt: Date.now(),
                         dailyStreak: existing?.dailyStreak || studyStreak,
                       };
-                      await saveStudentToFirestore(googleStudent, !existing);
+                      syncedFirebaseUidRef.current = `${fbUser.uid}::${cleanEmail}`;
                       setStudents((prev) => [
                         googleStudent,
                         ...prev.filter(
@@ -7573,18 +7613,32 @@ function AppContent() {
                             String(s.emailOrRoll || '').trim().toLowerCase() !== cleanEmail
                         ),
                       ]);
-                      completeStudentLogin(googleStudent, 'Signed in with Google!');
+                      setShowGoogleQuickForm(false);
+                      completeStudentLogin(
+                        googleStudent,
+                        `Signed in with Google (${googleStudent.fullName})!`
+                      );
+                      void saveStudentToFirestore(googleStudent, !existing).catch(() => {});
                     })
-                    .catch(() => {
-                      // Safe fallback when preview iframe or mobile browser blocks third-party Google popup
-                      const typedEmail = sanitizeInput(authEmailOrRoll, 120).toLowerCase();
+                    .catch(async (err: unknown) => {
+                      const errCode =
+                        typeof (err as { code?: unknown })?.code === 'string'
+                          ? String((err as { code: string }).code)
+                          : '';
+                      // Safe instant fallback when mobile browser / WebView / popup blocker prevents Google popup
+                      const typedEmail = sanitizeInput(authEmailOrRoll, 120).trim().toLowerCase();
                       if (typedEmail && typedEmail.includes('@')) {
-                        const existing = students.find(
-                          (s) => String(s?.emailOrRoll || '').toLowerCase() === typedEmail
+                        let existing = studentsRef.current.find(
+                          (s) => String(s?.emailOrRoll || '').trim().toLowerCase() === typedEmail
                         );
-                        if (existing && existing.passwordHash && existing.passwordHash !== 'google_oauth') {
+                        if (!existing) {
+                          existing =
+                            (await findStudentByEmailInFirestore(typedEmail).catch(() => null)) ||
+                            undefined;
+                        }
+                        if (existing && !isOAuthOnlyHash(existing.passwordHash)) {
                           setAuthError(
-                            'यह Email पहले से रजिस्टर्ड है। कृपया ऊपर Email और Password डालकर Log In करें।'
+                            'यह Email पहले से Password से रजिस्टर्ड है। कृपया ऊपर Password डालकर Log In करें।'
                           );
                           return;
                         }
@@ -7610,7 +7664,6 @@ function AppContent() {
                               lastLoginAt: Date.now(),
                               dailyStreak: studyStreak,
                             };
-                        void saveStudentToFirestore(instantGoogleStudent, !existing);
                         setStudents((prev) => [
                           instantGoogleStudent,
                           ...prev.filter(
@@ -7619,41 +7672,97 @@ function AppContent() {
                               String(s.emailOrRoll || '').trim().toLowerCase() !== typedEmail
                           ),
                         ]);
-                        completeStudentLogin(instantGoogleStudent, 'Signed in with Google!');
+                        completeStudentLogin(
+                          instantGoogleStudent,
+                          `Signed in with Gmail (${instantGoogleStudent.fullName})!`
+                        );
+                        void saveStudentToFirestore(instantGoogleStudent, !existing).catch(() => {});
                         return;
                       }
                       setGoogleQuickEmail(typedEmail || '');
                       setGoogleQuickName(sanitizeInput(authFullName, 100) || '');
+                      setGoogleQuickNotice(
+                        errCode === 'auth/popup-closed-by-user'
+                          ? 'Google popup बंद हो गया — नीचे अपना Gmail और नाम डालकर तुरंत Login करें:'
+                          : 'ब्राउज़र ने Google popup ब्लॉक किया है — नीचे अपना Gmail और नाम डालकर 1 क्लिक में Login करें:'
+                      );
                       setShowGoogleQuickForm(true);
+                      window.setTimeout(() => {
+                        googleQuickFormRef.current?.scrollIntoView({
+                          behavior: 'smooth',
+                          block: 'center',
+                        });
+                      }, 80);
+                    })
+                    .finally(() => {
+                      isStudentGoogleAuthInFlightRef.current = false;
+                      setIsGoogleSigningIn(false);
                     });
                 }}
-                className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm font-extrabold text-black dark:text-white flex items-center justify-center gap-2 transition cursor-pointer"
+                className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-60 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm font-extrabold text-black dark:text-white flex items-center justify-center gap-2 transition cursor-pointer"
               >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.5 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.14H1.01v3.14C3.02 21.2 7.21 24 12 24z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.02 14.03c-.25-.74-.39-1.54-.39-2.36s.14-1.62.39-2.36V6.17H1.01C.37 7.45 0 8.89 0 10.42s.37 2.97 1.01 4.25l4.01-3.14z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 4.75c1.8 0 3.41.62 4.68 1.84l3.51-3.51C18.07 1.19 15.3 0 12 0 7.21 0 3.02 2.8 1.01 6.83l4.01 3.14c.98-2.95 3.73-5.22 6.98-5.22z"
-                  />
-                </svg>
-                <span>Continue with Google Account</span>
+                {isGoogleSigningIn ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-600 shrink-0" />
+                ) : (
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.5 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.14H1.01v3.14C3.02 21.2 7.21 24 12 24z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.02 14.03c-.25-.74-.39-1.54-.39-2.36s.14-1.62.39-2.36V6.17H1.01C.37 7.45 0 8.89 0 10.42s.37 2.97 1.01 4.25l4.01-3.14z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.8 0 3.41.62 4.68 1.84l3.51-3.51C18.07 1.19 15.3 0 12 0 7.21 0 3.02 2.8 1.01 6.83l4.01 3.14c.98-2.95 3.73-5.22 6.98-5.22z"
+                    />
+                  </svg>
+                )}
+                <span>
+                  {isGoogleSigningIn ? 'Signing in with Google...' : 'Continue with Google Account'}
+                </span>
               </button>
 
+              {!showGoogleQuickForm && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const typedEmail = sanitizeInput(authEmailOrRoll, 120).trim().toLowerCase();
+                    if (typedEmail.includes('@')) {
+                      setGoogleQuickEmail(typedEmail);
+                    }
+                    if (authFullName.trim()) {
+                      setGoogleQuickName(sanitizeInput(authFullName, 100));
+                    }
+                    setGoogleQuickNotice(
+                      'Google Popup/403 Error आए तो नीचे अपना Gmail डालकर बिना Popup के तुरंत Login करें:'
+                    );
+                    setShowGoogleQuickForm(true);
+                    window.setTimeout(() => {
+                      googleQuickFormRef.current?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'center',
+                      });
+                    }, 80);
+                  }}
+                  className="w-full py-2 rounded-xl bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/50 dark:hover:bg-sky-900/60 border border-sky-300 dark:border-sky-700 text-xs font-extrabold text-sky-800 dark:text-sky-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  <span>Quick Gmail Login (No Popup / Direct)</span>
+                </button>
+              )}
+
               {showGoogleQuickForm && (
-                <div className="p-3.5 rounded-2xl bg-sky-50/95 dark:bg-slate-950 border-2 border-sky-400 dark:border-sky-600 space-y-2.5">
+                <div
+                  ref={googleQuickFormRef}
+                  className="p-3.5 rounded-2xl bg-sky-50/95 dark:bg-slate-950 border-2 border-sky-400 dark:border-sky-600 space-y-2.5"
+                >
                   <div className="text-xs font-extrabold text-sky-900 dark:text-sky-300 flex items-center justify-between">
-                    <span>Google Account Sign-In (Enter your Gmail)</span>
+                    <span>Instant Gmail Sign-In (Enter your Gmail)</span>
                     <button
                       type="button"
                       onClick={() => setShowGoogleQuickForm(false)}
@@ -7662,6 +7771,11 @@ function AppContent() {
                       ✕
                     </button>
                   </div>
+                  {googleQuickNotice && (
+                    <p className="text-[11px] font-semibold text-sky-800 dark:text-sky-300 leading-snug">
+                      {googleQuickNotice}
+                    </p>
+                  )}
                   <input
                     type="text"
                     value={googleQuickName}
@@ -7678,66 +7792,87 @@ function AppContent() {
                   />
                   <button
                     type="button"
+                    disabled={isSubmittingAuth}
                     onClick={async () => {
-                      const gMail = sanitizeInput(googleQuickEmail, 120).toLowerCase();
-                      if (!gMail || !gMail.includes('@')) {
+                      setAuthError('');
+                      const gMail = sanitizeInput(googleQuickEmail, 120).trim().toLowerCase();
+                      if (!gMail || !gMail.includes('@') || !gMail.includes('.')) {
                         setAuthError('Please enter your valid Gmail address (e.g. name@gmail.com).');
                         return;
                       }
-                      const gName =
-                        sanitizeInput(googleQuickName, 100) || gMail.split('@')[0] || 'NEET Student';
-                      let existing = students.find(
-                        (s) => String(s?.emailOrRoll || '').toLowerCase() === gMail
-                      );
-                      if (!existing) {
-                        const cloudMatch = await findStudentByEmailInFirestore(gMail);
-                        if (cloudMatch) existing = cloudMatch;
-                      }
-                      if (existing && existing.passwordHash && existing.passwordHash !== 'google_oauth') {
-                        setShowGoogleQuickForm(false);
-                        setAuthEmailOrRoll(gMail);
-                        setAuthModalMode('login');
-                        setAuthError(
-                          'यह Email पहले से रजिस्टर्ड है। कृपया सुरक्षा के लिए अपना Password डालकर Log In करें।'
+                      setIsSubmittingAuth(true);
+                      try {
+                        const gName =
+                          sanitizeInput(googleQuickName, 100) || gMail.split('@')[0] || 'NEET Student';
+                        let existing = studentsRef.current.find(
+                          (s) => String(s?.emailOrRoll || '').trim().toLowerCase() === gMail
                         );
-                        return;
+                        if (!existing) {
+                          const cloudMatch = await findStudentByEmailInFirestore(gMail).catch(() => null);
+                          if (cloudMatch) existing = cloudMatch;
+                        }
+                        const isExistingOAuth =
+                          !existing?.passwordHash ||
+                          existing.passwordHash === 'google_oauth' ||
+                          existing.passwordHash === 'oauth_student';
+                        if (existing && !isExistingOAuth) {
+                          setShowGoogleQuickForm(false);
+                          setAuthEmailOrRoll(gMail);
+                          setAuthModalMode('login');
+                          setAuthError(
+                            'यह Email पहले से Password से रजिस्टर्ड है। कृपया ऊपर अपना Password डालकर Log In करें (या Forgot Password करें)।'
+                          );
+                          return;
+                        }
+                        const googleStudent: StudentAccount = existing
+                          ? {
+                              ...existing,
+                              fullName: existing.fullName || gName,
+                              loginCount: (existing.loginCount || 1) + 1,
+                              lastLoginAt: Date.now(),
+                            }
+                          : {
+                              id: `stu_g_${Date.now().toString(36)}`,
+                              fullName: gName,
+                              emailOrRoll: gMail,
+                              phone: '',
+                              passwordHash: 'google_oauth',
+                              passwordPlain: 'Google Sign-In',
+                              targetBatch: 'NEET 2027 · Vs Target Batch',
+                              city: '',
+                              loginCount: 1,
+                              createdAt: Date.now(),
+                              lastLoginAt: Date.now(),
+                              dailyStreak: studyStreak,
+                            };
+                        setShowGoogleQuickForm(false);
+                        setStudents((prev) => [
+                          googleStudent,
+                          ...prev.filter(
+                            (s) =>
+                              s.id !== googleStudent.id &&
+                              String(s.emailOrRoll || '').trim().toLowerCase() !== gMail
+                          ),
+                        ]);
+                        completeStudentLogin(
+                          googleStudent,
+                          `Signed in with Gmail (${googleStudent.fullName})!`
+                        );
+                        void saveStudentToFirestore(googleStudent, !existing).catch(() => {});
+                      } catch {
+                        setAuthError('Gmail login failed. Please check your Gmail address and try again.');
+                      } finally {
+                        setIsSubmittingAuth(false);
                       }
-                      const googleStudent: StudentAccount = existing
-                        ? {
-                            ...existing,
-                            fullName: existing.fullName || gName,
-                            loginCount: (existing.loginCount || 1) + 1,
-                            lastLoginAt: Date.now(),
-                          }
-                        : {
-                            id: `stu_g_${Date.now().toString(36)}`,
-                            fullName: gName,
-                            emailOrRoll: gMail,
-                            phone: '',
-                            passwordHash: 'google_oauth',
-                            passwordPlain: 'Google Sign-In',
-                            targetBatch: 'NEET 2027 · Vs Target Batch',
-                            city: '',
-                            loginCount: 1,
-                            createdAt: Date.now(),
-                            lastLoginAt: Date.now(),
-                            dailyStreak: studyStreak,
-                          };
-                      setShowGoogleQuickForm(false);
-                      await saveStudentToFirestore(googleStudent, !existing);
-                      setStudents((prev) => [
-                        googleStudent,
-                        ...prev.filter(
-                          (s) =>
-                            s.id !== googleStudent.id &&
-                            String(s.emailOrRoll || '').trim().toLowerCase() !== gMail
-                        ),
-                      ]);
-                      completeStudentLogin(googleStudent, `Signed in with Google (${googleStudent.fullName})!`);
                     }}
-                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-extrabold transition cursor-pointer"
+                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
                   >
-                    Continue as {googleQuickEmail || 'Google User'} →
+                    {isSubmittingAuth && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>
+                      {isSubmittingAuth
+                        ? 'Signing in...'
+                        : `Continue as ${googleQuickEmail || 'Gmail User'} →`}
+                    </span>
                   </button>
                 </div>
               )}

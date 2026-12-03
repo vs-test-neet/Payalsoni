@@ -60,39 +60,26 @@
     </script>
     <style>
       body { margin: 0; background: #f0f6fc; }
-      @keyframes vsPreQuantum1 {
-        0% { transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(0deg) scale(0.84); }
-        50% { transform: perspective(900px) rotateX(44deg) rotateY(22deg) rotateZ(180deg) scale(1.08); }
-        100% { transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(360deg) scale(0.84); }
+      @keyframes vsWaveBar {
+        0%, 100% { transform: scaleY(0.28) translateZ(0); opacity: 0.52; }
+        50% { transform: scaleY(1) translateZ(0); opacity: 1; }
       }
-      @keyframes vsPreQuantum2 {
-        0% { transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(360deg) scale(1.06); }
-        50% { transform: perspective(900px) rotateX(-38deg) rotateY(-25deg) rotateZ(180deg) scale(0.84); }
-        100% { transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(0deg) scale(1.06); }
-      }
-      @keyframes vsPreGyro {
-        0% { transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(0deg) scale(0.92); }
-        50% { transform: perspective(900px) rotateY(-58deg) rotateX(-18deg) rotateZ(180deg) scale(1.1); }
-        100% { transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(360deg) scale(0.92); }
-      }
-      @keyframes vsPreShock {
-        0% { transform: scale(0.25); opacity: 0.92; }
-        100% { transform: scale(2.15); opacity: 0; }
-      }
-      @keyframes vsPrePlasma {
-        0% { transform: scale(0.6) rotate(0deg); border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%; }
-        50% { transform: scale(1.18) rotate(180deg); border-radius: 62% 38% 37% 63% / 56% 59% 41% 44%; }
-        100% { transform: scale(0.6) rotate(360deg); border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%; }
+      @keyframes vsWaveTrack {
+        0% { transform: scaleX(0.08) translateZ(0); opacity: 0.4; }
+        50% { transform: scaleX(1) translateZ(0); opacity: 1; }
+        100% { transform: scaleX(0.08) translateZ(0); opacity: 0.4; }
       }
     </style>
     <div id="root">
-      <div style="position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;background:#f0f6fc;overflow:hidden;">
-        <div style="position:relative;width:240px;height:240px;display:flex;align-items:center;justify-content:center;">
-          <div style="position:absolute;width:176px;height:176px;border-radius:9999px;border:3px solid rgba(14,165,233,0.5);animation:vsPreShock 0.72s cubic-bezier(0.16,1,0.3,1) infinite;"></div>
-          <div style="position:absolute;width:208px;height:208px;border-radius:9999px;border:4px solid transparent;border-top-color:#0ea5e9;border-bottom-color:#12b855;animation:vsPreQuantum1 0.88s linear infinite;"></div>
-          <div style="position:absolute;width:176px;height:176px;border-radius:9999px;border:4px solid transparent;border-left-color:#2563eb;border-right-color:#10b981;animation:vsPreQuantum2 0.96s linear infinite;"></div>
-          <div style="position:relative;width:64px;height:64px;border-radius:9999px;background:linear-gradient(135deg,#0ea5e9,#12b855,#2563eb);animation:vsPrePlasma 0.9s ease-in-out infinite;"></div>
+      <div style="position:fixed;inset:0;z-index:120;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;background:#f0f6fc;overflow:hidden;">
+        <div style="display:flex;align-items:center;justify-content:center;gap:10px;height:84px;">
+          <span style="width:12px;height:56px;border-radius:9999px;background:linear-gradient(180deg,#2563eb,#0ea5e9);transform-origin:center;animation:vsWaveBar 0.68s cubic-bezier(0.4,0,0.2,1) 0s infinite;"></span>
+          <span style="width:12px;height:76px;border-radius:9999px;background:linear-gradient(180deg,#0ea5e9,#06b6d4);transform-origin:center;animation:vsWaveBar 0.68s cubic-bezier(0.4,0,0.2,1) 0.09s infinite;"></span>
+          <span style="width:12px;height:84px;border-radius:9999px;background:linear-gradient(180deg,#06b6d4,#10b981);transform-origin:center;animation:vsWaveBar 0.68s cubic-bezier(0.4,0,0.2,1) 0.18s infinite;"></span>
+          <span style="width:12px;height:76px;border-radius:9999px;background:linear-gradient(180deg,#10b981,#22c55e);transform-origin:center;animation:vsWaveBar 0.68s cubic-bezier(0.4,0,0.2,1) 0.27s infinite;"></span>
+          <span style="width:12px;height:56px;border-radius:9999px;background:linear-gradient(180deg,#2563eb,#6366f1);transform-origin:center;animation:vsWaveBar 0.68s cubic-bezier(0.4,0,0.2,1) 0.36s infinite;"></span>
         </div>
+        <div style="width:116px;height:4px;border-radius:9999px;background:linear-gradient(90deg,#2563eb,#0ea5e9,#10b981);transform-origin:center;animation:vsWaveTrack 0.72s cubic-bezier(0.4,0,0.2,1) infinite;"></div>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

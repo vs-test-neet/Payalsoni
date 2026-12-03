@@ -260,9 +260,11 @@ const DUPLICATE_TEST_FILE_ALIASES: Record<string, string> = {
   test_mwc4heg5: 'test_mwdrmtnf_0_v02j',
 };
 
-const ROOT_DRIVE_FOLDER_ID_SERVER = '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-';
+const ROOT_DRIVE_FOLDER_ID_SERVER = '1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr';
+const DEFAULT_DRIVE_STORAGE_EMAIL_SERVER = 'rahulyadav89762@gmail.com';
 const SAFE_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{8,120}$/;
 let activeDriveAccessTokenInRam = '';
+let activeRootDriveFolderIdServer = ROOT_DRIVE_FOLDER_ID_SERVER;
 const verifiedPublicDriveIds = new Set<string>();
 const failedDriveFetchIds = new Map<string, number>();
 
@@ -1219,6 +1221,7 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
 
@@ -2448,17 +2451,44 @@ async function startServer() {
     return Array.from(map.values());
   }
 
+  async function resolveVsTestRootFolderServer(headers: Record<string, string>): Promise<string> {
+    try {
+      const found = await fetchDrivePaginatedServer(
+        `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains 'vstest'`,
+        'id,name,webViewLink',
+        headers
+      );
+      if (found && found.length > 0) {
+        const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        const exact = found.find((f) => norm(f.name) === 'vstest') || found[0];
+        if (exact?.id && SAFE_DRIVE_ID_RE.test(exact.id)) {
+          activeRootDriveFolderIdServer = exact.id;
+          return exact.id;
+        }
+      }
+    } catch {
+      // fall back to configured ID
+    }
+    return activeRootDriveFolderIdServer || ROOT_DRIVE_FOLDER_ID_SERVER;
+  }
+
   async function runServerSideDriveMirrorSync() {
     if (!activeDriveAccessTokenInRam || isServerDriveSyncRunning) return;
     isServerDriveSyncRunning = true;
     try {
       const headers = { Authorization: `Bearer ${activeDriveAccessTokenInRam}` };
-      const rawSubs = await listDriveSubfoldersServer(ROOT_DRIVE_FOLDER_ID_SERVER, headers);
+      const effectiveRootId = await resolveVsTestRootFolderServer(headers);
+      const rawSubs = await listDriveSubfoldersServer(effectiveRootId, headers);
       if (!rawSubs) return;
 
       const allSubsMap = new Map<string, { id: string; name: string; webViewLink?: string }>();
       for (const s of rawSubs) {
-        if (s.name === 'VS_Test_Storage' || s.name === ROOT_DRIVE_FOLDER_ID_SERVER) {
+        const sNorm = s.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        if (
+          s.name === 'VS_Test_Storage' ||
+          s.name === effectiveRootId ||
+          sNorm === 'vstest'
+        ) {
           const nestedSubs = await listDriveSubfoldersServer(s.id, headers);
           if (nestedSubs) {
             for (const ns of nestedSubs) {
@@ -2546,7 +2576,7 @@ async function startServer() {
       if (allSubs.length > 0) {
         const deletedFolders = memoryStore.folders.filter(
           (f) =>
-            String(f.driveFolderId || '') !== ROOT_DRIVE_FOLDER_ID_SERVER &&
+            String(f.driveFolderId || '') !== effectiveRootId &&
             (!f.driveFolderId || !activeSubIds.has(String(f.driveFolderId)))
         );
         if (deletedFolders.length > 0) {
@@ -2579,7 +2609,7 @@ async function startServer() {
         );
 
       const linkedFoldersToScan = memoryStore.folders.filter(
-        (f) => f.driveFolderId && String(f.driveFolderId) !== ROOT_DRIVE_FOLDER_ID_SERVER
+        (f) => f.driveFolderId && String(f.driveFolderId) !== effectiveRootId
       );
 
       const [folderScanResults, rootDirectFiles] = await Promise.all([
@@ -2590,7 +2620,7 @@ async function startServer() {
             return { folder, files };
           })
         ),
-        listDriveFilesRecursiveServer(ROOT_DRIVE_FOLDER_ID_SERVER, 0, headers),
+        listDriveFilesRecursiveServer(effectiveRootId, 0, headers),
       ]);
 
       const upsertDriveFilesIntoFolder = (
@@ -2782,15 +2812,15 @@ async function startServer() {
 
       if (rootDirectFiles && rootDirectFiles.length > 0) {
         if (memoryStore.folders.length === 0) {
-          const rootFId = `folder_drv_root_${ROOT_DRIVE_FOLDER_ID_SERVER}`;
+          const rootFId = `folder_drv_root_${effectiveRootId}`;
           memoryStore.deletedFolderIds = memoryStore.deletedFolderIds.filter((id) => id !== rootFId);
           memoryStore.folders.push({
             id: rootFId,
             name: 'NEET CBT Test Series',
             description: 'NEET & Paramedical Bilingual Test Series',
             subject: 'NEET Full Syllabus',
-            driveFolderId: ROOT_DRIVE_FOLDER_ID_SERVER,
-            driveFolderWebUrl: `https://drive.google.com/drive/folders/${ROOT_DRIVE_FOLDER_ID_SERVER}`,
+            driveFolderId: effectiveRootId,
+            driveFolderWebUrl: `https://drive.google.com/drive/folders/${effectiveRootId}`,
             createdAt: Date.now(),
           });
           changed = true;
@@ -2842,6 +2872,17 @@ async function startServer() {
 
   app.post('/api/store/drive-token', (req, res) => {
     const tok = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    const incomingRoot =
+      typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+    if (
+      incomingRoot &&
+      SAFE_DRIVE_ID_RE.test(incomingRoot) &&
+      incomingRoot !== '1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-'
+    ) {
+      activeRootDriveFolderIdServer = incomingRoot;
+    } else {
+      activeRootDriveFolderIdServer = ROOT_DRIVE_FOLDER_ID_SERVER;
+    }
     activeDriveAccessTokenInRam = tok;
     if (tok) {
       failedDriveFetchIds.clear();
@@ -2849,7 +2890,11 @@ async function startServer() {
       void ensureDrivePublicReaderBatchServer(headers);
       void runServerSideDriveMirrorSync();
     }
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      rootFolderId: activeRootDriveFolderIdServer,
+      storageEmail: DEFAULT_DRIVE_STORAGE_EMAIL_SERVER,
+    });
   });
 
   app.post('/api/store/drive-clear-tombstones', async (_req, res) => {
@@ -2865,6 +2910,473 @@ async function startServer() {
       await markStoreUpdated(true);
     }
     res.json({ ok: true, version: memoryStore.version });
+  });
+
+  // Zero-OAuth Public Google Drive Folder Sync (bypasses OAuth 403 testing mode when folder is shared "Anyone with the link")
+  function getPublicFirebaseApiKeyServer(): string {
+    try {
+      const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { apiKey?: string };
+        return String(parsed?.apiKey || '').trim();
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  async function listPublicDriveChildrenViaEmbeddedHtml(
+    folderId: string
+  ): Promise<{
+    accessDenied: boolean;
+    folders: Array<{ id: string; name: string; webViewLink: string }>;
+    files: Array<{ id: string; name: string; mimeType: string; size?: string; modifiedTime?: string }>;
+  }> {
+    const url = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#list`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    const html = await resp.text();
+    if (
+      !resp.ok ||
+      html.includes('show-login-page') ||
+      html.includes('accounts.google.com/v3/signin') ||
+      html.includes('accounts.google.com/ServiceLogin') ||
+      html.includes('show-error')
+    ) {
+      return { accessDenied: true, folders: [], files: [] };
+    }
+
+    const decodeEntities = (str: string) =>
+      str
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#x27;/g, "'")
+        .trim();
+
+    const folders: Array<{ id: string; name: string; webViewLink: string }> = [];
+    const files: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+    }> = [];
+    const seenIds = new Set<string>();
+
+    const entryRe =
+      /<div[^>]+class="flip-entry"[^>]*id="entry-([^"]+)"[\s\S]*?<a[^>]+href="([^"]+)"[\s\S]*?<div[^>]+class="flip-entry-title"[^>]*>([\s\S]*?)<\/div>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = entryRe.exec(html)) !== null) {
+      const id = String(m[1] || '').trim();
+      const href = String(m[2] || '').trim();
+      const rawTitle = decodeEntities(String(m[3] || '').replace(/<[^>]+>/g, ''));
+      if (!id || !SAFE_DRIVE_ID_RE.test(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      if (href.includes('/folders/') || href.includes('folderview')) {
+        folders.push({
+          id,
+          name: rawTitle || 'Untitled Folder',
+          webViewLink: `https://drive.google.com/drive/folders/${id}`,
+        });
+      } else {
+        const lower = rawTitle.toLowerCase();
+        const isHtml = /\.html?(\.gz)?$/i.test(lower);
+        const isPdf = /\.pdf$/i.test(lower);
+        if (isHtml || isPdf) {
+          files.push({
+            id,
+            name: rawTitle,
+            mimeType: isPdf ? 'application/pdf' : 'text/html',
+          });
+        }
+      }
+    }
+
+    return { accessDenied: false, folders, files };
+  }
+
+  async function listPublicDriveChildrenViaApiKey(
+    folderId: string,
+    apiKey: string
+  ): Promise<{
+    ok: boolean;
+    folders: Array<{ id: string; name: string; webViewLink: string }>;
+    files: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      modifiedTime?: string;
+      createdTime?: string;
+    }>;
+  }> {
+    if (!apiKey) return { ok: false, folders: [], files: [] };
+    try {
+      const folders: Array<{ id: string; name: string; webViewLink: string }> = [];
+      const files: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        size?: string;
+        modifiedTime?: string;
+        createdTime?: string;
+      }> = [];
+      let pageToken = '';
+      do {
+        const q = `'${folderId}' in parents and trashed = false`;
+        const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=1000&fields=${encodeURIComponent('nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime,webViewLink,shortcutDetails(targetId,targetMimeType))')}&key=${encodeURIComponent(apiKey)}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+        const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        if (!resp.ok) return { ok: false, folders: [], files: [] };
+        const data = (await resp.json()) as {
+          nextPageToken?: string;
+          files?: ServerDriveItem[];
+        };
+        for (const item of data.files || []) {
+          const isShortcut = item.mimeType === 'application/vnd.google-apps.shortcut';
+          const effectiveId =
+            isShortcut && item.shortcutDetails?.targetId
+              ? String(item.shortcutDetails.targetId)
+              : String(item.id || '');
+          const effectiveMime =
+            isShortcut && item.shortcutDetails?.targetMimeType
+              ? String(item.shortcutDetails.targetMimeType)
+              : String(item.mimeType || '');
+          if (!effectiveId) continue;
+          if (effectiveMime === 'application/vnd.google-apps.folder') {
+            folders.push({
+              id: effectiveId,
+              name: String(item.name || 'Untitled Folder').trim(),
+              webViewLink:
+                item.webViewLink || `https://drive.google.com/drive/folders/${effectiveId}`,
+            });
+          } else {
+            const fname = String(item.name || '').trim();
+            const isSupported =
+              effectiveMime === 'text/html' ||
+              effectiveMime === 'application/xhtml+xml' ||
+              effectiveMime === 'application/pdf' ||
+              /\.(html?|pdf)(\.gz)?$/i.test(fname);
+            if (isSupported) {
+              files.push({
+                id: effectiveId,
+                name: fname,
+                mimeType: effectiveMime,
+                size: item.size,
+                modifiedTime: item.modifiedTime,
+                createdTime: item.createdTime,
+              });
+            }
+          }
+        }
+        pageToken = data.nextPageToken || '';
+      } while (pageToken);
+      return { ok: true, folders, files };
+    } catch {
+      return { ok: false, folders: [], files: [] };
+    }
+  }
+
+  app.post('/api/store/drive-sync-public', async (req, res) => {
+    try {
+      const rawInput = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+      const extractedMatch = rawInput.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+      const targetRootId =
+        (extractedMatch && extractedMatch[1]) ||
+        (SAFE_DRIVE_ID_RE.test(rawInput) ? rawInput : '') ||
+        activeRootDriveFolderIdServer ||
+        ROOT_DRIVE_FOLDER_ID_SERVER;
+
+      activeRootDriveFolderIdServer = targetRootId;
+      const apiKey = getPublicFirebaseApiKeyServer();
+
+      const listChildrenPublic = async (folderId: string) => {
+        const apiResult = await listPublicDriveChildrenViaApiKey(folderId, apiKey);
+        if (apiResult.ok && (apiResult.folders.length > 0 || apiResult.files.length > 0)) {
+          return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
+        }
+        const htmlResult = await listPublicDriveChildrenViaEmbeddedHtml(folderId);
+        if (!htmlResult.accessDenied) return htmlResult;
+        if (apiResult.ok) {
+          return { accessDenied: false, folders: apiResult.folders, files: apiResult.files };
+        }
+        return htmlResult;
+      };
+
+      const rootListing = await listChildrenPublic(targetRootId);
+      if (rootListing.accessDenied) {
+        res.status(403).json({
+          ok: false,
+          accessDenied: true,
+          error:
+            'Google Drive folder abhi Private (Restricted) hai! Google Drive me "vstest" folder par Right-Click -> Share -> General access ko "Anyone with the link (Viewer)" karein, phir dobara "Sync vstest Folder (Without Login)" dabayein.',
+        });
+        return;
+      }
+
+      // Unwrap nested vstest wrapper folder if present
+      let topSubfolders = rootListing.folders;
+      let rootDirectFiles = rootListing.files;
+      if (topSubfolders.length === 1) {
+        const onlyNorm = topSubfolders[0].name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        if (onlyNorm === 'vstest' || topSubfolders[0].name === 'VS_Test_Storage') {
+          const inner = await listChildrenPublic(topSubfolders[0].id);
+          if (!inner.accessDenied) {
+            topSubfolders = inner.folders;
+            rootDirectFiles = [...rootDirectFiles, ...inner.files];
+          }
+        }
+      }
+
+      memoryStore.hardPurgeTestsBefore = 0;
+      memoryStore.deletedFolderIds = [];
+      memoryStore.deletedTestIds = [];
+
+      const isSyllabusPdfName = (fileName: string) =>
+        /\b(syllabus|schedule|planner|curriculum|timetable|time[-_\s]*table|brochure|calendar|scheme|symbols|formula)\b/i.test(
+          fileName
+        );
+
+      const collectFilesRecursivePublic = async (
+        folderId: string,
+        depth = 0,
+        visited = new Set<string>()
+      ): Promise<
+        Array<{
+          id: string;
+          name: string;
+          mimeType: string;
+          size?: string;
+          modifiedTime?: string;
+          createdTime?: string;
+        }>
+      > => {
+        if (depth > 4 || visited.has(folderId)) return [];
+        visited.add(folderId);
+        const child = await listChildrenPublic(folderId);
+        if (child.accessDenied) return [];
+        const all = [...child.files];
+        if (depth < 4 && child.folders.length > 0) {
+          const nested = await Promise.all(
+            child.folders.map((sub) => collectFilesRecursivePublic(sub.id, depth + 1, visited))
+          );
+          for (const arr of nested) all.push(...arr);
+        }
+        return all;
+      };
+
+      let foldersSynced = 0;
+      let testsSynced = 0;
+
+      const upsertFolderAndFiles = (
+        folderObj: Record<string, unknown>,
+        files: Array<{
+          id: string;
+          name: string;
+          mimeType: string;
+          size?: string;
+          modifiedTime?: string;
+          createdTime?: string;
+        }>
+      ) => {
+        const htmlFiles = files.filter(
+          (f) =>
+            f.mimeType === 'text/html' ||
+            f.mimeType === 'application/xhtml+xml' ||
+            /\.html?(\.gz)?$/i.test(f.name)
+        );
+        const pdfFiles = files.filter(
+          (f) => f.mimeType === 'application/pdf' || /\.pdf$/i.test(f.name)
+        );
+        const syllabusPdfs = pdfFiles.filter(
+          (pdf) => isSyllabusPdfName(pdf.name) || (htmlFiles.length > 0 && pdfFiles.length === 1)
+        );
+        const syllabusIds = new Set(syllabusPdfs.map((p) => p.id));
+
+        if (syllabusPdfs.length > 0) {
+          const syl = syllabusPdfs[0];
+          folderObj.drivePdfFileId = syl.id;
+          folderObj.attachmentPdfId = `pdf_drv_${syl.id}`;
+          folderObj.attachmentPdfName = syl.name;
+        }
+
+        const testFiles = [...htmlFiles, ...pdfFiles.filter((p) => !syllabusIds.has(p.id))];
+        testFiles.sort((a, b) => {
+          const aMod = a.modifiedTime ? Date.parse(a.modifiedTime) : 0;
+          const bMod = b.modifiedTime ? Date.parse(b.modifiedTime) : 0;
+          if (bMod !== aMod) return bMod - aMod;
+          return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+        });
+
+        for (let idx = 0; idx < testFiles.length; idx++) {
+          const file = testFiles[idx];
+          const isPdf =
+            file.mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+          const cleanTitle =
+            file.name.replace(/\.(html?|pdf|gz)$/i, '').replace(/[_-]+/g, ' ').trim() || file.name;
+          const parsedMod = file.modifiedTime ? Date.parse(file.modifiedTime) : 0;
+          const effectiveTs =
+            Number.isFinite(parsedMod) && parsedMod > 0 ? parsedMod : Date.now() - idx * 1000;
+
+          const existing = memoryStore.tests.find(
+            (t) =>
+              String(t.driveFileId || '') === file.id ||
+              (t.isPdfOnly && String(t.drivePdfFileId || '') === file.id)
+          );
+          if (existing) {
+            existing.title = cleanTitle;
+            existing.folderId = String(folderObj.id);
+            existing.folderName = String(folderObj.name);
+            existing.driveFileName = file.name;
+            existing.driveFileSize = Number(file.size || existing.driveFileSize || 0);
+            existing.storageSource = 'google-drive';
+            existing.hasPlayablePaper = true;
+            if (folderObj.drivePdfFileId && !existing.isPdfOnly) {
+              existing.drivePdfFileId = folderObj.drivePdfFileId;
+              existing.attachmentPdfId = folderObj.attachmentPdfId;
+              existing.attachmentPdfName = folderObj.attachmentPdfName;
+            }
+            if (parsedMod > 0) {
+              existing.createdAt = parsedMod;
+              existing.updatedAt = parsedMod;
+            }
+          } else {
+            const safeDriveKey = file.id.replace(/[^a-zA-Z0-9_-]/g, '');
+            memoryStore.tests.push({
+              id: isPdf ? `test_drv_pdf_${safeDriveKey}` : `test_drv_${safeDriveKey}`,
+              title: cleanTitle,
+              subTitle: `${String(folderObj.name)} · NEET CBT Test`,
+              chapter: 'Complete Syllabus',
+              subject: 'Physics · Chemistry · Biology',
+              difficulty: 'Medium',
+              folderId: String(folderObj.id),
+              folderName: String(folderObj.name),
+              totalQuestions: isPdf ? 0 : 180,
+              maxMarks: isPdf ? 0 : 720,
+              correctMarks: 4,
+              negativeMarks: 1,
+              durationMinutes: isPdf ? 0 : 180,
+              openCount: 0,
+              playCount: 0,
+              completionCount: 0,
+              isPdfOnly: isPdf,
+              ...(isPdf
+                ? {
+                    drivePdfFileId: file.id,
+                    attachmentPdfId: `pdf_drv_${file.id}`,
+                    attachmentPdfName: file.name,
+                  }
+                : {
+                    driveFileId: file.id,
+                    ...(folderObj.drivePdfFileId
+                      ? {
+                          drivePdfFileId: folderObj.drivePdfFileId,
+                          attachmentPdfId: folderObj.attachmentPdfId,
+                          attachmentPdfName: folderObj.attachmentPdfName,
+                        }
+                      : {}),
+                  }),
+              driveFileName: file.name,
+              driveFileSize: Number(file.size || 0),
+              driveSyncedAt: Date.now(),
+              storageSource: 'google-drive',
+              hasPlayablePaper: true,
+              scheduledAt: 0,
+              createdAt: effectiveTs,
+              updatedAt: effectiveTs,
+            });
+          }
+          testsSynced++;
+        }
+      };
+
+      const activeSubIds = new Set(topSubfolders.map((s) => s.id));
+      const scannedResults = await Promise.all(
+        topSubfolders.map(async (sub, i) => {
+          const cleanSubId = sub.id.replace(/[^a-zA-Z0-9_-]/g, '');
+          let folderObj = memoryStore.folders.find(
+            (f) => String(f.driveFolderId || '') === sub.id
+          );
+          if (!folderObj) {
+            folderObj = {
+              id: `folder_drv_${cleanSubId}`,
+              name: sub.name,
+              description: 'NEET & Paramedical Bilingual Test Series',
+              subject: 'NEET Full Syllabus',
+              driveFolderId: sub.id,
+              driveFolderWebUrl: sub.webViewLink,
+              createdAt: Date.now() + i,
+            };
+            memoryStore.folders.push(folderObj);
+          } else {
+            folderObj.name = sub.name;
+            folderObj.driveFolderId = sub.id;
+            folderObj.driveFolderWebUrl = sub.webViewLink;
+            folderObj.updatedAt = Date.now();
+          }
+          foldersSynced++;
+          const files = await collectFilesRecursivePublic(sub.id, 0);
+          return { folderObj, files };
+        })
+      );
+
+      for (const { folderObj, files } of scannedResults) {
+        upsertFolderAndFiles(folderObj, files);
+      }
+
+      if (rootDirectFiles.length > 0) {
+        let targetFolder = memoryStore.folders[0];
+        if (!targetFolder) {
+          targetFolder = {
+            id: `folder_drv_root_${targetRootId}`,
+            name: 'NEET CBT Test Series',
+            description: 'NEET & Paramedical Bilingual Test Series',
+            subject: 'NEET Full Syllabus',
+            driveFolderId: targetRootId,
+            driveFolderWebUrl: `https://drive.google.com/drive/folders/${targetRootId}`,
+            createdAt: Date.now(),
+          };
+          memoryStore.folders.push(targetFolder);
+          foldersSynced++;
+        }
+        upsertFolderAndFiles(targetFolder, rootDirectFiles);
+      }
+
+      if (topSubfolders.length > 0) {
+        memoryStore.folders = memoryStore.folders.filter(
+          (f) =>
+            String(f.driveFolderId || '') === targetRootId ||
+            (f.driveFolderId && activeSubIds.has(String(f.driveFolderId)))
+        );
+      }
+
+      persistTombstonesSync();
+      await markStoreUpdated(true);
+      broadcastStoreUpdate('folder_saved', { source: 'drive_public_sync' });
+      res.json({
+        ok: true,
+        rootFolderId: targetRootId,
+        foldersSynced,
+        testsSynced,
+        version: memoryStore.version,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Public Drive folder sync failed.',
+      });
+    }
   });
 
   // 10,000 MB (10 GB) Storage Engine Telemetry Endpoint
@@ -7141,6 +7653,27 @@ async function startServer() {
     markStoreUpdated(true);
     broadcastStoreUpdate('student_deleted', { id: safeId, studentId: safeId });
     res.json({ ok: true });
+  });
+
+  // Fast sanitized student lookup by email (for instant Google/Gmail login without scanning Firestore)
+  app.get('/api/store/student/lookup', (req, res) => {
+    const email = String(req.query.email || '').trim().toLowerCase();
+    if (!email || email.length > 160) {
+      res.json({ ok: true, student: null });
+      return;
+    }
+    const found = memoryStore.students.find(
+      (s) => String(s?.emailOrRoll || '').trim().toLowerCase() === email
+    );
+    if (!found) {
+      res.json({ ok: true, student: null });
+      return;
+    }
+    const copy = { ...found };
+    delete copy.passwordPlain;
+    delete copy.securityAnswer;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, student: copy });
   });
 
   // Uncapped Admin Student & Attempt Directory endpoint (fast, avoids re-fetching heavy test banners)

@@ -3400,7 +3400,7 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
         </div>
       </div>
 
-      {/* 1-Click Master Google Drive Folder (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-) Import & Auto-Sync Bar */}
+      {/* 1-Click Master Google Drive Folder (1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr) Import & Auto-Sync Bar */}
       {activeSubTab !== 'drive' && (
         <div className="ice-glass-strong rounded-2xl p-3.5 sm:p-4 border-2 border-emerald-300/90 dark:border-emerald-700/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
           <div className="flex items-start sm:items-center gap-3">
@@ -3410,20 +3410,20 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             <div className="text-xs sm:text-sm">
               <div className="font-black text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
                 <span>
-                  Google Drive Master Folder Linked (1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-)
+                  Google Drive Cloud Storage · VS_TEST_NEET_STORAGE
                 </span>
                 <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-extrabold">
                   {tests.length} Tests Live · {folders.length} Folders
                 </span>
               </div>
               <p className="text-slate-600 dark:text-slate-300 text-xs mt-0.5">
-                Import all folders, HTML/PDF tests &amp; syllabus PDFs directly from your Google Drive folder in 1 click. All new tests uploaded here also save into their matching Drive subfolder automatically.
+                Sign in with your Google Drive (<strong className="font-mono">rahulyadav89762@gmail.com</strong>) to sync all subfolders, HTML/PDF tests &amp; syllabus PDFs in 1 click.
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <a
-              href="https://drive.google.com/drive/folders/1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-"
+              href="https://drive.google.com/drive/folders/1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-extrabold shadow-sm transition"
@@ -3441,8 +3441,8 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
             >
               <RefreshCw className="w-3.5 h-3.5" />
               {driveConnected
-                ? 'Import & Activate All Tests + Syllabus from Drive'
-                : 'Connect Drive & Import All Folders, Tests + Syllabus'}
+                ? 'Sync All Folders & Tests from Drive'
+                : 'Connect Google Drive & Sync All'}
             </button>
           </div>
         </div>

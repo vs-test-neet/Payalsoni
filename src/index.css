@@ -395,121 +395,57 @@
 }
 
 /* =========================================================================
-   VS TESTS — 0ms MICRO-MILLISECOND PURE KINETIC OPENING ANIMATION (NO LOGO)
-   & UNIVERSAL CLICK / TAP ANIMATION ENGINE (FOLDER, TEST, BATTLE, OTHER)
+   VS TESTS — 0ms KINETIC SPECTRUM WAVE OPENING ANIMATION (ZERO LOGO, ZERO LAG)
    ========================================================================= */
-@keyframes vsPureQuantumSpinCw {
-  0% {
-    transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(0deg) scale(0.82);
+@keyframes vsWaveBar {
+  0%, 100% {
+    transform: scaleY(0.28) translateZ(0);
+    opacity: 0.52;
   }
   50% {
-    transform: perspective(900px) rotateX(44deg) rotateY(22deg) rotateZ(180deg) scale(1.08);
-  }
-  100% {
-    transform: perspective(900px) rotateX(52deg) rotateY(-18deg) rotateZ(360deg) scale(0.82);
+    transform: scaleY(1) translateZ(0);
+    opacity: 1;
   }
 }
 
-@keyframes vsPureQuantumSpinCcw {
+@keyframes vsWaveTrack {
   0% {
-    transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(360deg) scale(1.06);
+    transform: scaleX(0.08) translateZ(0);
+    opacity: 0.4;
   }
   50% {
-    transform: perspective(900px) rotateX(-38deg) rotateY(-25deg) rotateZ(180deg) scale(0.84);
+    transform: scaleX(1) translateZ(0);
+    opacity: 1;
   }
   100% {
-    transform: perspective(900px) rotateX(-48deg) rotateY(25deg) rotateZ(0deg) scale(1.06);
+    transform: scaleX(0.08) translateZ(0);
+    opacity: 0.4;
   }
 }
 
-@keyframes vsPureGyroSpin {
-  0% {
-    transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(0deg) scale(0.92);
-  }
-  50% {
-    transform: perspective(900px) rotateY(-58deg) rotateX(-18deg) rotateZ(180deg) scale(1.1);
-  }
-  100% {
-    transform: perspective(900px) rotateY(58deg) rotateX(18deg) rotateZ(360deg) scale(0.92);
-  }
-}
-
-@keyframes vsPureShockwavePulse {
-  0% {
-    transform: scale(0.25);
-    opacity: 0.95;
-  }
-  100% {
-    transform: scale(2.15);
-    opacity: 0;
-  }
-}
-
-@keyframes vsPureCoreMorph {
-  0% {
-    transform: scale(0.6) rotate(0deg);
-    border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%;
-  }
-  50% {
-    transform: scale(1.18) rotate(180deg);
-    border-radius: 62% 38% 37% 63% / 56% 59% 41% 44%;
-  }
-  100% {
-    transform: scale(0.6) rotate(360deg);
-    border-radius: 38% 62% 63% 37% / 41% 44% 56% 59%;
-  }
-}
-
-@keyframes vsPureHexDash {
-  0% {
-    stroke-dashoffset: 720;
-    transform: rotate(0deg) scale(0.75);
-  }
-  50% {
-    stroke-dashoffset: 0;
-    transform: rotate(180deg) scale(1.08);
-  }
-  100% {
-    stroke-dashoffset: -720;
-    transform: rotate(360deg) scale(0.75);
-  }
-}
-
-.vs-pure-ring-1 {
-  animation: vsPureQuantumSpinCw 0.88s linear infinite;
-  will-change: transform;
-}
-
-.vs-pure-ring-2 {
-  animation: vsPureQuantumSpinCcw 0.96s linear infinite;
-  will-change: transform;
-}
-
-.vs-pure-ring-3 {
-  animation: vsPureGyroSpin 0.82s linear infinite;
-  will-change: transform;
-}
-
-.vs-pure-shockwave-1 {
-  animation: vsPureShockwavePulse 0.72s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+.vs-wave-bar-1 {
+  animation: vsWaveBar 0.68s cubic-bezier(0.4, 0, 0.2, 1) 0s infinite;
   will-change: transform, opacity;
 }
-
-.vs-pure-shockwave-2 {
-  animation: vsPureShockwavePulse 0.72s cubic-bezier(0.16, 1, 0.3, 1) -0.36s infinite;
+.vs-wave-bar-2 {
+  animation: vsWaveBar 0.68s cubic-bezier(0.4, 0, 0.2, 1) 0.09s infinite;
   will-change: transform, opacity;
 }
-
-.vs-pure-plasma-core {
-  animation: vsPureCoreMorph 0.9s ease-in-out infinite;
-  will-change: transform, border-radius;
+.vs-wave-bar-3 {
+  animation: vsWaveBar 0.68s cubic-bezier(0.4, 0, 0.2, 1) 0.18s infinite;
+  will-change: transform, opacity;
 }
-
-.vs-pure-hex-orbit {
-  stroke-dasharray: 360;
-  animation: vsPureHexDash 1.1s linear infinite;
-  transform-origin: center;
-  will-change: transform, stroke-dashoffset;
+.vs-wave-bar-4 {
+  animation: vsWaveBar 0.68s cubic-bezier(0.4, 0, 0.2, 1) 0.27s infinite;
+  will-change: transform, opacity;
+}
+.vs-wave-bar-5 {
+  animation: vsWaveBar 0.68s cubic-bezier(0.4, 0, 0.2, 1) 0.36s infinite;
+  will-change: transform, opacity;
+}
+.vs-wave-track {
+  animation: vsWaveTrack 0.72s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
 }
 
 @keyframes vsFadeUp {
@@ -551,13 +487,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vs-pure-ring-1,
-  .vs-pure-ring-2,
-  .vs-pure-ring-3,
-  .vs-pure-shockwave-1,
-  .vs-pure-shockwave-2,
-  .vs-pure-plasma-core,
-  .vs-pure-hex-orbit,
+  .vs-wave-bar-1,
+  .vs-wave-bar-2,
+  .vs-wave-bar-3,
+  .vs-wave-bar-4,
+  .vs-wave-bar-5,
+  .vs-wave-track,
   .vs-fade-up {
     animation: none !important;
   }

@@ -24,7 +24,9 @@ import { User } from '@firebase/auth';
 import { CbtQuestion, CbtTestMeta, TestFolder } from '../types';
 import {
   clearLocalDriveDeletionTombstones,
+  DEFAULT_VS_DRIVE_FOLDER_NAME,
   DEFAULT_VS_DRIVE_ROOT_FOLDER_ID,
+  DEFAULT_VS_DRIVE_STORAGE_EMAIL,
   deleteDriveFile,
   downloadDriveFileBlob,
   DriveAboutInfo,
@@ -229,6 +231,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
   } | null>(null);
   const [isCreatingFolders, setIsCreatingFolders] = useState(false);
   const [isSyncingDriveFolders, setIsSyncingDriveFolders] = useState(false);
+  const [isPublicSyncing, setIsPublicSyncing] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState<string>('');
   const [lastAutoSyncAt, setLastAutoSyncAt] = useState<number>(0);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(true);
@@ -237,6 +240,56 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
   );
   const isSyncingFoldersRef = useRef(false);
   const syncedDriveFileIdsRef = useRef<Set<string>>(new Set());
+
+  const handlePublicFolderSync = async () => {
+    if (isPublicSyncing || isSyncingDriveFolders) return;
+    const cleanRootId = extractDriveFolderIdFromInput(
+      rootDriveFolderInput || DEFAULT_VS_DRIVE_ROOT_FOLDER_ID
+    );
+    setConfiguredRootDriveFolderId(cleanRootId);
+    setRootDriveFolderInput(cleanRootId);
+    setIsPublicSyncing(true);
+    setDriveError(null);
+    setSyncStatusText(`Scanning public Drive folder (${cleanRootId}) without Google login...`);
+    try {
+      const res = await fetch('/api/store/drive-sync-public', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rootFolderId: cleanRootId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        syncedFolders?: number;
+        syncedTests?: number;
+        syncedSyllabus?: number;
+        driveUrl?: string;
+      };
+      if (!res.ok || !data.ok) {
+        const errMsg =
+          data.error ||
+          'Folder private hai. Google Drive Sign-In button se connect karein ya Drive folder par Share -> Anyone with the link (Viewer) karein.';
+        setDriveError({ message: errMsg });
+        showToast(errMsg, 'error');
+        setSyncStatusText('');
+        return;
+      }
+      setLastAutoSyncAt(Date.now());
+      await Promise.all([loadStorageBreakdown(), Promise.resolve(onRefreshPortal?.())]);
+      const summary = `Synced ${data.syncedFolders ?? 0} folders & ${data.syncedTests ?? 0} tests from Google Drive!`;
+      setSyncStatusText(summary);
+      showToast(summary, 'success');
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Could not sync public Google Drive folder.';
+      setDriveError({ message: msg });
+      showToast(msg, 'error');
+      setSyncStatusText('');
+    } finally {
+      setIsPublicSyncing(false);
+    }
+  };
 
   useEffect(() => {
     for (const t of tests) {
@@ -615,6 +668,9 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
 
       try {
         const verifiedRootId = await ensureVsTestStorageFolder(cleanRootId);
+        if (verifiedRootId && verifiedRootId !== cleanRootId) {
+          setRootDriveFolderInput(verifiedRootId);
+        }
         const isFullSync =
           forceFullSync !== undefined
             ? forceFullSync
@@ -684,7 +740,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
         const rawSubfolders = await listSubfoldersInDriveFolder(verifiedRootId);
         const allDriveSubfoldersMap = new Map<string, DriveSubfolderEntry>();
         for (const sub of rawSubfolders) {
-          if (sub.name === VS_DRIVE_FOLDER_NAME || sub.name === 'VS_Test_Storage') {
+          const subNorm = sub.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+          if (
+            sub.name === VS_DRIVE_FOLDER_NAME ||
+            sub.name === 'VS_Test_Storage' ||
+            subNorm === 'vstest'
+          ) {
             const nestedSubs = await listSubfoldersInDriveFolder(sub.id).catch(() => []);
             for (const ns of nestedSubs) {
               if (!allDriveSubfoldersMap.has(ns.id)) allDriveSubfoldersMap.set(ns.id, ns);
@@ -1174,12 +1235,22 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
       setDriveUser(result.user);
       setNeedsAuth(false);
       onToggleAutoUploadToDrive(true);
+      const resolvedFolderId = await ensureVsTestStorageFolder();
+      if (resolvedFolderId) {
+        setRootDriveFolderInput(resolvedFolderId);
+      }
       await refreshDriveWorkspace();
       showToast(
-        `Google Drive connected (${result.user.email || result.user.displayName})!`,
+        `Google Drive connected (${result.user.email || result.user.displayName}) · Syncing "${DEFAULT_VS_DRIVE_FOLDER_NAME}" folder...`,
         'success'
       );
-      if (autoSyncAfterSignIn || tests.length === 0 || folders.length === 0) {
+      if (
+        autoSyncAfterSignIn ||
+        tests.length === 0 ||
+        folders.length === 0 ||
+        String(result.user.email || '').trim().toLowerCase() ===
+          DEFAULT_VS_DRIVE_STORAGE_EMAIL.toLowerCase()
+      ) {
         await executeSyncDriveFolders(folders, false, true);
       }
     } catch (err) {
@@ -1503,54 +1574,81 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
                 )}
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-0.5">
-                Store large HTML &amp; PDF test papers directly in your Google Drive ({VS_DRIVE_FOLDER_NAME}) so app storage never fills up.
+                Linked Storage Gmail:{' '}
+                <span className="font-mono font-extrabold text-sky-700 dark:text-sky-300">
+                  {DEFAULT_VS_DRIVE_STORAGE_EMAIL}
+                </span>{' '}
+                · Folder:{' '}
+                <span className="font-mono font-extrabold text-emerald-700 dark:text-emerald-300">
+                  {VS_DRIVE_FOLDER_NAME}
+                </span>{' '}
+                (All subfolders &amp; tests sync automatically).
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             {needsAuth ? (
-              <button
-                type="button"
-                disabled={isLoggingIn}
-                onClick={() => void handleGoogleDriveSignIn()}
-                className="inline-flex items-center gap-3 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 shadow-sm font-semibold text-sm transition cursor-pointer disabled:opacity-60"
-              >
-                {isLoggingIn ? (
-                  <Loader2 className="w-5 h-5 animate-spin text-sky-600" />
-                ) : (
-                  <svg
-                    version="1.1"
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 48 48"
-                    className="w-5 h-5 block shrink-0"
-                  >
-                    <path
-                      fill="#EA4335"
-                      d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                    />
-                    <path
-                      fill="#4285F4"
-                      d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                    />
-                  </svg>
-                )}
-                <span>{isLoggingIn ? 'Connecting Google Drive...' : 'Sign in with Google'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={isPublicSyncing}
+                  onClick={() => void handlePublicFolderSync()}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-white shadow-sm font-extrabold text-xs sm:text-sm transition cursor-pointer disabled:opacity-60"
+                >
+                  {isPublicSyncing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <DownloadCloud className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isPublicSyncing ? 'Syncing Drive...' : 'Sync Drive (Without Login)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={() => void handleGoogleDriveSignIn(true)}
+                  className="inline-flex items-center gap-3 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 shadow-sm font-semibold text-sm transition cursor-pointer disabled:opacity-60"
+                >
+                  {isLoggingIn ? (
+                    <Loader2 className="w-5 h-5 animate-spin text-sky-600" />
+                  ) : (
+                    <svg
+                      version="1.1"
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 48 48"
+                      className="w-5 h-5 block shrink-0"
+                    >
+                      <path
+                        fill="#EA4335"
+                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                      />
+                      <path
+                        fill="#4285F4"
+                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                      />
+                    </svg>
+                  )}
+                  <span>
+                    {isLoggingIn ? 'Connecting Google Drive...' : 'Sign in with Google Drive'}
+                  </span>
+                </button>
+              </>
             ) : (
               <>
                 <button
                   type="button"
                   disabled={isLoadingFiles || isSyncingDriveFolders}
-                  onClick={() => void executeSyncDriveFolders(folders, false)}
+                  onClick={() => void executeSyncDriveFolders(folders, false, true)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-sm transition cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw
@@ -1572,6 +1670,33 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
             )}
           </div>
         </div>
+
+        {/* Notice if connected Gmail differs from configured storage Gmail (vstest9762@gmail.com) */}
+        {!needsAuth &&
+          (aboutInfo?.user.emailAddress || driveUser?.email) &&
+          String(aboutInfo?.user.emailAddress || driveUser?.email || '')
+            .trim()
+            .toLowerCase() !== DEFAULT_VS_DRIVE_STORAGE_EMAIL.toLowerCase() && (
+            <div className="mt-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  Connected as{' '}
+                  <strong>{aboutInfo?.user.emailAddress || driveUser?.email}</strong>. Switch to{' '}
+                  <strong className="font-mono">{DEFAULT_VS_DRIVE_STORAGE_EMAIL}</strong> to load
+                  all folders &amp; tests from its <strong>{DEFAULT_VS_DRIVE_FOLDER_NAME}</strong>{' '}
+                  folder.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleGoogleDriveSignIn(true)}
+                className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shrink-0 cursor-pointer transition"
+              >
+                Switch to {DEFAULT_VS_DRIVE_STORAGE_EMAIL}
+              </button>
+            </div>
+          )}
 
         {/* Actionable Drive Permission / API Status Banner */}
         {driveError && (
@@ -1596,6 +1721,15 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
               )}
               <button
                 type="button"
+                disabled={isPublicSyncing}
+                onClick={() => void handlePublicFolderSync()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold transition cursor-pointer disabled:opacity-60"
+              >
+                <DownloadCloud className="w-3.5 h-3.5" />
+                {isPublicSyncing ? 'Syncing...' : 'Sync vstest (Without Login)'}
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   driveError.needsConsent
                     ? void handleGoogleDriveSignIn()
@@ -1606,6 +1740,57 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
                 <RefreshCw className="w-3.5 h-3.5" />
                 {driveError.needsConsent ? 'Reconnect & Tick Drive Permission' : 'Retry Connection'}
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Error 403: access_denied Instant Fix Guide */}
+        {(needsAuth || Boolean(driveError)) && (
+          <div className="mt-4 rounded-2xl bg-sky-50/90 dark:bg-slate-900/80 border border-sky-300/90 dark:border-sky-700/70 p-4 space-y-2.5">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+              <div className="text-xs sm:text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
+                <strong className="text-slate-950 dark:text-white">
+                  Google &ldquo;Error 403: access_denied&rdquo; आ रहा है? (2 आसान तरीके):
+                </strong>
+                <div className="mt-1 space-y-1 text-xs">
+                  <div>
+                    <strong>Option 1 (बिना Login के तुरंत Sync):</strong> अपने{' '}
+                    <span className="font-mono font-bold">vstest</span> Drive folder पर{' '}
+                    <strong>Share → Anyone with the link (Viewer)</strong> सेट करें और ऊपर{' '}
+                    <strong>Sync vstest (Without Login)</strong> दबाएं।
+                  </div>
+                  <div>
+                    <strong>Option 2 (Google Login हमेशा के लिए Fix):</strong> Google Cloud Console
+                    में <strong>Audience</strong> खोलकर <strong>Test users</strong> में{' '}
+                    <span className="font-mono font-bold">{DEFAULT_VS_DRIVE_STORAGE_EMAIL}</span>{' '}
+                    add करें और <strong>Publish App</strong> पर क्लिक करें (इससे Drive + सभी Students का
+                    Google Login तुरंत चलने लगेगा)।
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pl-7">
+              <a
+                href="https://console.cloud.google.com/auth/audience?project=formal-electron-p5v9p"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold transition shadow-sm"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Fix Error 403 (Publish App / Add Test User)
+              </a>
+              <a
+                href={`https://drive.google.com/drive/folders/${encodeURIComponent(
+                  extractDriveFolderIdFromInput(rootDriveFolderInput)
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-600 text-xs font-extrabold transition"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
+                Set vstest Share → Anyone with link
+              </a>
             </div>
           </div>
         )}
@@ -1749,7 +1934,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
               Linked Google Drive Master Folder (All Folders, Tests &amp; Syllabus)
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
-              Connected to your Google Drive folder (<span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">{extractDriveFolderIdFromInput(rootDriveFolderInput)}</span>). Clicking <span className="font-bold">Import &amp; Activate All Tests + Syllabus</span> below automatically matches all subfolders, attaches each folder&apos;s Syllabus PDF, and publishes every test LIVE. All future test updates &amp; uploads are stored in these same Drive subfolders.
+              Connected to <span className="font-mono font-bold text-sky-700 dark:text-sky-300">{DEFAULT_VS_DRIVE_STORAGE_EMAIL}</span> → folder <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">{DEFAULT_VS_DRIVE_FOLDER_NAME}</span> (<span className="font-mono">{extractDriveFolderIdFromInput(rootDriveFolderInput)}</span>). Clicking below signs in with <strong>{DEFAULT_VS_DRIVE_STORAGE_EMAIL}</strong>, finds every subfolder &amp; test inside <strong>{DEFAULT_VS_DRIVE_FOLDER_NAME}</strong>, attaches Syllabus PDFs, and publishes all tests LIVE.
             </p>
           </div>
 
@@ -1763,25 +1948,42 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-extrabold shadow-sm transition"
             >
               <ExternalLink className="w-3.5 h-3.5 text-sky-600" />
-              Open Root Drive Folder
+              Open Master Drive Folder
             </a>
 
             {needsAuth ? (
-              <button
-                type="button"
-                disabled={isLoggingIn}
-                onClick={() => void handleGoogleDriveSignIn(true)}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 disabled:opacity-50 text-white text-xs sm:text-sm font-black shadow-md transition cursor-pointer"
-              >
-                {isLoggingIn ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <DownloadCloud className="w-4 h-4" />
-                )}
-                {isLoggingIn
-                  ? 'Connecting & Importing...'
-                  : 'Connect Google Drive & Import All Folders, Tests + Syllabus'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={isPublicSyncing}
+                  onClick={() => void handlePublicFolderSync()}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 disabled:opacity-50 text-white text-xs sm:text-sm font-black shadow-md transition cursor-pointer"
+                >
+                  {isPublicSyncing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <DownloadCloud className="w-4 h-4" />
+                  )}
+                  {isPublicSyncing
+                    ? 'Syncing Drive Folder...'
+                    : 'Sync Drive (Without Login)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={() => void handleGoogleDriveSignIn(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-600 text-xs sm:text-sm font-black shadow-sm transition cursor-pointer"
+                >
+                  {isLoggingIn ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-600" />
+                  ) : (
+                    <Cloud className="w-4 h-4 text-sky-600" />
+                  )}
+                  {isLoggingIn
+                    ? 'Connecting Google Drive...'
+                    : 'Sign in & Sync Drive Folder'}
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -1809,7 +2011,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
             type="text"
             value={rootDriveFolderInput}
             onChange={(e) => setRootDriveFolderInput(e.target.value)}
-            placeholder="https://drive.google.com/drive/folders/1o-fFHj9Nmiy7CI1aMiENsmbcWmRJM_P-"
+            placeholder="https://drive.google.com/drive/folders/1u1Gogmgmjg0CmIBcGdgHBaNIooterXUr"
             className="flex-1 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100"
           />
           <button
