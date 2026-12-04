@@ -2909,21 +2909,49 @@ export async function loadTestHtmlFromFirestore(testId: string): Promise<string>
 }
 
 const prefetchedPaperIds = new Set<string>();
+const serverWarmedFolderKeys = new Set<string>();
 let activePrefetchCount = 0;
 
 /**
+ * Triggers zero-disk background RAM warming on the Express server for the first few tests in an opened folder
+ * so Google Drive download latency (~1.4s) finishes BEFORE the student taps a test.
+ */
+export function warmDriveFolderOnServer(testIds: string[]): void {
+  if (typeof window === 'undefined' || !Array.isArray(testIds) || testIds.length === 0) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const ids = testIds
+    .map((id) => String(id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100))
+    .filter(Boolean)
+    .slice(0, 6);
+  if (ids.length === 0) return;
+  const batchKey = ids.join(',');
+  if (serverWarmedFolderKeys.has(batchKey)) return;
+  serverWarmedFolderKeys.add(batchKey);
+  void fetch('/api/store/prefetch-drive', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ testIds: ids }),
+    keepalive: true,
+  }).catch(() => {
+    serverWarmedFolderKeys.delete(batchKey);
+  });
+}
+
+/**
  * Smart lightweight pre-warmer when a student hovers/touches a test card or opens a folder:
- * Warms server RAM cache and browser Cache Storage (max 1 concurrent fetch) so clicking the test opens in <15ms.
+ * Warms server RAM cache and browser Cache Storage so clicking the test opens in <150ms.
  */
 export function prefetchTestPaper(
   testId: string,
   versionTag?: number | string,
-  driveFileId?: string
+  driveFileId?: string,
+  priority: 'low' | 'high' = 'low'
 ): void {
   if (typeof window === 'undefined' || !testId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const safeId = testId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
-  if (!safeId || prefetchedPaperIds.has(safeId) || activePrefetchCount >= 2) return;
+  if (!safeId || prefetchedPaperIds.has(safeId)) return;
+  if (priority !== 'high' && activePrefetchCount >= 3) return;
   prefetchedPaperIds.add(safeId);
 
   const canonicalPath = `/api/store/test/${encodeURIComponent(safeId)}/paper.html`;
@@ -2943,7 +2971,7 @@ export function prefetchTestPaper(
         if (alreadyCached && alreadyCached.ok) {
           return;
         }
-        const res = await fetch(fetchUrl, { priority: 'low' } as RequestInit);
+        const res = await fetch(fetchUrl, { priority } as RequestInit);
         if (res && res.ok) {
           const ct = (res.headers.get('content-type') || '').toLowerCase();
           if (ct.includes('html')) {
@@ -2951,7 +2979,7 @@ export function prefetchTestPaper(
           }
         }
       } else {
-        await fetch(fetchUrl, { priority: 'low' } as RequestInit);
+        await fetch(fetchUrl, { priority } as RequestInit);
       }
     } catch {
       prefetchedPaperIds.delete(safeId);

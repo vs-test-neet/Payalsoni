@@ -80,6 +80,7 @@ import {
   findStudentByEmailInFirestore,
   isFirestoreQuotaCurrentlyExhausted,
   prefetchTestPaper,
+  warmDriveFolderOnServer,
   reorderFoldersInStore,
   fetchDomainRedirectConfig,
 } from './firebase';
@@ -4500,6 +4501,35 @@ function AppContent() {
       });
   }, [tests, folders, selectedFolderFilter, subjectFilter, searchQuery, getDescendantFolderIds]);
 
+  // Pre-warm top visible Drive tests in server RAM (zero disk) + browser cache whenever entering any folder or nested subfolder
+  const visibleWarmBatchKey = useMemo(() => {
+    if (homeViewStep !== 'folder_tests' && !searchQuery.trim()) return '';
+    return filteredTests
+      .filter((t) => t && !t.isPdfOnly && t.driveFileId)
+      .slice(0, 6)
+      .map((t) => t.id)
+      .join(',');
+  }, [homeViewStep, searchQuery, filteredTests]);
+
+  useEffect(() => {
+    if (!visibleWarmBatchKey) return;
+    const ids = visibleWarmBatchKey.split(',').filter(Boolean);
+    if (ids.length === 0) return;
+    warmDriveFolderOnServer(ids);
+    const idSet = new Set(ids.slice(0, 3));
+    const topTests = filteredTests.filter((t) => idSet.has(t.id)).slice(0, 3);
+    const timers: number[] = [];
+    topTests.forEach((ft, idx) => {
+      const tm = window.setTimeout(() => {
+        prefetchTestPaper(ft.id, ft.updatedAt || ft.createdAt, ft.driveFileId, 'low');
+      }, 180 + idx * 160);
+      timers.push(tm);
+    });
+    return () => {
+      timers.forEach((tm) => window.clearTimeout(tm));
+    };
+  }, [visibleWarmBatchKey]);
+
   // Map latest attempt by testId for quick "Analyze Completed Test" lookup on Homepage cards
   const latestAttemptByTestId = useMemo(() => {
     const map: Record<string, TestAttempt> = {};
@@ -6982,7 +7012,8 @@ function AppContent() {
                               prefetchTestPaper(
                                 test.id,
                                 test.updatedAt || test.createdAt,
-                                test.driveFileId
+                                test.driveFileId,
+                                'high'
                               );
                             }
                           }}
@@ -6991,7 +7022,8 @@ function AppContent() {
                               prefetchTestPaper(
                                 test.id,
                                 test.updatedAt || test.createdAt,
-                                test.driveFileId
+                                test.driveFileId,
+                                'high'
                               );
                             }
                           }}

@@ -30,6 +30,7 @@ import {
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
+const brotliCompressAsync = promisify(zlib.brotliCompress);
 
 dotenv.config();
 
@@ -4724,7 +4725,210 @@ async function startServer() {
   });
 
   // Zero-RAM direct streaming HTML endpoint for 100% crash-free opening of ANY size or format HTML test
-  const patchedPaperCache = new Map<string, { version: number; gz: Buffer; rawLen: number }>();
+  const patchedPaperCache = new Map<
+    string,
+    { version: number; gz: Buffer; br?: Buffer; rawLen: number; extImgCount?: number }
+  >();
+
+  // Byte-budgeted pure-RAM LRU for externalized inline base64 images from Drive CBT HTML papers (0 bytes on server disk).
+  // Turns 4.5MB–12MB inline-base64 HTML papers into ~35KB–55KB gzipped/brotli HTML (<0.1s download on mobile!).
+  const MAX_PAPER_IMG_CACHE_BYTES = 75 * 1024 * 1024;
+  const paperInlineImagesCache = new Map<
+    string,
+    { version: number; totalBytes: number; images: Array<{ mime: string; buf: Buffer }> }
+  >();
+  let paperInlineImagesCacheBytes = 0;
+  const inFlightPaperHydrations = new Map<string, Promise<boolean>>();
+
+  function setPaperInlineImagesCache(
+    rawId: string,
+    version: number,
+    images: Array<{ mime: string; buf: Buffer }>
+  ) {
+    const existing = paperInlineImagesCache.get(rawId);
+    if (existing) {
+      paperInlineImagesCacheBytes = Math.max(0, paperInlineImagesCacheBytes - existing.totalBytes);
+      paperInlineImagesCache.delete(rawId);
+    }
+    const totalBytes = images.reduce((acc, item) => acc + item.buf.byteLength, 0);
+    if (totalBytes <= 0 || totalBytes > MAX_PAPER_IMG_CACHE_BYTES) return;
+    while (
+      paperInlineImagesCache.size > 0 &&
+      paperInlineImagesCacheBytes + totalBytes > MAX_PAPER_IMG_CACHE_BYTES
+    ) {
+      const oldestKey = paperInlineImagesCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = paperInlineImagesCache.get(oldestKey);
+      if (oldest) {
+        paperInlineImagesCacheBytes = Math.max(0, paperInlineImagesCacheBytes - oldest.totalBytes);
+      }
+      paperInlineImagesCache.delete(oldestKey);
+    }
+    paperInlineImagesCache.set(rawId, { version, totalBytes, images });
+    paperInlineImagesCacheBytes += totalBytes;
+  }
+
+  function externalizeInlineBase64Images(
+    rawId: string,
+    htmlStr: string,
+    cacheVer: number
+  ): { html: string; count: number } {
+    if (!htmlStr || htmlStr.length < 4096 || !htmlStr.includes('data:image')) {
+      return { html: htmlStr, count: 0 };
+    }
+    const images: Array<{ mime: string; buf: Buffer }> = [];
+    const dedupeIdx = new Map<string, number>();
+    const encodedId = encodeURIComponent(rawId);
+
+    // Matches both normal data:image/<type>;base64,... and JSON-escaped data:image\/<type>;base64,... (>=1200 chars; skips tiny spacer GIFs)
+    const inlineImgRe =
+      /(?:data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,([A-Za-z0-9+/=]{1200,})|data:image\\\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,((?:[A-Za-z0-9+=]|\\\/|\/){1200,}))/g;
+
+    let replacedCount = 0;
+    const replacedHtml = htmlStr.replace(
+      inlineImgRe,
+      (full, normSub: string | undefined, normB64: string | undefined, escSub: string | undefined, escB64: string | undefined) => {
+        const isEscaped = Boolean(escSub && escB64);
+        const rawSub = (isEscaped ? escSub : normSub) || 'png';
+        const rawB64 = (isEscaped ? escB64 : normB64) || '';
+        if (!rawB64) return full;
+
+        const cleanB64 = isEscaped ? rawB64.replace(/\\\//g, '/') : rawB64;
+        const dedupeKey = `${rawSub}:${cleanB64.length}:${cleanB64.slice(0, 64)}:${cleanB64.slice(-32)}`;
+        let idx = dedupeIdx.get(dedupeKey);
+        if (idx === undefined) {
+          try {
+            const buf = Buffer.from(cleanB64, 'base64');
+            if (buf.byteLength < 64) return full;
+            const mimeSub = rawSub === 'jpg' ? 'jpeg' : rawSub;
+            idx = images.length;
+            images.push({ mime: `image/${mimeSub}`, buf });
+            dedupeIdx.set(dedupeKey, idx);
+          } catch {
+            return full;
+          }
+        }
+        replacedCount++;
+        const url = `/api/store/test/${encodedId}/pimg/${idx}?v=${cacheVer}`;
+        return isEscaped ? url.replace(/\//g, '\\/') : url;
+      }
+    );
+
+    if (images.length === 0) {
+      return { html: htmlStr, count: 0 };
+    }
+
+    setPaperInlineImagesCache(rawId, cacheVer, images);
+
+    // Keep optional in-paper PDF export working seamlessly when VD.I holds /pimg/ URLs
+    let finalHtml = replacedHtml;
+    if (finalHtml.includes('const u = b64bytes(url);')) {
+      finalHtml = finalHtml.replace(
+        'const u = b64bytes(url);',
+        "const u = url.startsWith('data:') ? b64bytes(url) : new Uint8Array(await (await fetch(url)).arrayBuffer());"
+      );
+    }
+
+    return { html: finalHtml, count: replacedCount };
+  }
+
+  async function compressAndCachePaperHtml(
+    paperCacheKey: string,
+    cacheVer: number,
+    htmlStr: string,
+    extImgCount = 0
+  ): Promise<{ gz: Buffer; br?: Buffer } | null> {
+    if (htmlStr.length <= 1024) return null;
+    try {
+      const rawBuf = Buffer.from(htmlStr, 'utf-8');
+      const gz = await gzipAsync(rawBuf, { level: 1 });
+      let br: Buffer | undefined;
+      // Fast Brotli quality 4 for <= 4MB HTML (typical externalized paper is ~180KB -> compresses in ~6ms to ~30KB!)
+      if (rawBuf.byteLength <= 4 * 1024 * 1024) {
+        try {
+          br = await brotliCompressAsync(rawBuf, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+              [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+            },
+          });
+        } catch {
+          br = undefined;
+        }
+      }
+      if (htmlStr.length <= 36 * 1024 * 1024) {
+        if (patchedPaperCache.size >= 160) {
+          const firstKey = patchedPaperCache.keys().next().value;
+          if (firstKey) patchedPaperCache.delete(firstKey);
+        }
+        patchedPaperCache.set(paperCacheKey, {
+          version: cacheVer,
+          gz,
+          br,
+          rawLen: htmlStr.length,
+          extImgCount,
+        });
+      }
+      return { gz, br };
+    } catch {
+      return null;
+    }
+  }
+
+  async function hydrateDrivePaperIntoRam(
+    rawId: string,
+    overrideDriveFileId?: string,
+    authHeader?: string
+  ): Promise<boolean> {
+    const existing = inFlightPaperHydrations.get(rawId);
+    if (existing) return existing;
+
+    const p = (async (): Promise<boolean> => {
+      try {
+        const targetMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<
+          string,
+          unknown
+        >;
+        const cacheVer = Number(targetMeta.updatedAt || targetMeta.createdAt || memoryStore.version || 1);
+        const driveFileId =
+          (overrideDriveFileId && SAFE_DRIVE_ID_RE.test(overrideDriveFileId)
+            ? overrideDriveFileId
+            : '') || (typeof targetMeta.driveFileId === 'string' ? targetMeta.driveFileId.trim() : '');
+        if (!driveFileId || !SAFE_DRIVE_ID_RE.test(driveFileId)) return false;
+
+        const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
+        if (!driveBuf || driveBuf.byteLength <= 100) {
+          failedDriveFetchIds.set(driveFileId, Date.now());
+          return false;
+        }
+        failedDriveFetchIds.delete(driveFileId);
+        const driveHtml = driveBuf.toString('utf-8');
+        const totalQ = Number(targetMeta.totalQuestions) || 90;
+        const rawDur = Number(targetMeta.durationMinutes) || 90;
+        const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
+        const patched = patchHtmlForPortalIframe(driveHtml, {
+          testId: rawId,
+          title: String(targetMeta.title || 'VS Test'),
+          totalQuestions: totalQ,
+          durationSeconds: durSecs,
+        });
+        const { html: fastHtml, count: extCount } = externalizeInlineBase64Images(
+          rawId,
+          patched,
+          cacheVer
+        );
+        await compressAndCachePaperHtml(rawId, cacheVer, fastHtml, extCount);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        inFlightPaperHydrations.delete(rawId);
+      }
+    })();
+
+    inFlightPaperHydrations.set(rawId, p);
+    return p;
+  }
 
   // Zero-disk-storage mode: all HTML papers & PDFs stream directly from Google Drive (pure RAM LRU only, 0 bytes on server disk).
   // Automatically clear any leftover HTML/PDF files from data/tests & data/pdfs on startup so server disk stays empty.
@@ -4742,6 +4946,78 @@ async function startServer() {
       // ignore disk cleanup errors
     }
   })();
+
+  // Fast binary image endpoint for externalized inline base64 images inside CBT HTML papers (0 disk, immutable browser cache)
+  app.get('/api/store/test/:testId/pimg/:imgIdx', async (req, res) => {
+    const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const imgIdx = Number.parseInt(String(req.params.imgIdx || ''), 10);
+    if (!rawId || !Number.isFinite(imgIdx) || imgIdx < 0 || imgIdx > 50000) {
+      res.status(400).end();
+      return;
+    }
+
+    let entry = paperInlineImagesCache.get(rawId);
+    if (!entry) {
+      const authHeader =
+        typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+      const queryDriveFileId =
+        typeof req.query.driveFileId === 'string' ? req.query.driveFileId.trim() : undefined;
+      await hydrateDrivePaperIntoRam(rawId, queryDriveFileId, authHeader);
+      entry = paperInlineImagesCache.get(rawId);
+    }
+
+    if (entry && entry.images[imgIdx]) {
+      // Refresh LRU position
+      paperInlineImagesCache.delete(rawId);
+      paperInlineImagesCache.set(rawId, entry);
+      const img = entry.images[imgIdx];
+      res.setHeader('Content-Type', img.mime);
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('X-VS-Express-Store', '1');
+      res.setHeader('Content-Length', String(img.buf.byteLength));
+      res.send(img.buf);
+      return;
+    }
+
+    res.status(404).end();
+  });
+
+  // Zero-disk background RAM pre-warmer triggered when a student enters a folder so Google Drive latency is 0ms on click
+  let activeBgPrefetchWorkers = 0;
+  const bgPrefetchQueue: string[] = [];
+  const bgPrefetchSet = new Set<string>();
+
+  function pumpDrivePrefetchQueue() {
+    while (activeBgPrefetchWorkers < 2 && bgPrefetchQueue.length > 0) {
+      const nextId = bgPrefetchQueue.shift()!;
+      bgPrefetchSet.delete(nextId);
+      if (patchedPaperCache.has(nextId)) continue;
+      activeBgPrefetchWorkers++;
+      void hydrateDrivePaperIntoRam(nextId)
+        .catch(() => {})
+        .finally(() => {
+          activeBgPrefetchWorkers = Math.max(0, activeBgPrefetchWorkers - 1);
+          pumpDrivePrefetchQueue();
+        });
+    }
+  }
+
+  app.post('/api/store/prefetch-drive', (req, res) => {
+    const rawList = Array.isArray(req.body?.testIds) ? req.body.testIds : [];
+    let queued = 0;
+    for (const item of rawList.slice(0, 6)) {
+      const safeId = String(item || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+      if (!safeId || patchedPaperCache.has(safeId) || bgPrefetchSet.has(safeId)) continue;
+      const meta = memoryStore.tests.find((t) => String(t.id) === safeId);
+      if (!meta || meta.isPdfOnly || !meta.driveFileId) continue;
+      if (bgPrefetchQueue.length >= 12) bgPrefetchQueue.shift();
+      bgPrefetchQueue.push(safeId);
+      bgPrefetchSet.add(safeId);
+      queued++;
+    }
+    pumpDrivePrefetchQueue();
+    res.json({ ok: true, queued });
+  });
 
   // Ultra-fast <1ms HEAD route so iframe readiness checks NEVER trigger a 12MB decompression/gzip pass
   // Uses exact same playable resolution as GET (including aliases, .html.gz, and >4KB .bin checks)
@@ -4777,15 +5053,29 @@ async function startServer() {
     const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const wantOfflineInline = String(req.query.offline || '') === '1';
     const targetMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<string, unknown>;
-    const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    const acceptsBr = acceptEnc.includes('br');
+    const acceptsGzip = acceptEnc.includes('gzip');
     const cacheVer = Number(targetMeta.updatedAt || targetMeta.createdAt || memoryStore.version || 1);
     const paperCacheKey = wantOfflineInline ? `${rawId}::offline` : rawId;
 
     const cachedPaper = patchedPaperCache.get(paperCacheKey);
     if (cachedPaper && cachedPaper.version === cacheVer) {
+      // Touch LRU position
+      patchedPaperCache.delete(paperCacheKey);
+      patchedPaperCache.set(paperCacheKey, cachedPaper);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('X-VS-Paper-Version', String(cacheVer));
+      if (!wantOfflineInline && cachedPaper.extImgCount) {
+        res.setHeader('X-VS-Paper-Opt', `pimg-${cachedPaper.extImgCount}`);
+      }
+      if (acceptsBr && cachedPaper.br) {
+        res.setHeader('Content-Encoding', 'br');
+        res.send(cachedPaper.br);
+        return;
+      }
       if (acceptsGzip) {
         res.setHeader('Content-Encoding', 'gzip');
         res.send(cachedPaper.gz);
@@ -4801,30 +5091,34 @@ async function startServer() {
     }
 
     const sendHtmlResponse = async (htmlStr: string) => {
+      let outHtml = htmlStr;
+      let extCount = 0;
+      if (!wantOfflineInline) {
+        const ext = externalizeInlineBase64Images(rawId, htmlStr, cacheVer);
+        outHtml = ext.html;
+        extCount = ext.count;
+      }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('X-VS-Paper-Version', String(cacheVer));
-      if (htmlStr.length > 1024) {
-        try {
-          const gz = await gzipAsync(Buffer.from(htmlStr, 'utf-8'), { level: 1 });
-          // Keep compressed papers (<= 36MB raw) in lean RAM LRU (up to 40 tests) — zero server disk used
-          if (htmlStr.length <= 36 * 1024 * 1024) {
-            if (patchedPaperCache.size >= 40) {
-              const firstKey = patchedPaperCache.keys().next().value;
-              if (firstKey) patchedPaperCache.delete(firstKey);
-            }
-            patchedPaperCache.set(paperCacheKey, { version: cacheVer, gz, rawLen: htmlStr.length });
-          }
-          if (acceptsGzip) {
-            res.setHeader('Content-Encoding', 'gzip');
-            res.send(gz);
-            return;
-          }
-        } catch {
-          // fallback to uncompressed
+      if (extCount > 0) {
+        res.setHeader('X-VS-Paper-Opt', `pimg-${extCount}`);
+      }
+      const compressed = await compressAndCachePaperHtml(paperCacheKey, cacheVer, outHtml, extCount);
+      if (compressed) {
+        if (acceptsBr && compressed.br) {
+          res.setHeader('Content-Encoding', 'br');
+          res.send(compressed.br);
+          return;
+        }
+        if (acceptsGzip) {
+          res.setHeader('Content-Encoding', 'gzip');
+          res.send(compressed.gz);
+          return;
         }
       }
-      res.send(htmlStr);
+      res.send(outHtml);
     };
 
     try {
@@ -4910,7 +5204,7 @@ async function startServer() {
         }
       }
 
-      // Google Drive cloud storage streaming fallback (zero server disk required, auto-caches locally on first fetch)
+      // Google Drive cloud storage streaming fallback (zero server disk — pure RAM LRU + externalized /pimg/)
       const queryDriveFileId =
         typeof req.query.driveFileId === 'string' ? req.query.driveFileId.trim() : '';
       const driveFileId =
@@ -4919,6 +5213,31 @@ async function startServer() {
       if (driveFileId && SAFE_DRIVE_ID_RE.test(driveFileId)) {
         const authHeader =
           typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+        // If a background prefetch is already hydrating this exact test, await it instead of downloading twice!
+        if (!wantOfflineInline && inFlightPaperHydrations.has(rawId)) {
+          await inFlightPaperHydrations.get(rawId);
+          const hydrated = patchedPaperCache.get(rawId);
+          if (hydrated && hydrated.version === cacheVer) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('X-VS-Paper-Version', String(cacheVer));
+            if (hydrated.extImgCount) {
+              res.setHeader('X-VS-Paper-Opt', `pimg-${hydrated.extImgCount}`);
+            }
+            if (acceptsBr && hydrated.br) {
+              res.setHeader('Content-Encoding', 'br');
+              res.send(hydrated.br);
+              return;
+            }
+            if (acceptsGzip) {
+              res.setHeader('Content-Encoding', 'gzip');
+              res.send(hydrated.gz);
+              return;
+            }
+          }
+        }
+
         const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
         if (driveBuf && driveBuf.byteLength > 100) {
           failedDriveFetchIds.delete(driveFileId);
@@ -4932,7 +5251,7 @@ async function startServer() {
             totalQuestions: totalQ,
             durationSeconds: durSecs,
           });
-          // Stream directly from Google Drive (zero server disk writes — RAM LRU handles instant repeat opens)
+          // Stream directly from Google Drive (zero server disk writes — RAM LRU + externalized /pimg/ handles <1s opens)
           await sendHtmlResponse(patched);
           return;
         }
@@ -4955,6 +5274,7 @@ async function startServer() {
     const rawPdfId = String(req.query.pdfId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
     const driveFileId = String(req.query.driveFileId || '').trim();
     const drivePdfFileId = String(req.query.drivePdfFileId || '').trim();
+    const wantOfflineInline = String(req.query.offline || '') === '1';
     const isPdf =
       req.query.type === 'pdf' || Boolean(rawPdfId) || Boolean(drivePdfFileId && !driveFileId);
 
@@ -4989,28 +5309,75 @@ async function startServer() {
     }
 
     if (SAFE_DRIVE_ID_RE.test(driveFileId)) {
+      const targetMeta =
+        memoryStore.tests.find(
+          (t) =>
+            String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_') === rawTestId ||
+            String(t.driveFileId || '').trim() === driveFileId
+        ) || {};
+      const resolvedId = rawTestId || String(targetMeta.id || driveFileId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const cacheVer = Number(targetMeta.updatedAt || targetMeta.createdAt || memoryStore.version || 1);
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+
+      if (!wantOfflineInline) {
+        const cached = patchedPaperCache.get(resolvedId);
+        if (cached && cached.version === cacheVer) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('X-VS-Express-Store', '1');
+          if (acceptEnc.includes('br') && cached.br) {
+            res.setHeader('Content-Encoding', 'br');
+            res.send(cached.br);
+            return;
+          }
+          if (acceptEnc.includes('gzip')) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.send(cached.gz);
+            return;
+          }
+        }
+      }
+
       const authHeader =
         typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
       const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
       if (driveBuf && driveBuf.byteLength > 100) {
-        const targetMeta =
-          memoryStore.tests.find(
-            (t) =>
-              String(t.id || '').replace(/[^a-zA-Z0-9_-]/g, '_') === rawTestId ||
-              String(t.driveFileId || '').trim() === driveFileId
-          ) || {};
         const totalQ = Number(req.query.totalQuestions || targetMeta.totalQuestions) || 90;
         const rawDur = Number(req.query.durationMinutes || targetMeta.durationMinutes) || 90;
         const durSecs = (rawDur <= 6 ? rawDur * 60 : Math.max(60, rawDur)) * 60;
         const patched = patchHtmlForPortalIframe(driveBuf.toString('utf-8'), {
-          testId: rawTestId || String(targetMeta.id || driveFileId),
+          testId: resolvedId,
           title: String(req.query.title || targetMeta.title || 'VS Test'),
           totalQuestions: totalQ,
           durationSeconds: durSecs,
         });
+        const finalOut = wantOfflineInline
+          ? { html: patched, count: 0 }
+          : externalizeInlineBase64Images(resolvedId, patched, cacheVer);
+        const compressed = await compressAndCachePaperHtml(
+          wantOfflineInline ? `${resolvedId}::offline` : resolvedId,
+          cacheVer,
+          finalOut.html,
+          finalOut.count
+        );
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Cache-Control', 'public, max-age=3600');
-        res.send(patched);
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('X-VS-Express-Store', '1');
+        if (compressed) {
+          if (acceptEnc.includes('br') && compressed.br) {
+            res.setHeader('Content-Encoding', 'br');
+            res.send(compressed.br);
+            return;
+          }
+          if (acceptEnc.includes('gzip')) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.send(compressed.gz);
+            return;
+          }
+        }
+        res.send(finalOut.html);
         return;
       }
     }

@@ -1,4 +1,4 @@
-const APP_CACHE_NAME = 'vs-test-app-v33';
+const APP_CACHE_NAME = 'vs-test-app-v34';
 const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const VALID_CACHES = [APP_CACHE_NAME, PAPERS_CACHE_NAME];
 
@@ -174,8 +174,10 @@ self.addEventListener('fetch', (event) => {
               cachedPaperVer !== reqPaperVer;
 
             if (!isVersionStale) {
-              // Serve cached test paper instantly in 0ms without saturating mobile RAM/bandwidth by re-downloading 10-12MB in parallel!
-              if (!isPaperHtml && navigator.onLine !== false) {
+              // Serve cached test paper & immutable /pimg/ + /qimg/ images instantly in 0ms without re-fetching!
+              const isImmutableImg =
+                url.pathname.includes('/pimg/') || url.pathname.includes('/qimg/');
+              if (!isPaperHtml && !isImmutableImg && navigator.onLine !== false) {
                 fetch(event.request)
                   .then((fresh) => {
                     if (fresh && fresh.status === 200) {

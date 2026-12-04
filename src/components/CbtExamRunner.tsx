@@ -3178,7 +3178,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
               setHtmlBridgeReady(true);
               if (testMeta.id) {
                 window.setTimeout(() => {
-                  prefetchTestPaper(testMeta.id, paperVersionTag);
+                  prefetchTestPaper(testMeta.id, paperVersionTag, testMeta.driveFileId);
                 }, 1200);
               }
             }}
