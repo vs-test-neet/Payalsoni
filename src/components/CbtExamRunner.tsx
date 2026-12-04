@@ -2425,6 +2425,31 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
       return d ? d.charAt(0) : s;
     }
 
+    function resolveImgVal(val) {
+      if (!val || typeof val !== 'string') return '';
+      var s = val.trim();
+      if (!s) return '';
+      if (/^[a-z]{1,6}:\\d+$/i.test(s)) {
+        try {
+          if (typeof imgSrc === 'function') {
+            var resolved = imgSrc(s);
+            if (resolved) return fixBase64Img(resolved);
+          }
+          if (typeof VD !== 'undefined' && VD && VD.Q && Array.isArray(VD.I)) {
+            var p = s.split(':');
+            var set = VD.Q[p[0]];
+            var entry = set && set[Number(p[1])];
+            if (entry && entry[4] && entry[4][0] && typeof entry[4][0][0] === 'number') {
+              var direct = VD.I[entry[4][0][0]];
+              if (direct) return fixBase64Img(direct);
+            }
+          }
+        } catch (e) {}
+        return '';
+      }
+      return fixBase64Img(s);
+    }
+
     // Handler for modern uploaded HTML tests (triggered when renderAnalysisDashboard computes res)
     window.__vsOnHtmlAnalysisResult = function(res) {
       try {
@@ -2434,7 +2459,9 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
         var extractedMistakes = [];
         var fallbackQArr = (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS))
           ? QUESTIONS
-          : ((typeof DATA !== 'undefined' && Array.isArray(DATA)) ? DATA : null);
+          : ((typeof DATA !== 'undefined' && Array.isArray(DATA))
+              ? DATA
+              : ((typeof DATA !== 'undefined' && DATA && Array.isArray(DATA.items)) ? DATA.items : null));
         for (var i = 0; i < items.length; i++) {
           var it = items[i];
           if (!it) continue;
@@ -2452,10 +2479,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
               userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
               corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img(it.enImg || rawQ.en || rawQ.enImg || ''),
-              hiImg: fixBase64Img(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
-              seImg: fixBase64Img(it.seImg || rawQ.se || rawQ.seImg || ''),
-              shImg: fixBase64Img(it.shImg || rawQ.sh || rawQ.shImg || ''),
+              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || ''),
+              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
+              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || ''),
+              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || ''),
               expEn: it.expEn || rawQ.e || rawQ.exp || '',
               ref: it.ref || rawQ.r || ''
             });
@@ -2604,10 +2631,10 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
               userAns: picked,
               corrAns: rightAns || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-              hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
-              seImg: fixBase64Img((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
-              shImg: fixBase64Img((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
+              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
+              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || ''),
+              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
+              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
               expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
               ref: (qObj && (qObj.ref || qObj.r || '')) || ''
             });
@@ -2797,17 +2824,25 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           const rawHiImg = ensureImageDataUrl(String(rawIt.hiImg || '')) || fallbackQ?.imageHi || '';
           const fallbackQimgHi =
             safeTestId && safeTestId !== 'mistake_retest_session'
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi`
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi?v=3`
               : '';
           const fallbackQimgEn =
             safeTestId && safeTestId !== 'mistake_retest_session'
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en`
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en?v=3`
               : '';
 
           const hiImg = rawHiImg || rawEnImg || fallbackQimgHi;
           const enImg = rawEnImg || rawHiImg || fallbackQimgEn;
-          const seImg = ensureImageDataUrl(String(rawIt.seImg || ''));
-          const shImg = ensureImageDataUrl(String(rawIt.shImg || ''));
+          const seImg =
+            ensureImageDataUrl(String(rawIt.seImg || '')) ||
+            (safeTestId && safeTestId !== 'mistake_retest_session' && /^[a-z]{1,6}:\d+$/i.test(String(rawIt.seImg || '').trim())
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/se?v=3`
+              : '');
+          const shImg =
+            ensureImageDataUrl(String(rawIt.shImg || '')) ||
+            (safeTestId && safeTestId !== 'mistake_retest_session' && /^[a-z]{1,6}:\d+$/i.test(String(rawIt.shImg || '').trim())
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/sh?v=3`
+              : '');
           const expText = String(rawIt.expEn || rawIt.ref || '').trim();
           const hasDiagram = Boolean(hiImg || enImg);
           const uniqueImgUrls = Array.from(new Set([hiImg, enImg].filter(Boolean)));

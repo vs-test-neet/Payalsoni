@@ -1234,7 +1234,7 @@ function AppContent() {
     Record<number, string>
   >({});
 
-  // Helper to ensure every Mistake Book item always has valid question diagrams (heals items whose images were stripped or came from Drive HTML tests)
+  // Helper to ensure every Mistake Book item always has valid question & solution diagrams (heals items whose images were stripped, cached empty, or came from Drive HTML tests)
   const healMistakeNotebookItem = useCallback((rawItem: MistakeNotebookItem): MistakeNotebookItem => {
     if (!rawItem || !rawItem.question) return rawItem;
     const q = rawItem.question;
@@ -1243,16 +1243,27 @@ function AppContent() {
     const qNumFromUid = Number(String(rawItem.uid || '').split('_q_')[1] || 0);
     const qNum = Number(q.id) || qNumFromUid || 1;
     const qIdx = Math.max(0, qNum - 1);
+    const canUseQimg = Boolean(safeTestId && safeTestId !== 'mistake_retest_session');
 
-    let hiImg =
+    const upgradeQimgUrl = (u: string): string => {
+      if (!u) return '';
+      if (u.includes('/api/store/test/') && u.includes('/qimg/') && !u.includes('v=3')) {
+        return `${u}${u.includes('?') ? '&' : '?'}v=3`;
+      }
+      return u;
+    };
+
+    let hiImg = upgradeQimgUrl(
       ensureImageDataUrl(q.imageHi || '') ||
-      (Array.isArray(q.imageUrls) && q.imageUrls[0] ? ensureImageDataUrl(q.imageUrls[0]) : '') ||
-      ensureImageDataUrl(q.imageUrl || '') ||
-      ensureImageDataUrl(q.questionHi || '');
-    let enImg =
+        (Array.isArray(q.imageUrls) && q.imageUrls[0] ? ensureImageDataUrl(q.imageUrls[0]) : '') ||
+        ensureImageDataUrl(q.imageUrl || '') ||
+        ensureImageDataUrl(q.questionHi || '')
+    );
+    let enImg = upgradeQimgUrl(
       ensureImageDataUrl(q.imageEn || '') ||
-      (Array.isArray(q.imageUrls) && q.imageUrls[1] ? ensureImageDataUrl(q.imageUrls[1]) : '') ||
-      ensureImageDataUrl(q.questionEn || '');
+        (Array.isArray(q.imageUrls) && q.imageUrls[1] ? ensureImageDataUrl(q.imageUrls[1]) : '') ||
+        ensureImageDataUrl(q.questionEn || '')
+    );
 
     const qTextEn = String(q.questionEn || '').trim();
     const qTextHi = String(q.questionHi || '').trim();
@@ -1261,14 +1272,27 @@ function AppContent() {
       /^(?:Question|प्रश्न)\s*(?:संख्या\s*)?#?\d+/i.test(qTextEn) ||
       /^(?:Question|प्रश्न)\s*(?:संख्या\s*)?#?\d+/i.test(qTextHi);
 
-    if (!hiImg && !enImg && isPlaceholderText && safeTestId && safeTestId !== 'mistake_retest_session') {
-      hiImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi`;
-      enImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en`;
+    if (!hiImg && !enImg && canUseQimg && (isPlaceholderText || q.hasImage)) {
+      hiImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi?v=3`;
+      enImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en?v=3`;
     }
 
     const finalHi = hiImg || enImg || undefined;
     const finalEn = enImg || hiImg || undefined;
     const uniqueUrls = Array.from(new Set([finalHi, finalEn].filter((u): u is string => Boolean(u))));
+
+    const rawExpHi = String(q.explanation?.hi || '').trim();
+    const rawExpEn = String(q.explanation?.en || '').trim();
+    const healExpVal = (val: string, lang: 'sh' | 'se'): string => {
+      if (!val) return '';
+      if (/^[a-z]{1,6}:\d+$/i.test(val) && canUseQimg) {
+        return `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/${lang}?v=3`;
+      }
+      const asImg = ensureImageDataUrl(val);
+      return asImg ? upgradeQimgUrl(asImg) : val;
+    };
+    const healedExpHi = healExpVal(rawExpHi, 'sh');
+    const healedExpEn = healExpVal(rawExpEn, 'se');
 
     return {
       ...rawItem,
@@ -1280,6 +1304,13 @@ function AppContent() {
         imageEn: finalEn,
         imageUrl: finalHi || finalEn || q.imageUrl || null,
         imageUrls: uniqueUrls.length > 0 ? uniqueUrls : q.imageUrls,
+        explanation:
+          healedExpHi || healedExpEn || q.explanation
+            ? {
+                hi: healedExpHi || rawExpHi,
+                en: healedExpEn || rawExpEn,
+              }
+            : q.explanation,
       },
     };
   }, []);
@@ -1337,11 +1368,17 @@ function AppContent() {
           const qIdx = Math.max(0, qNum - 1);
           const canUseQimg = Boolean(safeTid && safeTid !== 'mistake_retest_session');
           const hiUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/hi`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/hi?v=3`
             : it.question?.imageHi;
           const enUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/en`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/en?v=3`
             : it.question?.imageEn;
+          const shUrl = canUseQimg
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/sh?v=3`
+            : '';
+          const seUrl = canUseQimg
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/se?v=3`
+            : '';
           return {
             ...it,
             question: {
@@ -1363,11 +1400,11 @@ function AppContent() {
                 ? {
                     hi:
                       it.question.explanation.hi && it.question.explanation.hi.length > 15000
-                        ? ''
+                        ? shUrl
                         : it.question.explanation.hi,
                     en:
                       it.question.explanation.en && it.question.explanation.en.length > 15000
-                        ? ''
+                        ? seUrl
                         : it.question.explanation.en,
                   }
                 : undefined,
@@ -5951,10 +5988,10 @@ function AppContent() {
                           </div>
 
                           <div className="space-y-1.5 text-sm sm:text-base font-bold text-black dark:text-white">
-                            {q.questionHi && !q.questionHi.startsWith('data:image/') && <p>{q.questionHi}</p>}
+                            {q.questionHi && !ensureImageDataUrl(q.questionHi) && <p>{q.questionHi}</p>}
                             {q.questionEn &&
                               q.questionEn !== q.questionHi &&
-                              !q.questionEn.startsWith('data:image/') && (
+                              !ensureImageDataUrl(q.questionEn) && (
                                 <p className="text-black/85 dark:text-white/90">{q.questionEn}</p>
                               )}
                           </div>
@@ -5963,18 +6000,20 @@ function AppContent() {
                             const imgs = Array.from(
                               new Set(
                                 [
-                                  q.imageHi,
-                                  q.imageEn,
-                                  q.imageUrl,
-                                  ...(Array.isArray(q.imageUrls) ? q.imageUrls : []),
-                                  q.questionHi?.startsWith('data:image/') ? q.questionHi : undefined,
-                                  q.questionEn?.startsWith('data:image/') ? q.questionEn : undefined,
+                                  ensureImageDataUrl(q.imageHi || ''),
+                                  ensureImageDataUrl(q.imageEn || ''),
+                                  ensureImageDataUrl(q.imageUrl || ''),
+                                  ...(Array.isArray(q.imageUrls)
+                                    ? q.imageUrls.map((u) => ensureImageDataUrl(u || ''))
+                                    : []),
+                                  ensureImageDataUrl(q.questionHi || ''),
+                                  ensureImageDataUrl(q.questionEn || ''),
                                 ].filter((u): u is string => Boolean(u && u.trim().length > 0))
                               )
                             );
                             if (imgs.length === 0) return null;
                             return (
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <div className={`grid grid-cols-1 ${imgs.length > 1 ? 'md:grid-cols-2' : ''} gap-3`}>
                                 {imgs.map((imgSrc, imgIdx) => (
                                   <div
                                     key={imgIdx}
@@ -5983,8 +6022,22 @@ function AppContent() {
                                     <img
                                       src={imgSrc}
                                       alt={`Saved question diagram ${imgIdx + 1}`}
-                                      className="max-h-72 w-auto mx-auto object-contain"
+                                      className="max-h-96 w-full h-auto mx-auto object-contain"
                                       loading="lazy"
+                                      onLoad={(e) => {
+                                        if (
+                                          e.currentTarget.naturalWidth <= 2 &&
+                                          e.currentTarget.naturalHeight <= 2 &&
+                                          e.currentTarget.parentElement
+                                        ) {
+                                          e.currentTarget.parentElement.style.display = 'none';
+                                        }
+                                      }}
+                                      onError={(e) => {
+                                        if (e.currentTarget.parentElement) {
+                                          e.currentTarget.parentElement.style.display = 'none';
+                                        }
+                                      }}
                                     />
                                   </div>
                                 ))}
@@ -6045,13 +6098,22 @@ function AppContent() {
                                 NCERT Explanation (Correct Option {q.correctAnswer}):
                               </div>
                               {q.explanation?.hi &&
-                                (q.explanation.hi.startsWith('data:image/') ? (
+                                (ensureImageDataUrl(q.explanation.hi) ? (
                                   <div className="rounded-lg overflow-hidden bg-white p-1.5 border border-slate-200">
                                     <img
-                                      src={q.explanation.hi}
+                                      src={ensureImageDataUrl(q.explanation.hi)}
                                       alt="Hindi Solution"
-                                      className="max-h-64 w-auto mx-auto object-contain"
+                                      className="max-h-80 w-full h-auto mx-auto object-contain"
                                       loading="lazy"
+                                      onLoad={(e) => {
+                                        if (
+                                          e.currentTarget.naturalWidth <= 2 &&
+                                          e.currentTarget.naturalHeight <= 2 &&
+                                          e.currentTarget.parentElement
+                                        ) {
+                                          e.currentTarget.parentElement.style.display = 'none';
+                                        }
+                                      }}
                                     />
                                   </div>
                                 ) : (
@@ -6059,13 +6121,22 @@ function AppContent() {
                                 ))}
                               {q.explanation?.en &&
                                 q.explanation.en !== q.explanation.hi &&
-                                (q.explanation.en.startsWith('data:image/') ? (
+                                (ensureImageDataUrl(q.explanation.en) ? (
                                   <div className="rounded-lg overflow-hidden bg-white p-1.5 border border-slate-200">
                                     <img
-                                      src={q.explanation.en}
+                                      src={ensureImageDataUrl(q.explanation.en)}
                                       alt="English Solution"
-                                      className="max-h-64 w-auto mx-auto object-contain"
+                                      className="max-h-80 w-full h-auto mx-auto object-contain"
                                       loading="lazy"
+                                      onLoad={(e) => {
+                                        if (
+                                          e.currentTarget.naturalWidth <= 2 &&
+                                          e.currentTarget.naturalHeight <= 2 &&
+                                          e.currentTarget.parentElement
+                                        ) {
+                                          e.currentTarget.parentElement.style.display = 'none';
+                                        }
+                                      }}
                                     />
                                   </div>
                                 ) : (

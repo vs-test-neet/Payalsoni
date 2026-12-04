@@ -3477,26 +3477,54 @@ async function startServer() {
       const packIdx = html.indexOf('const PACK =');
       const vdIdx = html.indexOf('const VD =');
       const dataIdx = html.indexOf('const DATA =');
-      if (packIdx === -1 || vdIdx === -1 || dataIdx === -1 || packIdx >= dataIdx) {
-        return null;
-      }
-      const scriptSlice = html.slice(packIdx, dataIdx);
-      const btoaPoly = (str: string) => Buffer.from(str, 'binary').toString('base64');
-      const factory = new Function(
-        'btoa',
-        `${scriptSlice}; return typeof imgSrc === 'function' ? imgSrc : null;`
-      );
-      const imgSrcFn = factory(btoaPoly) as ((tok: string) => string) | null;
-      if (typeof imgSrcFn !== 'function') return null;
-      return (tok: unknown): string => {
-        const s = String(tok || '').trim();
-        if (!/^(?:en|hi|se|sh|so|sol|q):\d+$/i.test(s)) return '';
-        try {
-          return imgSrcFn(s) || '';
-        } catch {
-          return '';
+
+      // Case 1: PACK + VD packed vector format (e.g. Sample Paper / FST / Major tests)
+      if (packIdx !== -1 && vdIdx !== -1 && dataIdx !== -1 && packIdx < dataIdx) {
+        const scriptSlice = html.slice(packIdx, dataIdx);
+        const btoaPoly = (str: string) => Buffer.from(str, 'binary').toString('base64');
+        const factory = new Function(
+          'btoa',
+          `${scriptSlice}; return typeof imgSrc === 'function' ? imgSrc : null;`
+        );
+        const imgSrcFn = factory(btoaPoly) as ((tok: string) => string) | null;
+        if (typeof imgSrcFn === 'function') {
+          return (tok: unknown): string => {
+            const s = String(tok || '').trim();
+            if (!/^[a-z]{1,6}:\d+$/i.test(s)) return '';
+            try {
+              return imgSrcFn(s) || '';
+            } catch {
+              return '';
+            }
+          };
         }
-      };
+      }
+
+      // Case 2: Direct VD table format (const VD = {"I":[...],"Q":{"q":[...],"s":[...]}}) without PACK (e.g. Chapter-wise CBT HTMLs)
+      if (vdIdx !== -1) {
+        const vdObj = extractJsonAfterVarServer(html, ['VD']) as {
+          I?: unknown[];
+          Q?: Record<string, unknown[]>;
+        } | null;
+        if (vdObj && Array.isArray(vdObj.I) && vdObj.Q && typeof vdObj.Q === 'object') {
+          return (tok: unknown): string => {
+            const s = String(tok || '').trim();
+            if (!/^[a-z]{1,6}:\d+$/i.test(s)) return '';
+            const parts = s.split(':');
+            const set = vdObj.Q?.[parts[0]];
+            if (!Array.isArray(set)) return '';
+            const entry = set[Number(parts[1])] as unknown[] | null | undefined;
+            if (!Array.isArray(entry)) return '';
+            const layers = entry[4] as unknown[][] | undefined;
+            const imgIdx = Array.isArray(layers) && Array.isArray(layers[0]) ? layers[0][0] : undefined;
+            if (typeof imgIdx === 'number' && typeof vdObj.I?.[imgIdx] === 'string') {
+              return vdObj.I[imgIdx] as string;
+            }
+            return '';
+          };
+        }
+      }
+      return null;
     } catch {
       return null;
     }
@@ -3532,10 +3560,16 @@ async function startServer() {
           const stored = (storedQuestions[idx] || {}) as Record<string, unknown>;
           const hiImg =
             ensureImageDataUrlServer(it.hi, defaultMime) ||
-            (resolvePackTok ? resolvePackTok(it.hi) : '');
+            (resolvePackTok ? ensureImageDataUrlServer(resolvePackTok(it.hi), defaultMime) : '');
           const enImg =
             ensureImageDataUrlServer(it.en, defaultMime) ||
-            (resolvePackTok ? resolvePackTok(it.en) : '');
+            (resolvePackTok ? ensureImageDataUrlServer(resolvePackTok(it.en), defaultMime) : '');
+          const shImg =
+            ensureImageDataUrlServer(it.sh || it.shImg, defaultMime) ||
+            (resolvePackTok ? ensureImageDataUrlServer(resolvePackTok(it.sh || it.shImg), defaultMime) : '');
+          const seImg =
+            ensureImageDataUrlServer(it.se || it.seImg, defaultMime) ||
+            (resolvePackTok ? ensureImageDataUrlServer(resolvePackTok(it.se || it.seImg), defaultMime) : '');
           const subj = String(it.s || '').trim();
           const topic = String(it.r || '').replace(/^\[|\]$/g, '').trim();
           const chapter =
@@ -3563,12 +3597,14 @@ async function startServer() {
                 : opts.optionsEn,
             correctAnswer: mapAnswerValueServer(it.k ?? stored.correctAnswer),
             explanation: {
-              hi: expTextHi.startsWith('data:image/') ? '' : expTextHi,
-              en: expTextEn.startsWith('data:image/') ? '' : expTextEn,
+              hi: shImg || (expTextHi.startsWith('data:image/') ? '' : expTextHi),
+              en: seImg || (expTextEn.startsWith('data:image/') ? '' : expTextEn),
             },
             hasImage: Boolean(hiImg || enImg),
             imageHi: hiImg || undefined,
             imageEn: enImg || undefined,
+            solImageHi: shImg || undefined,
+            solImageEn: seImg || undefined,
           };
         });
       }
@@ -4210,6 +4246,31 @@ async function startServer() {
       return d ? d.charAt(0) : s;
     }
 
+    function resolveImgVal(val) {
+      if (!val || typeof val !== 'string') return '';
+      var s = val.trim();
+      if (!s) return '';
+      if (/^[a-z]{1,6}:\\d+$/i.test(s)) {
+        try {
+          if (typeof imgSrc === 'function') {
+            var resolved = imgSrc(s);
+            if (resolved) return fixBase64Img(resolved);
+          }
+          if (typeof VD !== 'undefined' && VD && VD.Q && Array.isArray(VD.I)) {
+            var p = s.split(':');
+            var set = VD.Q[p[0]];
+            var entry = set && set[Number(p[1])];
+            if (entry && entry[4] && entry[4][0] && typeof entry[4][0][0] === 'number') {
+              var direct = VD.I[entry[4][0][0]];
+              if (direct) return fixBase64Img(direct);
+            }
+          }
+        } catch (e) {}
+        return '';
+      }
+      return fixBase64Img(s);
+    }
+
     window.__vsOnHtmlAnalysisResult = function(res) {
       try {
         if (!res || typeof res !== 'object') return;
@@ -4218,7 +4279,9 @@ async function startServer() {
         var extractedMistakes = [];
         var fallbackQArr = (typeof QUESTIONS !== 'undefined' && Array.isArray(QUESTIONS))
           ? QUESTIONS
-          : ((typeof DATA !== 'undefined' && Array.isArray(DATA)) ? DATA : null);
+          : ((typeof DATA !== 'undefined' && Array.isArray(DATA))
+              ? DATA
+              : ((typeof DATA !== 'undefined' && DATA && Array.isArray(DATA.items)) ? DATA.items : null));
         for (var i = 0; i < items.length; i++) {
           var it = items[i];
           if (!it) continue;
@@ -4236,10 +4299,10 @@ async function startServer() {
               userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
               corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img(it.enImg || rawQ.en || rawQ.enImg || ''),
-              hiImg: fixBase64Img(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
-              seImg: fixBase64Img(it.seImg || rawQ.se || rawQ.seImg || ''),
-              shImg: fixBase64Img(it.shImg || rawQ.sh || rawQ.shImg || ''),
+              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || ''),
+              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
+              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || ''),
+              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || ''),
               expEn: it.expEn || rawQ.e || rawQ.exp || '',
               ref: it.ref || rawQ.r || ''
             });
@@ -4387,10 +4450,10 @@ async function startServer() {
               userAns: picked,
               corrAns: rightAns || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: fixBase64Img((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-              hiImg: fixBase64Img((qObj && (qObj.hiImg || qObj.hi)) || ''),
-              seImg: fixBase64Img((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
-              shImg: fixBase64Img((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
+              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
+              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || ''),
+              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
+              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
               expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
               ref: (qObj && (qObj.ref || qObj.r || '')) || ''
             });
@@ -4624,11 +4687,13 @@ async function startServer() {
     return rawQs;
   }
 
-  // Fast binary question diagram endpoint so standalone CBT HTML & Native/Practice/Analysis views never transfer 9MB base64 JSON upfront
+  // Fast binary question & solution diagram endpoint so standalone CBT HTML & Mistake Book / Practice / Analysis views never transfer 9MB base64 JSON upfront
   app.get('/api/store/test/:testId/qimg/:qIdx/:lang', async (req, res) => {
     const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const qIdx = Math.max(0, parseInt(String(req.params.qIdx || '0'), 10) || 0);
-    const lang = String(req.params.lang || 'hi').toLowerCase() === 'en' ? 'en' : 'hi';
+    const rawLang = String(req.params.lang || 'hi').toLowerCase();
+    const lang =
+      rawLang === 'en' || rawLang === 'sh' || rawLang === 'se' ? rawLang : 'hi';
     try {
       let qs: Record<string, unknown>[] = [];
       if (extractedQuestionsCache.has(rawId)) {
@@ -4684,16 +4749,31 @@ async function startServer() {
       if (qs.length > 0) {
         const q = (qs[qIdx] || {}) as Record<string, unknown>;
         const imgs = Array.isArray(q.imageUrls) ? (q.imageUrls as unknown[]) : [];
-        const rawHi =
-          ensureImageDataUrlServer(q.imageHi) ||
-          ensureImageDataUrlServer(imgs[0]) ||
-          ensureImageDataUrlServer(q.imageUrl) ||
-          ensureImageDataUrlServer(q.questionHi);
-        const rawEn =
-          ensureImageDataUrlServer(q.imageEn) ||
-          ensureImageDataUrlServer(imgs[1]) ||
-          ensureImageDataUrlServer(q.questionEn);
-        const dataUrl = lang === 'en' ? rawEn || rawHi : rawHi || rawEn;
+        const expObj =
+          q.explanation && typeof q.explanation === 'object'
+            ? (q.explanation as Record<string, unknown>)
+            : null;
+        let dataUrl = '';
+        if (lang === 'sh' || lang === 'se') {
+          const rawSh =
+            ensureImageDataUrlServer(q.solImageHi) ||
+            ensureImageDataUrlServer(expObj?.hi);
+          const rawSe =
+            ensureImageDataUrlServer(q.solImageEn) ||
+            ensureImageDataUrlServer(expObj?.en);
+          dataUrl = lang === 'se' ? rawSe || rawSh : rawSh || rawSe;
+        } else {
+          const rawHi =
+            ensureImageDataUrlServer(q.imageHi) ||
+            ensureImageDataUrlServer(imgs[0]) ||
+            ensureImageDataUrlServer(q.imageUrl) ||
+            ensureImageDataUrlServer(q.questionHi);
+          const rawEn =
+            ensureImageDataUrlServer(q.imageEn) ||
+            ensureImageDataUrlServer(imgs[1]) ||
+            ensureImageDataUrlServer(q.questionEn);
+          dataUrl = lang === 'en' ? rawEn || rawHi : rawHi || rawEn;
+        }
         if (dataUrl && dataUrl.startsWith('data:image/')) {
           const commaIdx = dataUrl.indexOf(',');
           if (commaIdx !== -1) {
@@ -4703,6 +4783,7 @@ async function startServer() {
             const imgBuf = Buffer.from(b64, 'base64');
             res.setHeader('Content-Type', mime);
             res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.setHeader('X-VS-Express-Store', '1');
             res.send(imgBuf);
             return;
           }
@@ -4714,13 +4795,14 @@ async function startServer() {
     } catch (e) {
       console.error('Error serving question image:', e);
     }
-    // 1x1 transparent PNG fallback so img tag never errors
+    // 1x1 transparent PNG fallback so img tag never errors — explicitly flagged so SW never caches it
     const emptyPng = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
       'base64'
     );
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-VS-Qimg-Empty', '1');
     res.send(emptyPng);
   });
 

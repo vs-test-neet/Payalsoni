@@ -1,4 +1,4 @@
-const APP_CACHE_NAME = 'vs-test-app-v34';
+const APP_CACHE_NAME = 'vs-test-app-v35';
 const PAPERS_CACHE_NAME = 'vs-test-papers-offline-v4';
 const VALID_CACHES = [APP_CACHE_NAME, PAPERS_CACHE_NAME];
 
@@ -62,6 +62,27 @@ self.addEventListener('activate', (event) => {
             return Promise.resolve();
           })
         )
+      )
+      .then(() =>
+        caches
+          .open(PAPERS_CACHE_NAME)
+          .then(async (paperCache) => {
+            const reqs = await paperCache.keys();
+            await Promise.all(
+              reqs.map(async (r) => {
+                if (!r.url.includes('/qimg/')) return;
+                try {
+                  const m = await paperCache.match(r);
+                  if (!m) return;
+                  const blob = await m.clone().blob();
+                  if (blob.size <= 120) {
+                    await paperCache.delete(r);
+                  }
+                } catch {}
+              })
+            );
+          })
+          .catch(() => {})
       )
       .then(() => self.clients.claim())
   );
@@ -193,7 +214,9 @@ self.addEventListener('fetch', (event) => {
 
         try {
           const response = await fetch(event.request);
-          if (response && response.status === 200) {
+          const respCC = (response.headers.get('cache-control') || '').toLowerCase();
+          const isEmptyQimg = response.headers.get('x-vs-qimg-empty') === '1';
+          if (response && response.status === 200 && !isEmptyQimg && !respCC.includes('no-store')) {
             const ct = (response.headers.get('content-type') || '').toLowerCase();
             if (
               ct.includes('html') ||
