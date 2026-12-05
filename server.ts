@@ -3391,11 +3391,26 @@ async function startServer() {
 
   function buildPackImgSrcResolverServer(html: string): ((tok: unknown) => string) | null {
     try {
+      const TOKEN_RE = /^[a-z]{1,8}(?::[a-z0-9_-]{1,12})*:\d+$/i;
       const packIdx = html.indexOf('const PACK =');
       const vdIdx = html.indexOf('const VD =');
       const dataIdx = html.indexOf('const DATA =');
+      const cropImagesObj = html.includes('CROP_IMAGES')
+        ? (extractJsonAfterVarServer(html, ['CROP_IMAGES']) as Record<string, unknown[]> | null)
+        : null;
 
-      // Case 1: PACK + VD packed vector format (e.g. Sample Paper / FST / Major tests)
+      const resolveCropToken = (s: string): string => {
+        if (!cropImagesObj || !s.startsWith('crop:')) return '';
+        const parts = s.split(':');
+        const arr = cropImagesObj[parts[1]];
+        const idx = Number(parts[2]);
+        if (Array.isArray(arr) && Number.isFinite(idx) && typeof arr[idx] === 'string') {
+          return arr[idx] as string;
+        }
+        return '';
+      };
+
+      // Case 1: PACK + VD packed vector format (e.g. Sample Paper / FST / Major / CROP_IMAGES Minor tests)
       if (packIdx !== -1 && vdIdx !== -1 && dataIdx !== -1 && packIdx < dataIdx) {
         const scriptSlice = html.slice(packIdx, dataIdx);
         const btoaPoly = (str: string) => Buffer.from(str, 'binary').toString('base64');
@@ -3407,7 +3422,9 @@ async function startServer() {
         if (typeof imgSrcFn === 'function') {
           return (tok: unknown): string => {
             const s = String(tok || '').trim();
-            if (!/^[a-z]{1,6}:\d+$/i.test(s)) return '';
+            if (!TOKEN_RE.test(s)) return '';
+            const cropHit = resolveCropToken(s);
+            if (cropHit) return cropHit;
             try {
               return imgSrcFn(s) || '';
             } catch {
@@ -3417,29 +3434,33 @@ async function startServer() {
         }
       }
 
-      // Case 2: Direct VD table format (const VD = {"I":[...],"Q":{"q":[...],"s":[...]}}) without PACK (e.g. Chapter-wise CBT HTMLs)
-      if (vdIdx !== -1) {
-        const vdObj = extractJsonAfterVarServer(html, ['VD']) as {
-          I?: unknown[];
-          Q?: Record<string, unknown[]>;
-        } | null;
-        if (vdObj && Array.isArray(vdObj.I) && vdObj.Q && typeof vdObj.Q === 'object') {
-          return (tok: unknown): string => {
-            const s = String(tok || '').trim();
-            if (!/^[a-z]{1,6}:\d+$/i.test(s)) return '';
-            const parts = s.split(':');
-            const set = vdObj.Q?.[parts[0]];
-            if (!Array.isArray(set)) return '';
-            const entry = set[Number(parts[1])] as unknown[] | null | undefined;
-            if (!Array.isArray(entry)) return '';
-            const layers = entry[4] as unknown[][] | undefined;
-            const imgIdx = Array.isArray(layers) && Array.isArray(layers[0]) ? layers[0][0] : undefined;
-            if (typeof imgIdx === 'number' && typeof vdObj.I?.[imgIdx] === 'string') {
-              return vdObj.I[imgIdx] as string;
-            }
-            return '';
-          };
-        }
+      // Case 2: Direct VD table format (const VD = {"I":[...],"Q":{"q":[...],"s":[...]}}) and/or CROP_IMAGES
+      const vdObj =
+        vdIdx !== -1
+          ? (extractJsonAfterVarServer(html, ['VD']) as {
+              I?: unknown[];
+              Q?: Record<string, unknown[]>;
+            } | null)
+          : null;
+      if ((vdObj && Array.isArray(vdObj.I) && vdObj.Q && typeof vdObj.Q === 'object') || cropImagesObj) {
+        return (tok: unknown): string => {
+          const s = String(tok || '').trim();
+          if (!TOKEN_RE.test(s)) return '';
+          const cropHit = resolveCropToken(s);
+          if (cropHit) return cropHit;
+          if (!vdObj || !Array.isArray(vdObj.I) || !vdObj.Q) return '';
+          const parts = s.split(':');
+          const set = vdObj.Q?.[parts[0]];
+          if (!Array.isArray(set)) return '';
+          const entry = set[Number(parts[1])] as unknown[] | null | undefined;
+          if (!Array.isArray(entry)) return '';
+          const layers = entry[4] as unknown[][] | undefined;
+          const imgIdx = Array.isArray(layers) && Array.isArray(layers[0]) ? layers[0][0] : undefined;
+          if (typeof imgIdx === 'number' && typeof vdObj.I?.[imgIdx] === 'string') {
+            return vdObj.I[imgIdx] as string;
+          }
+          return '';
+        };
       }
       return null;
     } catch {
@@ -3659,6 +3680,8 @@ async function startServer() {
           const stored = (storedQuestions[idx] || {}) as Record<string, unknown>;
           const enImgs = Array.isArray(enIt.imgs) ? (enIt.imgs as unknown[]) : [];
           const hiImgs = Array.isArray(hiIt.imgs) ? (hiIt.imgs as unknown[]) : [];
+          const enSolImgs = Array.isArray(enIt.solImgs) ? (enIt.solImgs as unknown[]) : [];
+          const hiSolImgs = Array.isArray(hiIt.solImgs) ? (hiIt.solImgs as unknown[]) : [];
           const enImg =
             ensureImageDataUrlServer(enImgs[0]) ||
             ensureImageDataUrlServer(enIt.img) ||
@@ -3667,6 +3690,14 @@ async function startServer() {
             ensureImageDataUrlServer(hiImgs[0]) ||
             ensureImageDataUrlServer(hiIt.img) ||
             ensureImageDataUrlServer(hiIt.hi);
+          const seImg =
+            ensureImageDataUrlServer(enSolImgs[0]) ||
+            ensureImageDataUrlServer(enIt.solImg) ||
+            ensureImageDataUrlServer(enIt.se);
+          const shImg =
+            ensureImageDataUrlServer(hiSolImgs[0]) ||
+            ensureImageDataUrlServer(hiIt.solImg) ||
+            ensureImageDataUrlServer(hiIt.sh);
           const opts = defaultNeetOptionsServer();
           const chapter = sidToSubj(enIt.sid || hiIt.sid || stored.chapter);
           out.push({
@@ -3678,12 +3709,14 @@ async function startServer() {
             optionsEn: opts.optionsEn,
             correctAnswer: mapAnswerValueServer(enIt.key ?? hiIt.key ?? stored.correctAnswer),
             explanation: {
-              hi: String(hiIt.solText || hiIt.exp || ''),
-              en: String(enIt.solText || enIt.exp || ''),
+              hi: shImg || String(hiIt.solText || hiIt.exp || ''),
+              en: seImg || String(enIt.solText || enIt.exp || ''),
             },
             hasImage: Boolean(hiImg || enImg),
             imageHi: hiImg || enImg || undefined,
             imageEn: enImg || hiImg || undefined,
+            solImageHi: shImg || seImg || undefined,
+            solImageEn: seImg || shImg || undefined,
           });
         }
         if (out.length > 0) return out;
@@ -4167,11 +4200,18 @@ async function startServer() {
       if (!val || typeof val !== 'string') return '';
       var s = val.trim();
       if (!s) return '';
-      if (/^[a-z]{1,6}:\\d+$/i.test(s)) {
+      if (/^[a-z]{1,8}(?::[a-z0-9_-]{1,12})*:\\d+$/i.test(s)) {
         try {
           if (typeof imgSrc === 'function') {
             var resolved = imgSrc(s);
             if (resolved) return fixBase64Img(resolved);
+          }
+          if (s.indexOf('crop:') === 0 && typeof CROP_IMAGES !== 'undefined' && CROP_IMAGES) {
+            var cp = s.split(':');
+            var cArr = CROP_IMAGES[cp[1]];
+            if (Array.isArray(cArr) && cArr[Number(cp[2])]) {
+              return fixBase64Img(cArr[Number(cp[2])]);
+            }
           }
           if (typeof VD !== 'undefined' && VD && VD.Q && Array.isArray(VD.I)) {
             var p = s.split(':');
@@ -4210,17 +4250,23 @@ async function startServer() {
           var isWrong = it.status === 'incorrect' || it.status === 'wrong';
           var isMarked = Boolean(it.marked);
           if (isWrong || isMarked) {
+            var rawFirstImg = Array.isArray(rawQ.imgs) && rawQ.imgs[0] ? rawQ.imgs[0] : '';
+            var rawFirstSolImg = Array.isArray(rawQ.solImgs) && rawQ.solImgs[0] ? rawQ.solImgs[0] : '';
             extractedMistakes.push({
               qNum: it.qNum || (qIdx + 1),
-              subject: it.subject || rawQ.subject || rawQ.s || '',
+              subject: it.subject || rawQ.subject || rawQ.s || rawQ.sid || '',
               userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
-              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
+              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.key || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || ''),
-              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
-              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || ''),
-              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || ''),
-              expEn: it.expEn || rawQ.e || rawQ.exp || '',
+              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || rawFirstImg || ''),
+              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || rawFirstImg || ''),
+              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || rawFirstSolImg || ''),
+              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || rawFirstSolImg || ''),
+              qHi: (typeof rawQ.qHi === 'string' ? rawQ.qHi : (typeof rawQ.questionHi === 'string' ? rawQ.questionHi : '')),
+              qEn: (typeof rawQ.qEn === 'string' ? rawQ.qEn : (typeof rawQ.questionEn === 'string' ? rawQ.questionEn : (typeof rawQ.question === 'string' ? rawQ.question : ''))),
+              optsHi: Array.isArray(rawQ.optsHi) ? rawQ.optsHi : (Array.isArray(rawQ.optionsHi) ? rawQ.optionsHi : undefined),
+              optsEn: Array.isArray(rawQ.optsEn) ? rawQ.optsEn : (Array.isArray(rawQ.optionsEn) ? rawQ.optionsEn : (Array.isArray(rawQ.options) ? rawQ.options : undefined)),
+              expEn: it.expEn || rawQ.e || rawQ.exp || rawQ.solText || '',
               ref: it.ref || rawQ.r || ''
             });
           }
@@ -4361,17 +4407,23 @@ async function startServer() {
             blank++;
           }
           if (isWrong || isMarked) {
+            var qFirstImg = (qObj && Array.isArray(qObj.imgs) && qObj.imgs[0]) ? qObj.imgs[0] : '';
+            var qFirstSolImg = (qObj && Array.isArray(qObj.solImgs) && qObj.solImgs[0]) ? qObj.solImgs[0] : '';
             extractedMistakes.push({
               qNum: (qObj && (qObj.q || qObj.n || qObj.id)) || (i + 1),
-              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec)) || '',
+              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec || qObj.sid)) || '',
               userAns: picked,
               corrAns: rightAns || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || ''),
-              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
-              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
-              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
+              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || qFirstImg || ''),
+              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || qFirstImg || ''),
+              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || qFirstSolImg || ''),
+              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || qFirstSolImg || ''),
+              qHi: (qObj && typeof qObj.qHi === 'string') ? qObj.qHi : ((qObj && typeof qObj.questionHi === 'string') ? qObj.questionHi : ''),
+              qEn: (qObj && typeof qObj.qEn === 'string') ? qObj.qEn : ((qObj && typeof qObj.questionEn === 'string') ? qObj.questionEn : ((qObj && typeof qObj.question === 'string') ? qObj.question : '')),
+              optsHi: (qObj && Array.isArray(qObj.optsHi)) ? qObj.optsHi : ((qObj && Array.isArray(qObj.optionsHi)) ? qObj.optionsHi : undefined),
+              optsEn: (qObj && Array.isArray(qObj.optsEn)) ? qObj.optsEn : ((qObj && Array.isArray(qObj.optionsEn)) ? qObj.optionsEn : ((qObj && Array.isArray(qObj.options)) ? qObj.options : undefined)),
+              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || qObj.solText || '')) || '',
               ref: (qObj && (qObj.ref || qObj.r || '')) || ''
             });
           }
@@ -4606,38 +4658,63 @@ async function startServer() {
 
   // Fast binary question & solution diagram endpoint so standalone CBT HTML & Mistake Book / Practice / Analysis views never transfer 9MB base64 JSON upfront
   app.get('/api/store/test/:testId/qimg/:qIdx/:lang', async (req, res) => {
-    const rawId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const requestedId = String(req.params.testId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const titleHint = typeof req.query.title === 'string' ? req.query.title.trim() : '';
     const qIdx = Math.max(0, parseInt(String(req.params.qIdx || '0'), 10) || 0);
     const rawLang = String(req.params.lang || 'hi').toLowerCase();
     const lang =
       rawLang === 'en' || rawLang === 'sh' || rawLang === 'se' ? rawLang : 'hi';
     try {
+      // Auto-heal old/renamed Mistake Book testIds by matching test title against current live catalog
+      let resolvedId = requestedId;
+      let storeMeta = (memoryStore.tests.find((t) => String(t.id) === requestedId) || null) as Record<
+        string,
+        unknown
+      > | null;
+      if (!storeMeta && titleHint) {
+        const norm = (s: string) =>
+          s
+            .toLowerCase()
+            .replace(/\.(html?|pdf)$/i, '')
+            .replace(/[^a-z0-9]+/g, '');
+        const targetNorm = norm(titleHint);
+        if (targetNorm.length >= 4) {
+          const matched =
+            memoryStore.tests.find((t) => norm(String(t.title || '')) === targetNorm) ||
+            memoryStore.tests.find((t) => {
+              const tn = norm(String(t.title || ''));
+              return tn.length >= 4 && (tn.includes(targetNorm) || targetNorm.includes(tn));
+            });
+          if (matched && matched.id) {
+            storeMeta = matched as Record<string, unknown>;
+            resolvedId = String(matched.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+          }
+        }
+      }
+
       let qs: Record<string, unknown>[] = [];
-      if (extractedQuestionsCache.has(rawId)) {
-        qs = extractedQuestionsCache.get(rawId)!;
+      if (extractedQuestionsCache.has(resolvedId)) {
+        qs = extractedQuestionsCache.get(resolvedId)!;
       } else {
-        const buf = await resolveTestBufferForServe(rawId);
+        const buf = await resolveTestBufferForServe(resolvedId);
         if (buf) {
           const parsed = JSON.parse(buf.toString('utf-8')) as {
             meta?: Record<string, unknown>;
             questions?: Record<string, unknown>[];
             rawHtml?: string;
           };
-          qs = await resolveQuestionsForServe(rawId, parsed);
+          qs = await resolveQuestionsForServe(resolvedId, parsed);
         } else {
-          let storeMeta = (memoryStore.tests.find((t) => String(t.id) === rawId) || {}) as Record<
-            string,
-            unknown
-          >;
+          let effectiveMeta = (storeMeta || {}) as Record<string, unknown>;
           let driveFileId =
-            typeof storeMeta.driveFileId === 'string' ? storeMeta.driveFileId.trim() : '';
+            typeof effectiveMeta.driveFileId === 'string' ? effectiveMeta.driveFileId.trim() : '';
           // Cold-container fallback: look up test metadata from Firestore if memoryStore hasn't synced yet
           if (!driveFileId && fsDb && Date.now() >= fsCooldownUntil) {
             try {
-              const snap = await fsGetDoc(fsDoc(fsDb, 'tests', rawId));
+              const snap = await fsGetDoc(fsDoc(fsDb, 'tests', resolvedId));
               if (snap.exists()) {
                 const d = snap.data() as Record<string, unknown>;
-                storeMeta = { ...d, ...storeMeta };
+                effectiveMeta = { ...d, ...effectiveMeta };
                 if (typeof d.driveFileId === 'string') driveFileId = d.driveFileId.trim();
               }
             } catch (err) {
@@ -4650,13 +4727,16 @@ async function startServer() {
             const driveBuf = await fetchGoogleDriveFileBuffer(driveFileId, authHeader);
             if (driveBuf && driveBuf.byteLength > 100) {
               const driveHtml = driveBuf.toString('utf-8');
-              qs = extractQuestionsFromRawHtmlServer(driveHtml, [], storeMeta);
-              if (qs.length > 0) {
+              qs = extractQuestionsFromRawHtmlServer(driveHtml, [], effectiveMeta);
+              const hasAnyImg = qs.some(
+                (item) => Boolean(item && (item.imageHi || item.imageEn || item.imageUrl))
+              );
+              if (qs.length > 0 && hasAnyImg) {
                 if (extractedQuestionsCache.size >= 16) {
                   const oldestKey = extractedQuestionsCache.keys().next().value;
                   if (oldestKey) extractedQuestionsCache.delete(oldestKey);
                 }
-                extractedQuestionsCache.set(rawId, qs);
+                extractedQuestionsCache.set(resolvedId, qs);
               }
             }
           }

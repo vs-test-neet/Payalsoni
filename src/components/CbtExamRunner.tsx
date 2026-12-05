@@ -1799,7 +1799,7 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
       <div className="my-2.5 w-full min-w-0 flex flex-col gap-3">
         {urlsToRender.map((src, i) => (
           <div
-            key={i}
+            key={`${q.id}_${i}_${src}`}
             onClick={() => {
               setZoomScale(1.5);
               setZoomedImage(src);
@@ -1813,6 +1813,35 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
               loading="eager"
               decoding="sync"
               fetchPriority="high"
+              onLoad={(e) => {
+                const imgEl = e.currentTarget;
+                if (imgEl.naturalWidth <= 2 && imgEl.naturalHeight <= 2) {
+                  const curSrc = imgEl.getAttribute('src') || '';
+                  if (curSrc.includes('/qimg/') && !imgEl.dataset.fallbackTried) {
+                    imgEl.dataset.fallbackTried = '1';
+                    const altSrc = curSrc.includes('/hi')
+                      ? curSrc.replace('/hi', '/en')
+                      : curSrc.replace('/en', '/hi');
+                    if (altSrc !== curSrc) {
+                      imgEl.src = altSrc;
+                      return;
+                    }
+                  }
+                }
+              }}
+              onError={(e) => {
+                const imgEl = e.currentTarget;
+                const curSrc = imgEl.getAttribute('src') || '';
+                if (curSrc.includes('/qimg/') && !imgEl.dataset.fallbackTried) {
+                  imgEl.dataset.fallbackTried = '1';
+                  const altSrc = curSrc.includes('/hi')
+                    ? curSrc.replace('/hi', '/en')
+                    : curSrc.replace('/en', '/hi');
+                  if (altSrc !== curSrc) {
+                    imgEl.src = altSrc;
+                  }
+                }
+              }}
             />
           </div>
         ))}
@@ -2429,11 +2458,18 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
       if (!val || typeof val !== 'string') return '';
       var s = val.trim();
       if (!s) return '';
-      if (/^[a-z]{1,6}:\\d+$/i.test(s)) {
+      if (/^[a-z]{1,8}(?::[a-z0-9_-]{1,12})*:\\d+$/i.test(s)) {
         try {
           if (typeof imgSrc === 'function') {
             var resolved = imgSrc(s);
             if (resolved) return fixBase64Img(resolved);
+          }
+          if (s.indexOf('crop:') === 0 && typeof CROP_IMAGES !== 'undefined' && CROP_IMAGES) {
+            var cp = s.split(':');
+            var cArr = CROP_IMAGES[cp[1]];
+            if (Array.isArray(cArr) && cArr[Number(cp[2])]) {
+              return fixBase64Img(cArr[Number(cp[2])]);
+            }
           }
           if (typeof VD !== 'undefined' && VD && VD.Q && Array.isArray(VD.I)) {
             var p = s.split(':');
@@ -2473,17 +2509,23 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
           var isWrong = it.status === 'incorrect' || it.status === 'wrong';
           var isMarked = Boolean(it.marked);
           if (isWrong || isMarked) {
+            var rawFirstImg = Array.isArray(rawQ.imgs) && rawQ.imgs[0] ? rawQ.imgs[0] : '';
+            var rawFirstSolImg = Array.isArray(rawQ.solImgs) && rawQ.solImgs[0] ? rawQ.solImgs[0] : '';
             extractedMistakes.push({
               qNum: it.qNum || (qIdx + 1),
-              subject: it.subject || rawQ.subject || rawQ.s || '',
+              subject: it.subject || rawQ.subject || rawQ.s || rawQ.sid || '',
               userAns: it.userAns ? normalizeOptionValue(it.userAns) : '',
-              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.ans || rawQ.a || '1') || '1',
+              corrAns: normalizeOptionValue(it.corrAns || rawQ.k || rawQ.key || rawQ.ans || rawQ.a || '1') || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || ''),
-              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || ''),
-              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || ''),
-              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || ''),
-              expEn: it.expEn || rawQ.e || rawQ.exp || '',
+              enImg: resolveImgVal(it.enImg || rawQ.en || rawQ.enImg || rawFirstImg || ''),
+              hiImg: resolveImgVal(it.hiImg || rawQ.hi || rawQ.hiImg || rawFirstImg || ''),
+              seImg: resolveImgVal(it.seImg || rawQ.se || rawQ.seImg || rawFirstSolImg || ''),
+              shImg: resolveImgVal(it.shImg || rawQ.sh || rawQ.shImg || rawFirstSolImg || ''),
+              qHi: (typeof rawQ.qHi === 'string' ? rawQ.qHi : (typeof rawQ.questionHi === 'string' ? rawQ.questionHi : '')),
+              qEn: (typeof rawQ.qEn === 'string' ? rawQ.qEn : (typeof rawQ.questionEn === 'string' ? rawQ.questionEn : (typeof rawQ.question === 'string' ? rawQ.question : ''))),
+              optsHi: Array.isArray(rawQ.optsHi) ? rawQ.optsHi : (Array.isArray(rawQ.optionsHi) ? rawQ.optionsHi : undefined),
+              optsEn: Array.isArray(rawQ.optsEn) ? rawQ.optsEn : (Array.isArray(rawQ.optionsEn) ? rawQ.optionsEn : (Array.isArray(rawQ.options) ? rawQ.options : undefined)),
+              expEn: it.expEn || rawQ.e || rawQ.exp || rawQ.solText || '',
               ref: it.ref || rawQ.r || ''
             });
           }
@@ -2625,17 +2667,23 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             blank++;
           }
           if (isWrong || isMarked) {
+            var qFirstImg = (qObj && Array.isArray(qObj.imgs) && qObj.imgs[0]) ? qObj.imgs[0] : '';
+            var qFirstSolImg = (qObj && Array.isArray(qObj.solImgs) && qObj.solImgs[0]) ? qObj.solImgs[0] : '';
             extractedMistakes.push({
               qNum: (qObj && (qObj.q || qObj.n || qObj.id)) || (i + 1),
-              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec)) || '',
+              subject: (qObj && (qObj.subject || qObj.s || qObj.sub || qObj.sec || qObj.sid)) || '',
               userAns: picked,
               corrAns: rightAns || '1',
               reason: (isWrong && isMarked) ? 'both' : (isWrong ? 'wrong' : 'bookmarked'),
-              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || ''),
-              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || ''),
-              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || ''),
-              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || ''),
-              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || '')) || '',
+              enImg: resolveImgVal((qObj && (qObj.enImg || qObj.en || qObj.img)) || qFirstImg || ''),
+              hiImg: resolveImgVal((qObj && (qObj.hiImg || qObj.hi)) || qFirstImg || ''),
+              seImg: resolveImgVal((qObj && (qObj.seImg || qObj.se || qObj.solEn)) || qFirstSolImg || ''),
+              shImg: resolveImgVal((qObj && (qObj.shImg || qObj.sh || qObj.solHi)) || qFirstSolImg || ''),
+              qHi: (qObj && typeof qObj.qHi === 'string') ? qObj.qHi : ((qObj && typeof qObj.questionHi === 'string') ? qObj.questionHi : ''),
+              qEn: (qObj && typeof qObj.qEn === 'string') ? qObj.qEn : ((qObj && typeof qObj.questionEn === 'string') ? qObj.questionEn : ((qObj && typeof qObj.question === 'string') ? qObj.question : '')),
+              optsHi: (qObj && Array.isArray(qObj.optsHi)) ? qObj.optsHi : ((qObj && Array.isArray(qObj.optionsHi)) ? qObj.optionsHi : undefined),
+              optsEn: (qObj && Array.isArray(qObj.optsEn)) ? qObj.optsEn : ((qObj && Array.isArray(qObj.optionsEn)) ? qObj.optionsEn : ((qObj && Array.isArray(qObj.options)) ? qObj.options : undefined)),
+              expEn: (qObj && (qObj.expEn || qObj.e || qObj.exp || qObj.explanation || qObj.sol || qObj.solText || '')) || '',
               ref: (qObj && (qObj.ref || qObj.r || '')) || ''
             });
           }
@@ -2820,32 +2868,71 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             ? normalizeOptCode(rawIt.userAns, String(rawIt.userAns))
             : cleanedAns[qIdx] || '';
 
-          const rawEnImg = ensureImageDataUrl(String(rawIt.enImg || '')) || fallbackQ?.imageEn || '';
-          const rawHiImg = ensureImageDataUrl(String(rawIt.hiImg || '')) || fallbackQ?.imageHi || '';
-          const fallbackQimgHi =
-            safeTestId && safeTestId !== 'mistake_retest_session'
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi?v=3`
-              : '';
-          const fallbackQimgEn =
-            safeTestId && safeTestId !== 'mistake_retest_session'
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en?v=3`
+          const titleQs = testMeta.title
+            ? `&title=${encodeURIComponent(String(testMeta.title).slice(0, 140))}`
+            : '';
+          const canBuildQimg = Boolean(safeTestId && safeTestId !== 'mistake_retest_session');
+          const makeQimgUrl = (lang: 'hi' | 'en' | 'sh' | 'se') =>
+            canBuildQimg
+              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/${lang}?v=4${titleQs}`
               : '';
 
-          const hiImg = rawHiImg || rawEnImg || fallbackQimgHi;
-          const enImg = rawEnImg || rawHiImg || fallbackQimgEn;
+          // Never save ephemeral /pimg/ URLs (which can expire on RAM eviction); prefer durable /qimg/?v=4 or inline data:image/
+          const pickDurableImg = (rawVal: unknown, fallbackVal: string | undefined, lang: 'hi' | 'en') => {
+            const cleaned = ensureImageDataUrl(String(rawVal || '')) || ensureImageDataUrl(String(fallbackVal || ''));
+            if (cleaned && cleaned.includes('/pimg/') && canBuildQimg) {
+              return makeQimgUrl(lang);
+            }
+            return cleaned;
+          };
+
+          const rawEnImg = pickDurableImg(rawIt.enImg, fallbackQ?.imageEn, 'en');
+          const rawHiImg = pickDurableImg(rawIt.hiImg, fallbackQ?.imageHi, 'hi');
+          const fallbackQimgHi = makeQimgUrl('hi');
+          const fallbackQimgEn = makeQimgUrl('en');
+
+          const rawTextHi = typeof rawIt.qHi === 'string' && !ensureImageDataUrl(rawIt.qHi) ? rawIt.qHi.trim() : '';
+          const rawTextEn = typeof rawIt.qEn === 'string' && !ensureImageDataUrl(rawIt.qEn) ? rawIt.qEn.trim() : '';
+          const hasRealText = Boolean(rawTextHi || rawTextEn);
+
+          const hiImg = rawHiImg || rawEnImg || (hasRealText ? '' : fallbackQimgHi);
+          const enImg = rawEnImg || rawHiImg || (hasRealText ? '' : fallbackQimgEn);
+
+          const tokenPattern = /^[a-z]{1,8}(?::[a-z0-9_-]{1,12})*:\d+$/i;
+          const rawSeCleaned = ensureImageDataUrl(String(rawIt.seImg || ''));
           const seImg =
-            ensureImageDataUrl(String(rawIt.seImg || '')) ||
-            (safeTestId && safeTestId !== 'mistake_retest_session' && /^[a-z]{1,6}:\d+$/i.test(String(rawIt.seImg || '').trim())
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/se?v=3`
+            (rawSeCleaned && rawSeCleaned.includes('/pimg/') && canBuildQimg
+              ? makeQimgUrl('se')
+              : rawSeCleaned) ||
+            (canBuildQimg && tokenPattern.test(String(rawIt.seImg || '').trim())
+              ? makeQimgUrl('se')
               : '');
+          const rawShCleaned = ensureImageDataUrl(String(rawIt.shImg || ''));
           const shImg =
-            ensureImageDataUrl(String(rawIt.shImg || '')) ||
-            (safeTestId && safeTestId !== 'mistake_retest_session' && /^[a-z]{1,6}:\d+$/i.test(String(rawIt.shImg || '').trim())
-              ? `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/sh?v=3`
+            (rawShCleaned && rawShCleaned.includes('/pimg/') && canBuildQimg
+              ? makeQimgUrl('sh')
+              : rawShCleaned) ||
+            (canBuildQimg && tokenPattern.test(String(rawIt.shImg || '').trim())
+              ? makeQimgUrl('sh')
               : '');
           const expText = String(rawIt.expEn || rawIt.ref || '').trim();
           const hasDiagram = Boolean(hiImg || enImg);
           const uniqueImgUrls = Array.from(new Set([hiImg, enImg].filter(Boolean)));
+
+          const mapRawOpts = (arr: unknown, prefix: string) => {
+            if (!Array.isArray(arr) || arr.length === 0) return null;
+            return arr.slice(0, 4).map((o, oi) => ({
+              id: String(oi + 1),
+              text:
+                typeof o === 'string'
+                  ? o
+                  : typeof (o as { text?: string })?.text === 'string'
+                    ? String((o as { text?: string }).text)
+                    : `${prefix} (${oi + 1})`,
+            }));
+          };
+          const parsedOptsHi = mapRawOpts(rawIt.optsHi, 'विकल्प');
+          const parsedOptsEn = mapRawOpts(rawIt.optsEn, 'Option');
 
           const questionForNotebook: CbtQuestion = {
             ...(fallbackQ || {
@@ -2865,12 +2952,32 @@ export const CbtExamRunner: React.FC<CbtExamRunnerProps> = ({
             }),
             id: qNum,
             chapter: String(rawIt.subject || fallbackQ?.chapter || testMeta.subject || 'NEET Question'),
-            questionHi: hasDiagram
-              ? `प्रश्न संख्या ${qNum} (${rawIt.subject || testMeta.subject || 'NEET'})`
-              : fallbackQ?.questionHi || `प्रश्न संख्या ${qNum}`,
-            questionEn: hasDiagram
-              ? `Question #${qNum} (${rawIt.subject || testMeta.subject || 'NEET'})`
-              : fallbackQ?.questionEn || `Question #${qNum}`,
+            questionHi:
+              rawTextHi ||
+              (hasDiagram
+                ? `प्रश्न संख्या ${qNum} (${rawIt.subject || testMeta.subject || 'NEET'})`
+                : fallbackQ?.questionHi || `प्रश्न संख्या ${qNum}`),
+            questionEn:
+              rawTextEn ||
+              (hasDiagram
+                ? `Question #${qNum} (${rawIt.subject || testMeta.subject || 'NEET'})`
+                : fallbackQ?.questionEn || `Question #${qNum}`),
+            optionsHi:
+              parsedOptsHi ||
+              fallbackQ?.optionsHi || [
+                { id: '1', text: 'विकल्प (1)' },
+                { id: '2', text: 'विकल्प (2)' },
+                { id: '3', text: 'विकल्प (3)' },
+                { id: '4', text: 'विकल्प (4)' },
+              ],
+            optionsEn:
+              parsedOptsEn ||
+              fallbackQ?.optionsEn || [
+                { id: '1', text: 'Option (1)' },
+                { id: '2', text: 'Option (2)' },
+                { id: '3', text: 'Option (3)' },
+                { id: '4', text: 'Option (4)' },
+              ],
             hasImage: hasDiagram,
             imageHi: hiImg || undefined,
             imageEn: enImg || undefined,

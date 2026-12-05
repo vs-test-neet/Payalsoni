@@ -1234,35 +1234,77 @@ function AppContent() {
     Record<number, string>
   >({});
 
-  // Helper to ensure every Mistake Book item always has valid question & solution diagrams (heals items whose images were stripped, cached empty, or came from Drive HTML tests)
+  const testsRef = useRef<CbtTestMeta[]>(tests);
+  testsRef.current = tests;
+
+  // Helper to ensure every Mistake Book item always has valid question & solution diagrams
+  // Automatically resolves old/renamed testIds via live catalog, converts ephemeral /pimg/ URLs to durable /qimg/?v=4&title=..., and heals 3-part tokens like crop:en:0
   const healMistakeNotebookItem = useCallback((rawItem: MistakeNotebookItem): MistakeNotebookItem => {
     if (!rawItem || !rawItem.question) return rawItem;
     const q = rawItem.question;
-    const rawTestId = String(rawItem.testId || '').trim();
-    const safeTestId = rawTestId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    let resolvedTestId = String(rawItem.testId || '').trim();
+    const rawTitle = String(rawItem.testTitle || '').trim();
+    const liveTests = testsRef.current || [];
+
+    if (resolvedTestId && resolvedTestId !== 'mistake_retest_session' && liveTests.length > 0) {
+      const exactExists = liveTests.some((t) => t && String(t.id) === resolvedTestId);
+      if (!exactExists && rawTitle) {
+        const norm = (s: string) =>
+          s
+            .toLowerCase()
+            .replace(/\.(html?|pdf)$/i, '')
+            .replace(/[^a-z0-9]+/g, '');
+        const targetNorm = norm(rawTitle);
+        if (targetNorm.length >= 4) {
+          const matched =
+            liveTests.find((t) => norm(String(t?.title || '')) === targetNorm) ||
+            liveTests.find((t) => {
+              const tn = norm(String(t?.title || ''));
+              return tn.length >= 4 && (tn.includes(targetNorm) || targetNorm.includes(tn));
+            });
+          if (matched?.id) {
+            resolvedTestId = String(matched.id);
+          }
+        }
+      }
+    }
+
+    const safeTestId = resolvedTestId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const qNumFromUid = Number(String(rawItem.uid || '').split('_q_')[1] || 0);
     const qNum = Number(q.id) || qNumFromUid || 1;
     const qIdx = Math.max(0, qNum - 1);
     const canUseQimg = Boolean(safeTestId && safeTestId !== 'mistake_retest_session');
+    const titleQs = rawTitle ? `&title=${encodeURIComponent(rawTitle.slice(0, 140))}` : '';
+    const makeQimgUrl = (lang: 'hi' | 'en' | 'sh' | 'se') =>
+      `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/${lang}?v=4${titleQs}`;
 
-    const upgradeQimgUrl = (u: string): string => {
+    const upgradeToDurableImg = (u: string, fallbackLang: 'hi' | 'en' | 'sh' | 'se'): string => {
       if (!u) return '';
-      if (u.includes('/api/store/test/') && u.includes('/qimg/') && !u.includes('v=3')) {
-        return `${u}${u.includes('?') ? '&' : '?'}v=3`;
+      // Convert ephemeral /pimg/ URLs or old-testId /qimg/ URLs to durable v=4 /qimg/ URLs pointing at the live testId
+      if (canUseQimg && u.includes('/api/store/test/') && (u.includes('/pimg/') || u.includes('/qimg/'))) {
+        const langMatch = u.match(/\/qimg\/\d+\/(hi|en|sh|se)/i);
+        const targetLang = (langMatch ? langMatch[1].toLowerCase() : fallbackLang) as
+          | 'hi'
+          | 'en'
+          | 'sh'
+          | 'se';
+        return makeQimgUrl(targetLang);
       }
       return u;
     };
 
-    let hiImg = upgradeQimgUrl(
+    let hiImg = upgradeToDurableImg(
       ensureImageDataUrl(q.imageHi || '') ||
         (Array.isArray(q.imageUrls) && q.imageUrls[0] ? ensureImageDataUrl(q.imageUrls[0]) : '') ||
         ensureImageDataUrl(q.imageUrl || '') ||
-        ensureImageDataUrl(q.questionHi || '')
+        ensureImageDataUrl(q.questionHi || ''),
+      'hi'
     );
-    let enImg = upgradeQimgUrl(
+    let enImg = upgradeToDurableImg(
       ensureImageDataUrl(q.imageEn || '') ||
         (Array.isArray(q.imageUrls) && q.imageUrls[1] ? ensureImageDataUrl(q.imageUrls[1]) : '') ||
-        ensureImageDataUrl(q.questionEn || '')
+        ensureImageDataUrl(q.questionEn || ''),
+      'en'
     );
 
     const qTextEn = String(q.questionEn || '').trim();
@@ -1273,8 +1315,8 @@ function AppContent() {
       /^(?:Question|प्रश्न)\s*(?:संख्या\s*)?#?\d+/i.test(qTextHi);
 
     if (!hiImg && !enImg && canUseQimg && (isPlaceholderText || q.hasImage)) {
-      hiImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/hi?v=3`;
-      enImg = `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/en?v=3`;
+      hiImg = makeQimgUrl('hi');
+      enImg = makeQimgUrl('en');
     }
 
     const finalHi = hiImg || enImg || undefined;
@@ -1283,19 +1325,21 @@ function AppContent() {
 
     const rawExpHi = String(q.explanation?.hi || '').trim();
     const rawExpEn = String(q.explanation?.en || '').trim();
+    const tokenPattern = /^[a-z]{1,8}(?::[a-z0-9_-]{1,12})*:\d+$/i;
     const healExpVal = (val: string, lang: 'sh' | 'se'): string => {
       if (!val) return '';
-      if (/^[a-z]{1,6}:\d+$/i.test(val) && canUseQimg) {
-        return `/api/store/test/${encodeURIComponent(safeTestId)}/qimg/${qIdx}/${lang}?v=3`;
+      if (tokenPattern.test(val) && canUseQimg) {
+        return makeQimgUrl(lang);
       }
       const asImg = ensureImageDataUrl(val);
-      return asImg ? upgradeQimgUrl(asImg) : val;
+      return asImg ? upgradeToDurableImg(asImg, lang) : val;
     };
     const healedExpHi = healExpVal(rawExpHi, 'sh');
     const healedExpEn = healExpVal(rawExpEn, 'se');
 
     return {
       ...rawItem,
+      testId: resolvedTestId || rawItem.testId,
       question: {
         ...q,
         id: qNum,
@@ -1330,7 +1374,7 @@ function AppContent() {
 
   useEffect(() => {
     setMistakeNotebook((prev) => prev.map((it) => healMistakeNotebookItem(it)));
-  }, [healMistakeNotebookItem]);
+  }, [healMistakeNotebookItem, tests.length]);
 
   const persistMistakeNotebookEverywhere = useCallback((items: MistakeNotebookItem[]) => {
     // 1. Save full items (including base64 question & solution images) to IndexedDB
@@ -1367,17 +1411,20 @@ function AppContent() {
           const qNum = Number(it.question?.id) || Number(String(it.uid || '').split('_q_')[1]) || 1;
           const qIdx = Math.max(0, qNum - 1);
           const canUseQimg = Boolean(safeTid && safeTid !== 'mistake_retest_session');
+          const titleQs = it.testTitle
+            ? `&title=${encodeURIComponent(String(it.testTitle).slice(0, 140))}`
+            : '';
           const hiUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/hi?v=3`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/hi?v=4${titleQs}`
             : it.question?.imageHi;
           const enUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/en?v=3`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/en?v=4${titleQs}`
             : it.question?.imageEn;
           const shUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/sh?v=3`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/sh?v=4${titleQs}`
             : '';
           const seUrl = canUseQimg
-            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/se?v=3`
+            ? `/api/store/test/${encodeURIComponent(safeTid)}/qimg/${qIdx}/se?v=4${titleQs}`
             : '';
           return {
             ...it,
@@ -6014,33 +6061,69 @@ function AppContent() {
                             if (imgs.length === 0) return null;
                             return (
                               <div className={`grid grid-cols-1 ${imgs.length > 1 ? 'md:grid-cols-2' : ''} gap-3`}>
-                                {imgs.map((imgSrc, imgIdx) => (
-                                  <div
-                                    key={imgIdx}
-                                    className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white p-2"
-                                  >
-                                    <img
-                                      src={imgSrc}
-                                      alt={`Saved question diagram ${imgIdx + 1}`}
-                                      className="max-h-96 w-full h-auto mx-auto object-contain"
-                                      loading="lazy"
-                                      onLoad={(e) => {
-                                        if (
-                                          e.currentTarget.naturalWidth <= 2 &&
-                                          e.currentTarget.naturalHeight <= 2 &&
-                                          e.currentTarget.parentElement
-                                        ) {
-                                          e.currentTarget.parentElement.style.display = 'none';
-                                        }
-                                      }}
-                                      onError={(e) => {
-                                        if (e.currentTarget.parentElement) {
-                                          e.currentTarget.parentElement.style.display = 'none';
-                                        }
-                                      }}
-                                    />
-                                  </div>
-                                ))}
+                                {imgs.map((imgSrc, imgIdx) => {
+                                  const langLabel =
+                                    imgs.length > 1
+                                      ? imgSrc.includes('/en') || imgIdx === 1
+                                        ? 'English'
+                                        : 'Hindi'
+                                      : '';
+                                  return (
+                                    <div
+                                      key={`${item.uid}_img_${imgIdx}_${imgSrc}`}
+                                      className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white p-2 min-h-[72px] flex flex-col items-center justify-center relative"
+                                    >
+                                      {langLabel && (
+                                        <span className="self-start mb-1 px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 text-[10px] font-black uppercase">
+                                          {langLabel}
+                                        </span>
+                                      )}
+                                      <img
+                                        src={imgSrc}
+                                        alt={`Question ${q.id} diagram ${imgIdx + 1}`}
+                                        className="max-h-96 w-full h-auto mx-auto object-contain"
+                                        loading="eager"
+                                        onLoad={(e) => {
+                                          const imgEl = e.currentTarget;
+                                          if (imgEl.naturalWidth <= 2 && imgEl.naturalHeight <= 2) {
+                                            const curSrc = imgEl.getAttribute('src') || '';
+                                            if (curSrc.includes('/qimg/') && !imgEl.dataset.altTried) {
+                                              imgEl.dataset.altTried = '1';
+                                              const altSrc = curSrc.includes('/hi')
+                                                ? curSrc.replace('/hi', '/en')
+                                                : curSrc.replace('/en', '/hi');
+                                              if (altSrc !== curSrc) {
+                                                imgEl.src = altSrc;
+                                                return;
+                                              }
+                                            }
+                                            // If another sibling image in the grid loaded fine, hide only this duplicate empty slot
+                                            if (imgs.length > 1 && imgEl.parentElement) {
+                                              imgEl.parentElement.style.display = 'none';
+                                            }
+                                          }
+                                        }}
+                                        onError={(e) => {
+                                          const imgEl = e.currentTarget;
+                                          const curSrc = imgEl.getAttribute('src') || '';
+                                          if (curSrc.includes('/qimg/') && !imgEl.dataset.altTried) {
+                                            imgEl.dataset.altTried = '1';
+                                            const altSrc = curSrc.includes('/hi')
+                                              ? curSrc.replace('/hi', '/en')
+                                              : curSrc.replace('/en', '/hi');
+                                            if (altSrc !== curSrc) {
+                                              imgEl.src = altSrc;
+                                              return;
+                                            }
+                                          }
+                                          if (imgs.length > 1 && imgEl.parentElement) {
+                                            imgEl.parentElement.style.display = 'none';
+                                          }
+                                        }}
+                                      />
+                                    </div>
+                                  );
+                                })}
                               </div>
                             );
                           })()}
