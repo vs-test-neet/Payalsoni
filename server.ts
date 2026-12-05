@@ -1975,7 +1975,7 @@ async function startServer() {
             return;
           }
 
-          // Express has authoritative state — align Firestore with Express diff (replaces stale non-Drive folders cleanly)
+          // Express has authoritative admin-published state — always mirror Express -> Firestore (never let stale remote docs overwrite Admin's published/republished tests)
           const localFolderIds = new Set<string>();
           for (const lf of memoryStore.folders) {
             const safe = buildSafeFsFolder(lf);
@@ -1983,12 +1983,7 @@ async function startServer() {
             localFolderIds.add(id);
             const rf = remoteFolders.get(id);
             const rDelTs = remoteFolderDels.get(id) || 0;
-            const localTs = Number(safe.updatedAt || safe.createdAt || 0);
-            const remoteTs = Number(rf?.updatedAt || rf?.createdAt || 0);
-            if (rf && remoteTs > localTs + 5000 && remoteTs > rDelTs) {
-              Object.assign(lf, rf);
-              lastSyncedFolderSig.set(id, folderSig(safe));
-            } else if (!rf || folderSig(safe) !== folderSig(rf) || rDelTs > 0) {
+            if (!rf || folderSig(safe) !== folderSig(rf) || rDelTs > 0) {
               if (rDelTs > 0) {
                 await fsDeleteDoc(fsDoc(fsDb, 'folders', `__del__${id}`)).catch(() => {});
               }
@@ -2015,11 +2010,7 @@ async function startServer() {
             localTestIds.add(id);
             const rt = remoteTests.get(id);
             const rDelTs = remoteTestDels.get(id) || 0;
-            const localTs = Number(safe.updatedAt || safe.createdAt || 0);
-            const remoteTs = Number(rt?.updatedAt || rt?.createdAt || 0);
-            if (rt && remoteTs > localTs + 5000 && remoteTs > rDelTs) {
-              Object.assign(lt, rt);
-            } else if (!rt || testSig(safe) !== testSig(rt) || rDelTs > 0) {
+            if (!rt || testSig(safe) !== testSig(rt) || rDelTs > 0) {
               if (rDelTs > 0) {
                 await fsDeleteDoc(fsDoc(fsDb, 'tests', `__del__${id}`)).catch(() => {});
               }
@@ -2040,75 +2031,7 @@ async function startServer() {
           return;
         }
 
-        // Periodic pull: absorb strictly newer changes or deletions coming from another server instance
-        let pulledChange = false;
-        for (const [id, rf] of remoteFolders.entries()) {
-          const rDelTs = remoteFolderDels.get(id) || 0;
-          const rTs = Number(rf.updatedAt || rf.createdAt || 0);
-          if (rDelTs > rTs) continue;
-          const localIdx = memoryStore.folders.findIndex((f) => String(f.id) === id);
-          const localTs = localIdx >= 0 ? Number(memoryStore.folders[localIdx].updatedAt || memoryStore.folders[localIdx].createdAt || 0) : 0;
-          if (localIdx < 0) {
-            if (!memoryStore.deletedFolderIds.includes(id)) {
-              memoryStore.folders.push(rf);
-              lastSyncedFolderSig.set(id, folderSig(buildSafeFsFolder(rf)));
-              pulledChange = true;
-            }
-          } else if (rTs > localTs + 3000) {
-            memoryStore.folders[localIdx] = { ...memoryStore.folders[localIdx], ...rf };
-            lastSyncedFolderSig.set(id, folderSig(buildSafeFsFolder(memoryStore.folders[localIdx])));
-            pulledChange = true;
-          }
-        }
-        for (const [delId, delTs] of remoteFolderDels.entries()) {
-          const localIdx = memoryStore.folders.findIndex((f) => String(f.id) === delId);
-          if (localIdx >= 0) {
-            const localTs = Number(memoryStore.folders[localIdx].updatedAt || memoryStore.folders[localIdx].createdAt || 0);
-            if (delTs > localTs + 2000) {
-              memoryStore.folders.splice(localIdx, 1);
-              if (!memoryStore.deletedFolderIds.includes(delId)) memoryStore.deletedFolderIds.push(delId);
-              lastSyncedFolderSig.delete(delId);
-              pulledChange = true;
-            }
-          }
-        }
-
-        for (const [id, rt] of remoteTests.entries()) {
-          const rDelTs = remoteTestDels.get(id) || 0;
-          const rTs = Number(rt.updatedAt || rt.createdAt || 0);
-          if (rDelTs > rTs) continue;
-          const localIdx = memoryStore.tests.findIndex((t) => String(t.id) === id);
-          const localTs = localIdx >= 0 ? Number(memoryStore.tests[localIdx].updatedAt || memoryStore.tests[localIdx].createdAt || 0) : 0;
-          if (localIdx < 0) {
-            if (!memoryStore.deletedTestIds.includes(id)) {
-              memoryStore.tests.push(rt);
-              lastSyncedTestSig.set(id, testSig(buildSafeFsTest(rt)));
-              pulledChange = true;
-            }
-          } else if (rTs > localTs + 3000) {
-            memoryStore.tests[localIdx] = { ...memoryStore.tests[localIdx], ...rt };
-            lastSyncedTestSig.set(id, testSig(buildSafeFsTest(memoryStore.tests[localIdx])));
-            pulledChange = true;
-          }
-        }
-        for (const [delId, delTs] of remoteTestDels.entries()) {
-          const localIdx = memoryStore.tests.findIndex((t) => String(t.id) === delId);
-          if (localIdx >= 0) {
-            const localTs = Number(memoryStore.tests[localIdx].updatedAt || memoryStore.tests[localIdx].createdAt || 0);
-            if (delTs > localTs + 2000) {
-              memoryStore.tests.splice(localIdx, 1);
-              if (!memoryStore.deletedTestIds.includes(delId)) memoryStore.deletedTestIds.push(delId);
-              lastSyncedTestSig.delete(delId);
-              pulledChange = true;
-            }
-          }
-        }
-
-        if (pulledChange) {
-          persistTombstonesSync();
-          await markStoreUpdated(true);
-          broadcastStoreUpdate('folder_saved', { source: 'firestore_pull', skipFsPush: true });
-        }
+        // Periodic pull only absorbs students/attempts/domainRedirect above — NEVER auto-overwrite, add, or resurrect tests/folders!
         return;
       }
 
@@ -2217,6 +2140,7 @@ async function startServer() {
         type === 'folder_saved' ||
         type === 'folder_deleted' ||
         type === 'test_republished' ||
+        type === 'repost_all_live' ||
         type === 'republish_all')
     ) {
       scheduleFirestoreCatalogPush();
@@ -3052,10 +2976,11 @@ async function startServer() {
           const card: Record<string, unknown> = {
             ...(prevTest || {}),
             id: canonicalTestId,
-            title: cleanTitle,
-            subTitle: isPdf
-              ? `${node.name} · PDF Test / Document`
-              : `${node.name} · NEET CBT Test`,
+            title: String(prevTest?.title || cleanTitle),
+            subTitle: String(
+              prevTest?.subTitle ||
+                (isPdf ? `${node.name} · PDF Test / Document` : `${node.name} · NEET CBT Test`)
+            ),
             chapter: String(prevTest?.chapter || (isPdf ? file.name : 'Complete Syllabus')),
             subject: String(
               prevTest?.subject ||
@@ -3086,8 +3011,8 @@ async function startServer() {
             storageSource: 'google-drive',
             hasPlayablePaper: true,
             scheduledAt: Number(prevTest?.scheduledAt || 0),
-            createdAt: effectiveTs,
-            updatedAt: effectiveTs,
+            createdAt: Number(prevTest?.createdAt) || effectiveTs,
+            updatedAt: Math.max(Number(prevTest?.updatedAt || 0), effectiveTs),
           };
 
           if (isPdf) {
@@ -3221,16 +3146,8 @@ async function startServer() {
     await runAuthoritativeDriveTreeSync();
   }
 
-  // Run automatic zero-OAuth Drive tree sync on server startup + every 25 seconds
-  setTimeout(() => {
-    void runAuthoritativeDriveTreeSync();
-  }, 1200);
-  setTimeout(() => {
-    void runAuthoritativeDriveTreeSync();
-  }, 4500);
-  setInterval(() => {
-    void runAuthoritativeDriveTreeSync();
-  }, 25000);
+  // Automatic background Drive tree overwrites are strictly DISABLED so Admin-published & republished tests stay permanent forever.
+  // Drive tree sync now runs ONLY when Admin explicitly clicks manual Sync (/api/store/drive-sync-public).
 
   app.post('/api/store/drive-token', (req, res) => {
     const tok = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
@@ -3251,7 +3168,7 @@ async function startServer() {
       const headers = { Authorization: `Bearer ${tok}` };
       void ensureDrivePublicReaderBatchServer(headers);
     }
-    void runAuthoritativeDriveTreeSync(activeRootDriveFolderIdServer);
+    // Never auto-run runAuthoritativeDriveTreeSync on token refresh — preserve Admin's exact published/republished test list!
     res.json({
       ok: true,
       rootFolderId: activeRootDriveFolderIdServer,

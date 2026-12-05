@@ -538,27 +538,25 @@ export const MyStudioAdmin: React.FC<MyStudioAdminProps> = ({
 
   const toggleAdminStudentTick = (tickKey: string, studentId?: string) => {
     if (!tickKey) return;
-    setTickedStudentMap((prev) => {
-      const nextVal = !prev[tickKey];
-      const next = { ...prev, [tickKey]: nextVal };
-      if (!nextVal) delete next[tickKey];
-      try {
-        localStorage.setItem('vs_admin_ticked_students_v1', JSON.stringify(next));
-      } catch {
-        // ignore storage quota
-      }
-      if (onUpdateTickedStudentMap) {
-        onUpdateTickedStudentMap(next, tickKey, nextVal, studentId);
-      } else {
-        saveAdminStudentTickToFirestore({
-          tickKey,
-          value: nextVal,
-          tickMap: next,
-          studentId,
-        }).catch(() => {});
-      }
-      return next;
-    });
+    const nextVal = !tickedStudentMap[tickKey];
+    const next = { ...tickedStudentMap, [tickKey]: nextVal };
+    if (!nextVal) delete next[tickKey];
+    setTickedStudentMap(next);
+    try {
+      localStorage.setItem('vs_admin_ticked_students_v1', JSON.stringify(next));
+    } catch {
+      // ignore storage quota
+    }
+    if (onUpdateTickedStudentMap) {
+      onUpdateTickedStudentMap(next, tickKey, nextVal, studentId);
+    } else {
+      saveAdminStudentTickToFirestore({
+        tickKey,
+        value: nextVal,
+        tickMap: next,
+        studentId,
+      }).catch(() => {});
+    }
   };
 
   // Match an attempt to a student accurately (never collide two different students who share a name)

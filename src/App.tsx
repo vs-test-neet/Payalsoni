@@ -1661,12 +1661,12 @@ function AppContent() {
     type: 'success' | 'error' | 'info';
   } | null>(null);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+  const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ message, type });
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
     }, 4000);
-  };
+  }, []);
 
   const activeRunningTestRef = useRef(false);
   activeRunningTestRef.current = Boolean(activeRunningTest);

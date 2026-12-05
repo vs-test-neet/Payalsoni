@@ -234,7 +234,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
   const [isPublicSyncing, setIsPublicSyncing] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState<string>('');
   const [lastAutoSyncAt, setLastAutoSyncAt] = useState<number>(0);
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(true);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(false);
   const [rootDriveFolderInput, setRootDriveFolderInput] = useState<string>(() =>
     getConfiguredRootDriveFolderId()
   );
@@ -750,16 +750,12 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
       }
       await refreshDriveWorkspace();
       showToast(
-        `Google Drive connected (${result.user.email || result.user.displayName}) · Syncing "${DEFAULT_VS_DRIVE_FOLDER_NAME}" folder...`,
+        autoSyncAfterSignIn
+          ? `Google Drive connected (${result.user.email || result.user.displayName}) · Syncing "${DEFAULT_VS_DRIVE_FOLDER_NAME}" folder...`
+          : `Google Drive connected (${result.user.email || result.user.displayName})! Your published tests stay locked until you manually publish or sync.`,
         'success'
       );
-      if (
-        autoSyncAfterSignIn ||
-        tests.length === 0 ||
-        folders.length === 0 ||
-        String(result.user.email || '').trim().toLowerCase() ===
-          DEFAULT_VS_DRIVE_STORAGE_EMAIL.toLowerCase()
-      ) {
+      if (autoSyncAfterSignIn) {
         await executeSyncDriveFolders(folders, false, true);
       }
     } catch (err) {
@@ -832,17 +828,7 @@ export const GoogleDriveStoragePanel: React.FC<GoogleDriveStoragePanelProps> = (
     }
   }, [autoRunRootSyncCounter]);
 
-  const initialZeroTestSyncRef = useRef<boolean>(false);
-  useEffect(() => {
-    if (
-      !initialZeroTestSyncRef.current &&
-      !needsAuth &&
-      getDriveAccessToken()
-    ) {
-      initialZeroTestSyncRef.current = true;
-      void executeSyncDriveFoldersRef.current(foldersRef.current, true, true);
-    }
-  }, [needsAuth]);
+  // Manual sync ONLY — never auto-sync or overwrite published tests when opening the Drive tab.
 
   const requestSyncDriveFoldersConfirmation = (targetFolders: TestFolder[], label?: string) => {
     const cleanRootId = extractDriveFolderIdFromInput(rootDriveFolderInput);
